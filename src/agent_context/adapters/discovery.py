@@ -1,0 +1,105 @@
+"""Bounded repo discovery under a scan root, grouped by canonical git-common-dir (spec 3.3)."""
+from __future__ import annotations
+
+import hashlib
+import stat
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from agent_context.config.models import ScanRoot
+from agent_context.ownership.git import GitInfo, git_info, normalize_remote
+
+
+@dataclass(frozen=True)
+class RepoRecord:
+    repo_identity: str
+    common_dir: Path
+    main_checkout: Path | None
+    status: Literal["ok", "ambiguous"]
+    scan_root_id: str
+
+
+def _repo_identity(info: GitInfo) -> str:
+    # Must match repo_project_id()'s own rule exactly (spec: no-remote identity is never
+    # a raw absolute path): normalized remote when there is one, else "repo-local:" plus a
+    # hash of the canonical common_dir. ProjectResolver.for_repo_identity() special-cases
+    # the "repo-local:" prefix so it is never re-wrapped as "repo:repo-local:...".
+    if info.remote:
+        return normalize_remote(info.remote)
+    digest = hashlib.sha256(str(info.common_dir).encode("utf-8")).hexdigest()[:16]
+    return f"repo-local:{digest}"
+
+
+def discover_repos(scan_root: ScanRoot) -> list[RepoRecord]:
+    # Same contract as safe_walk(): spec 3.8 treats enumeration failure as a whole-source
+    # failure no matter where in the tree it happens, so iterdir() OSError is never caught
+    # here, at any depth — it always propagates to the caller. Entry classification
+    # (symlink? directory?) and the `.git` marker check use explicit stat calls instead of
+    # Path.is_symlink()/is_dir()/exists() for the same reason as safe_walk(): on Python
+    # 3.14 those boolean methods catch OSError internally and return False, which would
+    # silently treat a permission-denied entry or marker as "not present" instead of
+    # surfacing the failure — the exact bug this whole-source-failure contract exists to
+    # prevent.
+    checkouts_by_common_dir: dict[str, list[GitInfo]] = {}
+
+    def _has_git_marker(path: Path) -> bool:
+        # .stat() (follows symlinks, matching the old .exists()'s semantics) rather than
+        # .lstat(): `.git` can itself be a regular file (worktree pointer) or a directory,
+        # and existence — not type — is all that's being decided here. FileNotFoundError
+        # means "not a repo" (the normal, expected case); any other OSError (e.g.
+        # permission denied) is an enumeration failure and propagates uncaught.
+        try:
+            (path / ".git").stat()
+        except FileNotFoundError:
+            return False
+        return True
+
+    def _process_entries(entries: list[Path], depth: int) -> None:
+        for entry in entries:
+            if entry.name in scan_root.exclude_dirs:
+                continue
+            st = entry.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+            if _has_git_marker(entry):
+                info = git_info(entry)
+                if info is not None:
+                    checkouts_by_common_dir.setdefault(str(info.common_dir), []).append(info)
+                continue
+            _walk(entry, depth + 1)
+
+    def _walk(current: Path, depth: int) -> None:
+        if depth > scan_root.max_depth:
+            return
+        entries = sorted(current.iterdir())
+        _process_entries(entries, depth)
+
+    if _has_git_marker(scan_root.path):
+        # The scan root itself may be a repo (e.g. a single project checked out directly
+        # as the configured scan root), not just something discovered among its children.
+        info = git_info(scan_root.path)
+        if info is not None:
+            checkouts_by_common_dir.setdefault(str(info.common_dir), []).append(info)
+    else:
+        entries = sorted(scan_root.path.iterdir())
+        _process_entries(entries, 0)
+
+    records: list[RepoRecord] = []
+    for common_dir_key, infos in checkouts_by_common_dir.items():
+        main_checkouts = [info for info in infos if info.is_main_checkout]
+        main_checkout: Path | None
+        status: Literal["ok", "ambiguous"]
+        if len(main_checkouts) == 1:
+            main_checkout, status = main_checkouts[0].toplevel, "ok"
+        else:
+            main_checkout, status = None, "ambiguous"
+        records.append(
+            RepoRecord(
+                repo_identity=_repo_identity(infos[0]), common_dir=Path(common_dir_key),
+                main_checkout=main_checkout, status=status, scan_root_id=scan_root.scan_root_id,
+            )
+        )
+    return records
