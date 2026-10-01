@@ -1,0 +1,636 @@
+import pytest
+import yaml
+
+from agent_context.config.loader import ConfigError, load_config, load_yaml_strict
+
+
+def _write_yaml(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+
+
+def _minimal_policy(**overrides):
+    base = {
+        "authority_ceiling": "auto-memory",
+        "default_authority": "auto-memory",
+        "default_scope": "project",
+        "default_policy": "auto-hint",
+        "include_globs": ["*.md"],
+        "exclude_globs": [],
+        "status_map": {},
+        "max_file_bytes": 1048576,
+        "chunked": False,
+    }
+    base.update(overrides)
+    return base
+
+
+def _approved_policy(**overrides):
+    return _minimal_policy(
+        authority_ceiling="approved", default_authority="approved",
+        default_scope="global", default_policy="auto-body", **overrides,
+    )
+
+
+def _minimal_local(tmp_path, **overrides):
+    base = {
+        "roots": [],
+        "scan_roots": [],
+        "discovered_sources": [],
+        "wake": {},
+        "state_dir": str(tmp_path / "state"),
+        "db_path": str(tmp_path / "state" / "index.db"),
+    }
+    base.update(overrides)
+    return base
+
+
+def _write_config(tmp_path, *, policies=None, overrides=None, local=None):
+    config_dir = tmp_path / "config"
+    policies = policies if policies is not None else {"claude_auto_memory": _minimal_policy()}
+    overrides = (
+        overrides
+        if overrides is not None
+        else {"documents": {}, "project_aliases": {"claude_project_slug": {}, "repo_identity": {}}}
+    )
+    local = local if local is not None else _minimal_local(tmp_path)
+    _write_yaml(config_dir / "source-policies.yaml", policies)
+    _write_yaml(config_dir / "metadata-overrides.yaml", overrides)
+    local_path = tmp_path / "sources.local.yaml"
+    _write_yaml(local_path, local)
+    return config_dir, local_path
+
+
+def test_load_yaml_strict_rejects_duplicate_keys(tmp_path):
+    path = tmp_path / "dup.yaml"
+    path.write_text("a: 1\na: 2\n", encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_yaml_strict(path)
+
+
+def test_load_yaml_strict_parses_valid_yaml(tmp_path):
+    path = tmp_path / "ok.yaml"
+    path.write_text("a: 1\nb: two\n", encoding="utf-8")
+    assert load_yaml_strict(path) == {"a": 1, "b": "two"}
+
+
+def test_load_config_minimal_succeeds(tmp_path):
+    config_dir, local_path = _write_config(tmp_path)
+    config = load_config(config_dir, local_path)
+    assert config.policies["claude_auto_memory"].authority_ceiling.value == "auto-memory"
+    assert config.local.wake.stale_seconds == 60
+
+
+def test_policy_missing_required_field_raises(tmp_path):
+    policy = _minimal_policy()
+    del policy["max_file_bytes"]
+    config_dir, local_path = _write_config(tmp_path, policies={"claude_auto_memory": policy})
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_policy_invalid_enum_value_raises(tmp_path):
+    policy = _minimal_policy(authority_ceiling="super-admin")
+    config_dir, local_path = _write_config(tmp_path, policies={"claude_auto_memory": policy})
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_default_authority_exceeding_ceiling_raises(tmp_path):
+    policy = _minimal_policy(authority_ceiling="artifact", default_authority="approved")
+    config_dir, local_path = _write_config(tmp_path, policies={"superpowers_docs": policy})
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_default_policy_violating_invariant_raises(tmp_path):
+    policy = _minimal_policy(default_policy="auto-body")  # auto-body requires authority=approved
+    config_dir, local_path = _write_config(tmp_path, policies={"claude_auto_memory": policy})
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_project_aliases_duplicate_key_raises(tmp_path):
+    config_dir, local_path = _write_config(tmp_path)
+    overrides_text = (
+        "documents: {}\n"
+        "project_aliases:\n"
+        "  claude_project_slug:\n"
+        '    "-Users-x-asurada": asurada\n'
+        '    "-Users-x-asurada": asurada-dup\n'
+        "  repo_identity: {}\n"
+    )
+    (config_dir / "metadata-overrides.yaml").write_text(overrides_text, encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_override_unknown_source_root_id_raises(tmp_path):
+    overrides = {
+        "documents": {"nonexistent-root": {"some/file.md": {"authority": "artifact"}}},
+        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+    }
+    config_dir, local_path = _write_config(tmp_path, overrides=overrides)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_override_authority_exceeding_ceiling_raises(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        roots=[{"source_root_id": "auto-mem", "kind": "claude_auto_memory", "path": "/tmp/x", "canonical": False, "required": True}],
+    )
+    overrides = {
+        "documents": {"auto-mem": {"slug/memory/a.md": {"authority": "approved"}}},
+        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+    }
+    config_dir, local_path = _write_config(tmp_path, overrides=overrides, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_override_scope_to_global_on_project_kind_raises(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        roots=[{"source_root_id": "auto-mem", "kind": "claude_auto_memory", "path": "/tmp/x", "canonical": False, "required": True}],
+    )
+    overrides = {
+        "documents": {"auto-mem": {"slug/memory/a.md": {"scope": "global"}}},
+        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+    }
+    config_dir, local_path = _write_config(tmp_path, overrides=overrides, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_override_retrieval_policy_violating_invariant_raises(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        roots=[{"source_root_id": "auto-mem", "kind": "claude_auto_memory", "path": "/tmp/x", "canonical": False, "required": True}],
+    )
+    overrides = {
+        "documents": {"auto-mem": {"slug/memory/a.md": {"retrieval_policy": "auto-body"}}},
+        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+    }
+    config_dir, local_path = _write_config(tmp_path, overrides=overrides, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_approved_memory_root_without_canonical_raises(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        roots=[{"source_root_id": "approved", "kind": "approved_memory", "path": "/tmp/approved", "canonical": False, "required": True}],
+    )
+    config_dir, local_path = _write_config(tmp_path, policies={"approved_memory": _approved_policy()}, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_multiple_canonical_approved_memory_roots_raises(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        roots=[
+            {"source_root_id": "approved-a", "kind": "approved_memory", "path": "/tmp/a", "canonical": True, "required": True},
+            {"source_root_id": "approved-b", "kind": "approved_memory", "path": "/tmp/b", "canonical": True, "required": True},
+        ],
+    )
+    config_dir, local_path = _write_config(tmp_path, policies={"approved_memory": _approved_policy()}, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_single_canonical_approved_memory_root_succeeds(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        roots=[{"source_root_id": "approved", "kind": "approved_memory", "path": "/tmp/approved", "canonical": True, "required": True}],
+    )
+    config_dir, local_path = _write_config(tmp_path, policies={"approved_memory": _approved_policy()}, local=local)
+    config = load_config(config_dir, local_path)
+    assert config.local.roots[0].canonical is True
+
+
+def test_scan_root_follow_symlinks_true_raises(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        scan_roots=[{"scan_root_id": "pg", "path": str(tmp_path), "max_depth": 5, "exclude_dirs": [], "follow_symlinks": True}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_stale_seconds_equal_to_sum_is_rejected(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        wake={"spawn_timeout_seconds": 5, "lock_wait_seconds": 10, "safety_margin_seconds": 30, "stale_seconds": 45},
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_stale_seconds_one_above_sum_is_accepted(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        wake={"spawn_timeout_seconds": 5, "lock_wait_seconds": 10, "safety_margin_seconds": 30, "stale_seconds": 46},
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    config = load_config(config_dir, local_path)
+    assert config.local.wake.stale_seconds == 46
+
+
+def test_default_wake_settings_satisfy_stale_seconds_minimum(tmp_path):
+    config_dir, local_path = _write_config(tmp_path)
+    config = load_config(config_dir, local_path)
+    w = config.local.wake
+    assert w.stale_seconds > w.spawn_timeout_seconds + w.lock_wait_seconds + w.safety_margin_seconds
+
+
+def test_include_globs_bare_string_raises(tmp_path):
+    # YAML "*.md" is a string; tuple("*.md") would silently iterate its characters
+    # instead of erroring, which is exactly the bug this check exists to catch.
+    policy = _minimal_policy(include_globs="*.md")
+    config_dir, local_path = _write_config(tmp_path, policies={"claude_auto_memory": policy})
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_exclude_globs_bare_string_raises(tmp_path):
+    policy = _minimal_policy(exclude_globs="*.md")
+    config_dir, local_path = _write_config(tmp_path, policies={"claude_auto_memory": policy})
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_chunked_string_false_raises(tmp_path):
+    # bool("false") is True in Python; a YAML string must not be silently accepted.
+    policy = _minimal_policy(chunked="false")
+    config_dir, local_path = _write_config(tmp_path, policies={"claude_auto_memory": policy})
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_root_canonical_string_false_raises(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        roots=[{"source_root_id": "auto-mem", "kind": "claude_auto_memory", "path": "/tmp/x", "canonical": "false", "required": True}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_scan_root_follow_symlinks_string_false_raises(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        scan_roots=[{"scan_root_id": "pg", "path": str(tmp_path), "max_depth": 5, "exclude_dirs": [], "follow_symlinks": "false"}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_scan_root_max_depth_negative_raises(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        scan_roots=[{"scan_root_id": "pg", "path": str(tmp_path), "max_depth": -1, "exclude_dirs": [], "follow_symlinks": False}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_scan_root_max_depth_above_32_raises(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        scan_roots=[{"scan_root_id": "pg", "path": str(tmp_path), "max_depth": 33, "exclude_dirs": [], "follow_symlinks": False}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_scan_root_exclude_dirs_bare_string_raises(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        scan_roots=[{"scan_root_id": "pg", "path": str(tmp_path), "max_depth": 5, "exclude_dirs": "node_modules", "follow_symlinks": False}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_max_file_bytes_zero_raises(tmp_path):
+    policy = _minimal_policy(max_file_bytes=0)
+    config_dir, local_path = _write_config(tmp_path, policies={"claude_auto_memory": policy})
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_wake_value_zero_raises(tmp_path):
+    local = _minimal_local(tmp_path, wake={"lock_wait_seconds": 0})
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_default_policy_validated_against_default_authority_not_ceiling(tmp_path):
+    # ceiling=approved would itself allow auto-body, but default_authority=artifact means
+    # documents of this kind default to artifact authority, which auto-body does not allow.
+    policy = _minimal_policy(authority_ceiling="approved", default_authority="artifact", default_policy="auto-body")
+    config_dir, local_path = _write_config(tmp_path, policies={"claude_auto_memory": policy})
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_duplicate_source_root_id_raises(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        roots=[
+            {"source_root_id": "dup", "kind": "claude_auto_memory", "path": "/tmp/a", "canonical": False, "required": True},
+            {"source_root_id": "dup", "kind": "claude_auto_memory", "path": "/tmp/b", "canonical": False, "required": True},
+        ],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_duplicate_scan_root_id_raises(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        scan_roots=[
+            {"scan_root_id": "dup", "path": str(tmp_path / "a"), "max_depth": 5, "exclude_dirs": [], "follow_symlinks": False},
+            {"scan_root_id": "dup", "path": str(tmp_path / "b"), "max_depth": 5, "exclude_dirs": [], "follow_symlinks": False},
+        ],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_discovered_sources_unknown_scan_root_id_raises(tmp_path):
+    local = _minimal_local(tmp_path, discovered_sources=[{"kind": "superpowers_docs", "scan_root_id": "does-not-exist"}])
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_override_relative_path_absolute_raises(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        roots=[{"source_root_id": "auto-mem", "kind": "claude_auto_memory", "path": "/tmp/x", "canonical": False, "required": True}],
+    )
+    overrides = {
+        "documents": {"auto-mem": {"/etc/passwd": {"authority": "artifact"}}},
+        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+    }
+    config_dir, local_path = _write_config(tmp_path, overrides=overrides, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_override_relative_path_with_dot_dot_raises(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        roots=[{"source_root_id": "auto-mem", "kind": "claude_auto_memory", "path": "/tmp/x", "canonical": False, "required": True}],
+    )
+    overrides = {
+        "documents": {"auto-mem": {"../../etc/passwd": {"authority": "artifact"}}},
+        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+    }
+    config_dir, local_path = _write_config(tmp_path, overrides=overrides, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_discovered_sources_unknown_kind_raises(tmp_path):
+    # Must fail at load time, not three calls later with a bare KeyError out of
+    # run_inventory()'s ADAPTERS[kind]/config.policies[kind] lookups.
+    local = _minimal_local(
+        tmp_path,
+        scan_roots=[{"scan_root_id": "pg", "path": str(tmp_path), "max_depth": 5, "exclude_dirs": [], "follow_symlinks": False}],
+        discovered_sources=[{"kind": "unknown_kind", "scan_root_id": "pg"}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_root_relative_path_raises(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        roots=[{"source_root_id": "auto-mem", "kind": "claude_auto_memory", "path": "relative/path", "canonical": False, "required": True}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_scan_root_relative_path_raises(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        scan_roots=[{"scan_root_id": "pg", "path": "relative/path", "max_depth": 5, "exclude_dirs": [], "follow_symlinks": False}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_state_dir_relative_path_raises(tmp_path):
+    local = _minimal_local(tmp_path, state_dir="relative/state")
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_db_path_relative_path_raises(tmp_path):
+    local = _minimal_local(tmp_path, db_path="relative/index.db")
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_claude_project_slug_aliases_bare_string_raises(tmp_path):
+    overrides = {"documents": {}, "project_aliases": {"claude_project_slug": "not-a-mapping", "repo_identity": {}}}
+    config_dir, local_path = _write_config(tmp_path, overrides=overrides)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_repo_identity_aliases_bare_string_raises(tmp_path):
+    overrides = {"documents": {}, "project_aliases": {"claude_project_slug": {}, "repo_identity": "not-a-mapping"}}
+    config_dir, local_path = _write_config(tmp_path, overrides=overrides)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_status_map_bare_string_raises(tmp_path):
+    policy = _minimal_policy(status_map="not-a-mapping")
+    config_dir, local_path = _write_config(tmp_path, policies={"claude_auto_memory": policy})
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_documents_namespace_bare_string_raises(tmp_path):
+    overrides = {"documents": "not-a-mapping", "project_aliases": {"claude_project_slug": {}, "repo_identity": {}}}
+    config_dir, local_path = _write_config(tmp_path, overrides=overrides)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_documents_entry_value_bare_string_raises(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        roots=[{"source_root_id": "auto-mem", "kind": "claude_auto_memory", "path": "/tmp/x", "canonical": False, "required": True}],
+    )
+    overrides = {
+        "documents": {"auto-mem": {"a.md": "not-a-mapping"}},
+        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+    }
+    config_dir, local_path = _write_config(tmp_path, overrides=overrides, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_status_map_empty_string_falsey_wrong_type_raises(tmp_path):
+    # "" is falsey, same as the {} default — a naive `value or {}` would silently treat it
+    # as "not provided" instead of validating its actual (wrong) type.
+    policy = _minimal_policy(status_map="")
+    config_dir, local_path = _write_config(tmp_path, policies={"claude_auto_memory": policy})
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_documents_empty_list_falsey_wrong_type_raises(tmp_path):
+    overrides = {"documents": [], "project_aliases": {"claude_project_slug": {}, "repo_identity": {}}}
+    config_dir, local_path = _write_config(tmp_path, overrides=overrides)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_project_aliases_empty_list_falsey_wrong_type_raises(tmp_path):
+    overrides = {"documents": {}, "project_aliases": []}
+    config_dir, local_path = _write_config(tmp_path, overrides=overrides)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_source_policies_top_level_list_raises(tmp_path):
+    config_dir, local_path = _write_config(tmp_path, policies=["not", "a", "mapping"])
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_roots_top_level_mapping_raises(tmp_path):
+    local = _minimal_local(tmp_path, roots={"not": "a-list"})
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_roots_entry_bare_string_raises(tmp_path):
+    local = _minimal_local(tmp_path, roots=["just-a-string"])
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_root_source_root_id_numeric_raises(tmp_path):
+    # Previously ACCEPTED: `entry["source_root_id"]` was used as-is with no type check, so
+    # a YAML integer flowed straight into SourceRoot.source_root_id (typed as str).
+    local = _minimal_local(
+        tmp_path,
+        roots=[{"source_root_id": 123, "kind": "claude_auto_memory", "path": "/tmp/x", "canonical": False, "required": True}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_scan_root_scan_root_id_numeric_raises(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        scan_roots=[{"scan_root_id": 123, "path": str(tmp_path), "max_depth": 5, "exclude_dirs": [], "follow_symlinks": False}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_root_missing_source_root_id_raises_config_error_not_bare_keyerror(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        roots=[{"kind": "claude_auto_memory", "path": "/tmp/x", "canonical": False, "required": True}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_scan_root_missing_scan_root_id_raises_config_error_not_bare_keyerror(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        scan_roots=[{"path": str(tmp_path), "max_depth": 5, "exclude_dirs": [], "follow_symlinks": False}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_missing_state_dir_raises_config_error_not_bare_keyerror(tmp_path):
+    local = _minimal_local(tmp_path)
+    del local["state_dir"]
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_missing_db_path_raises_config_error_not_bare_keyerror(tmp_path):
+    local = _minimal_local(tmp_path)
+    del local["db_path"]
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_root_kind_unhashable_list_raises_config_error_not_bare_typeerror(tmp_path):
+    # Previously: `kind not in KNOWN_KINDS` with kind=[] raised a bare
+    # `TypeError: unhashable type: 'list'` (membership-testing a list against a frozenset),
+    # instead of a ConfigError naming the field.
+    local = _minimal_local(
+        tmp_path,
+        roots=[{"source_root_id": "r", "kind": [], "path": "/tmp/x", "canonical": False, "required": True}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_discovered_source_kind_unhashable_list_raises_config_error_not_bare_typeerror(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        scan_roots=[{"scan_root_id": "pg", "path": str(tmp_path), "max_depth": 5, "exclude_dirs": [], "follow_symlinks": False}],
+        discovered_sources=[{"kind": [], "scan_root_id": "pg"}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_config_error_message_includes_filename_and_indexed_location(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        scan_roots=[
+            {"scan_root_id": "a", "path": str(tmp_path), "max_depth": 5, "exclude_dirs": [], "follow_symlinks": False},
+            {"scan_root_id": "b", "path": "relative/path", "max_depth": 5, "exclude_dirs": [], "follow_symlinks": False},
+        ],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError) as exc_info:
+        load_config(config_dir, local_path)
+    message = str(exc_info.value)
+    assert "sources.local.yaml" in message
+    assert "scan_roots[1]" in message
+    assert "path" in message

@@ -1,0 +1,450 @@
+"""Strict YAML loading and cross-validation for AppConfig (spec 3.2, Task 4 validation rules)."""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from agent_context.config.models import (
+    KNOWN_KINDS,
+    AppConfig,
+    DiscoveredSource,
+    DocumentOverride,
+    LocalConfig,
+    Overrides,
+    ScanRoot,
+    SourceKindPolicy,
+    SourceRoot,
+    StatusMapping,
+    WakeSettings,
+)
+from agent_context.metadata.enums import AUTHORITY_TRUST, Authority, Lifecycle, RetrievalPolicy, Scope
+
+
+class ConfigError(Exception):
+    pass
+
+
+class _DuplicateKeyError(Exception):
+    def __init__(self, key: str) -> None:
+        self.key = key
+        super().__init__(f"duplicate key: {key!r}")
+
+
+class _StrictUniqueKeyLoader(yaml.SafeLoader):
+    pass
+
+
+def _construct_mapping_no_duplicates(loader: yaml.SafeLoader, node: yaml.MappingNode) -> dict[Any, Any]:
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=True)
+        if key in mapping:
+            raise _DuplicateKeyError(str(key))
+        mapping[key] = loader.construct_object(value_node, deep=True)
+    return mapping
+
+
+_StrictUniqueKeyLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping_no_duplicates
+)
+
+
+def load_yaml_strict(path: Path) -> Any:
+    text = path.read_text(encoding="utf-8")
+    try:
+        return yaml.load(text, Loader=_StrictUniqueKeyLoader)
+    except _DuplicateKeyError as exc:
+        raise ConfigError(f"{path}: duplicate key {exc.key!r}") from exc
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"{path}: invalid YAML: {exc}") from exc
+
+
+def _require_enum(value: Any, enum_cls: type, context: str) -> Any:
+    if value is None:
+        raise ConfigError(f"{context}: required field is missing")
+    try:
+        return enum_cls(value)
+    except ValueError as exc:
+        raise ConfigError(f"{context}: invalid {enum_cls.__name__} value {value!r}") from exc
+
+
+def _optional_enum(value: Any, enum_cls: type, context: str) -> Any:
+    if value is None:
+        return None
+    try:
+        return enum_cls(value)
+    except ValueError as exc:
+        raise ConfigError(f"{context}: invalid {enum_cls.__name__} value {value!r}") from exc
+
+
+def _require_string_list(value: Any, context: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ConfigError(f"{context}: must be a list of strings, got {value!r}")
+    return tuple(value)
+
+
+def _require_bool(value: Any, context: str) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"{context}: must be a boolean, got {value!r}")
+    return value
+
+
+def _require_int(value: Any, context: str, *, minimum: int | None = None, maximum: int | None = None) -> int:
+    # isinstance(True, int) is True in Python, so bool must be excluded explicitly or a
+    # YAML "true"/"false" would silently pass as 1/0.
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(f"{context}: must be an integer, got {value!r}")
+    if minimum is not None and value < minimum:
+        raise ConfigError(f"{context}: must be >= {minimum}, got {value}")
+    if maximum is not None and value > maximum:
+        raise ConfigError(f"{context}: must be <= {maximum}, got {value}")
+    return value
+
+
+def _validate_relative_path(relative_path: Any, context: str) -> None:
+    if not isinstance(relative_path, str):
+        raise ConfigError(f"{context}: relative_path must be a string, got {relative_path!r}")
+    if relative_path.startswith("/"):
+        raise ConfigError(f"{context}: relative_path must not be absolute: {relative_path!r}")
+    if ".." in relative_path.split("/"):
+        raise ConfigError(f"{context}: relative_path must not contain '..': {relative_path!r}")
+
+
+def _require_absolute_path(value: Any, context: str) -> Path:
+    if not isinstance(value, str):
+        raise ConfigError(f"{context}: must be a string path, got {value!r}")
+    expanded = Path(value).expanduser()
+    if not expanded.is_absolute():
+        raise ConfigError(f"{context}: must be absolute, got {value!r}")
+    return expanded
+
+
+def _require_mapping(value: Any, context: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ConfigError(f"{context}: must be a mapping, got {value!r}")
+    for key in value:
+        if not isinstance(key, str):
+            raise ConfigError(f"{context}: keys must be strings, got {key!r}")
+    return value
+
+
+def _require_string_mapping(value: Any, context: str) -> Mapping[str, str]:
+    mapping = _require_mapping(value, context)
+    for key, val in mapping.items():
+        if not isinstance(val, str):
+            raise ConfigError(f"{context}: value for key {key!r} must be a string, got {val!r}")
+    return mapping
+
+
+def _require_list(value: Any, context: str) -> list[Any]:
+    if not isinstance(value, list):
+        raise ConfigError(f"{context}: must be a list, got {value!r}")
+    return value
+
+
+# These three apply the {}/[] default ONLY when a value is genuinely absent (missing key,
+# or an explicit YAML `null`) — never for a falsey-but-wrong-type value like "" or [] where
+# a mapping is expected, or "" where a list is expected. A naive `value or {}` treats any
+# falsey value as "not provided", which silently turns a wrong-type config value into an
+# empty, "valid-looking" default instead of raising; these helpers validate the value's
+# actual type whenever one was actually provided.
+def _optional_mapping(value: Any, context: str) -> Mapping[str, Any]:
+    if value is None:
+        return {}
+    return _require_mapping(value, context)
+
+
+def _optional_string_mapping(value: Any, context: str) -> Mapping[str, str]:
+    if value is None:
+        return {}
+    return _require_string_mapping(value, context)
+
+
+def _optional_list(value: Any, context: str) -> list[Any]:
+    if value is None:
+        return []
+    return _require_list(value, context)
+
+
+def _required_field(mapping: Mapping[str, Any], key: str, location: str) -> Any:
+    # `location` is the field's OWN location string (e.g. f"{context}.{key}"), already
+    # including the field name — consistent with every other _require_* helper here, which
+    # all take a pre-composed location/context string rather than building one internally.
+    # This is the ONLY way a required scalar/mapping field should ever be read off a parsed
+    # YAML mapping in this module: a raw `mapping[key]` raises a bare, location-less
+    # KeyError on a missing field instead of a ConfigError that says where the problem is.
+    if key not in mapping:
+        raise ConfigError(f"{location}: required field is missing")
+    return mapping[key]
+
+
+def _require_string(value: Any, location: str) -> str:
+    if not isinstance(value, str):
+        raise ConfigError(f"{location}: must be a string, got {value!r}")
+    return value
+
+
+def _validate_policy_against_authority(context: str, policy_value: RetrievalPolicy, authority: Authority) -> None:
+    if policy_value == RetrievalPolicy.AUTO_BODY and authority != Authority.APPROVED:
+        raise ConfigError(f"{context}: auto-body is only allowed for authority=approved")
+    if policy_value == RetrievalPolicy.AUTO_HINT and authority not in (Authority.APPROVED, Authority.AUTO_MEMORY):
+        raise ConfigError(f"{context}: auto-hint is only allowed for authority approved or auto-memory")
+
+
+_REQUIRED_POLICY_FIELDS = (
+    "authority_ceiling", "default_authority", "default_scope", "default_policy",
+    "include_globs", "exclude_globs", "max_file_bytes", "chunked",
+)
+
+
+def _parse_policies(data: Mapping[str, Any]) -> dict[str, SourceKindPolicy]:
+    policies: dict[str, SourceKindPolicy] = {}
+    for source_kind, fields in data.items():
+        if not isinstance(fields, Mapping):
+            raise ConfigError(f"source-policies.yaml: {source_kind} must be a mapping")
+        missing = [f for f in _REQUIRED_POLICY_FIELDS if f not in fields]
+        if missing:
+            raise ConfigError(f"source-policies.yaml: {source_kind} missing fields {missing}")
+
+        status_map: dict[str, StatusMapping] = {}
+        status_map_raw = _optional_mapping(fields.get("status_map"), f"source-policies.yaml: {source_kind}.status_map")
+        for key, mapping_fields in status_map_raw.items():
+            mapping_fields = _optional_mapping(mapping_fields, f"source-policies.yaml: {source_kind}.status_map.{key}")
+            review_state = mapping_fields.get("review_state")
+            if review_state is not None and not isinstance(review_state, str):
+                raise ConfigError(
+                    f"source-policies.yaml: {source_kind}.status_map.{key}.review_state: must be a string, got {review_state!r}"
+                )
+            status_map[key] = StatusMapping(
+                review_state=review_state,
+                lifecycle=_optional_enum(mapping_fields.get("lifecycle"), Lifecycle, f"{source_kind}.status_map.{key}"),
+            )
+
+        policy = SourceKindPolicy(
+            source_kind=source_kind,
+            authority_ceiling=_require_enum(
+                _required_field(fields, "authority_ceiling", f"{source_kind}.authority_ceiling"), Authority, f"{source_kind}.authority_ceiling"
+            ),
+            default_authority=_require_enum(
+                _required_field(fields, "default_authority", f"{source_kind}.default_authority"), Authority, f"{source_kind}.default_authority"
+            ),
+            default_scope=_require_enum(
+                _required_field(fields, "default_scope", f"{source_kind}.default_scope"), Scope, f"{source_kind}.default_scope"
+            ),
+            default_policy=_require_enum(
+                _required_field(fields, "default_policy", f"{source_kind}.default_policy"), RetrievalPolicy, f"{source_kind}.default_policy"
+            ),
+            include_globs=_require_string_list(
+                _required_field(fields, "include_globs", f"{source_kind}.include_globs"), f"{source_kind}.include_globs"
+            ),
+            exclude_globs=_require_string_list(
+                _required_field(fields, "exclude_globs", f"{source_kind}.exclude_globs"), f"{source_kind}.exclude_globs"
+            ),
+            status_map=status_map,
+            max_file_bytes=_require_int(
+                _required_field(fields, "max_file_bytes", f"{source_kind}.max_file_bytes"), f"{source_kind}.max_file_bytes", minimum=1
+            ),
+            chunked=_require_bool(_required_field(fields, "chunked", f"{source_kind}.chunked"), f"{source_kind}.chunked"),
+        )
+        if AUTHORITY_TRUST[policy.default_authority] > AUTHORITY_TRUST[policy.authority_ceiling]:
+            raise ConfigError(
+                f"{source_kind}: default_authority {policy.default_authority} exceeds authority_ceiling {policy.authority_ceiling}"
+            )
+        # Validated against default_authority (the value a document actually gets when
+        # nothing overrides it), not authority_ceiling (only the upper bound a frontmatter
+        # or override could reach). A kind whose default_authority is artifact but whose
+        # ceiling is approved must still not default to auto-body.
+        _validate_policy_against_authority(f"{source_kind}.default_policy", policy.default_policy, policy.default_authority)
+        policies[source_kind] = policy
+    return policies
+
+
+def _parse_overrides(data: Mapping[str, Any]) -> Overrides:
+    documents_raw = _optional_mapping(data.get("documents"), "metadata-overrides.yaml: documents")
+    documents: dict[tuple[str, str], DocumentOverride] = {}
+    for source_root_id, by_path in documents_raw.items():
+        by_path = _require_mapping(by_path, f"metadata-overrides.yaml: documents.{source_root_id}")
+        for relative_path, override_fields in by_path.items():
+            _validate_relative_path(relative_path, f"metadata-overrides.yaml: documents.{source_root_id}")
+            override_fields = _optional_mapping(
+                override_fields, f"metadata-overrides.yaml: documents.{source_root_id}.{relative_path}"
+            )
+            documents[(source_root_id, relative_path)] = DocumentOverride(
+                source_root_id=source_root_id,
+                relative_path=relative_path,
+                authority=_optional_enum(override_fields.get("authority"), Authority, "documents"),
+                lifecycle=_optional_enum(override_fields.get("lifecycle"), Lifecycle, "documents"),
+                scope=_optional_enum(override_fields.get("scope"), Scope, "documents"),
+                retrieval_policy=_optional_enum(override_fields.get("retrieval_policy"), RetrievalPolicy, "documents"),
+            )
+
+    aliases_raw = _optional_mapping(data.get("project_aliases"), "metadata-overrides.yaml: project_aliases")
+    claude_slug_aliases = _optional_string_mapping(
+        aliases_raw.get("claude_project_slug"), "metadata-overrides.yaml: project_aliases.claude_project_slug"
+    )
+    repo_identity_aliases = _optional_string_mapping(
+        aliases_raw.get("repo_identity"), "metadata-overrides.yaml: project_aliases.repo_identity"
+    )
+    return Overrides(
+        documents=documents,
+        claude_slug_aliases=dict(claude_slug_aliases),
+        repo_identity_aliases=dict(repo_identity_aliases),
+    )
+
+
+def _validate_overrides(overrides: Overrides, policies: Mapping[str, SourceKindPolicy], roots: Sequence[SourceRoot]) -> None:
+    roots_by_id = {r.source_root_id: r for r in roots}
+    for (source_root_id, relative_path), override in overrides.documents.items():
+        root = roots_by_id.get(source_root_id)
+        if root is None:
+            raise ConfigError(f"documents override references unknown source_root_id {source_root_id!r}")
+        policy = policies[root.kind]
+        context = f"documents[{source_root_id}][{relative_path}]"
+
+        if override.authority is not None and AUTHORITY_TRUST[override.authority] > AUTHORITY_TRUST[policy.authority_ceiling]:
+            raise ConfigError(f"{context}: authority override exceeds ceiling for kind {root.kind}")
+
+        if override.scope == Scope.GLOBAL and policy.default_scope == Scope.PROJECT:
+            raise ConfigError(f"{context}: cannot override a project-scoped kind to global")
+
+        if override.retrieval_policy is not None:
+            effective_authority = override.authority or policy.default_authority
+            _validate_policy_against_authority(context, override.retrieval_policy, effective_authority)
+
+
+def _wake_int(wake_raw: Mapping[str, Any], key: str, default: int) -> int:
+    if key not in wake_raw:
+        return default
+    return _require_int(_required_field(wake_raw, key, f"wake.{key}"), f"wake.{key}", minimum=1)
+
+
+def _parse_local_config(data: Mapping[str, Any], policies: Mapping[str, SourceKindPolicy], source_name: str) -> LocalConfig:
+    roots: list[SourceRoot] = []
+    seen_source_root_ids: set[str] = set()
+    for i, entry in enumerate(_optional_list(data.get("roots"), f"{source_name}: roots")):
+        context = f"{source_name}: roots[{i}]"
+        entry = _require_mapping(entry, context)
+        # _require_string BEFORE the `in KNOWN_KINDS`/`in policies` membership checks: both
+        # are set/dict membership tests, which raise a bare TypeError ("unhashable type")
+        # instead of a ConfigError if kind is e.g. a list — it must be proven to be a
+        # string first.
+        kind = _require_string(_required_field(entry, "kind", f"{context}.kind"), f"{context}.kind")
+        # Both checks matter: KNOWN_KINDS catches a kind this codebase has never heard of
+        # (e.g. a typo); the policies check catches a real kind that THIS config simply
+        # didn't define a source-policies.yaml entry for. Checking only `kind in policies`
+        # (the old behavior) let an unknown kind that also has no policy entry raise here
+        # correctly, but gave no separate signal for "known kind, forgot the adapter is
+        # even registered" — and discovered_sources.kind had no check at all, so an unknown
+        # kind there loaded fine and only blew up later as a bare KeyError inside
+        # run_inventory()'s ADAPTERS[kind] / config.policies[kind] lookups.
+        if kind not in KNOWN_KINDS:
+            raise ConfigError(f"{context}.kind: unknown kind {kind!r}")
+        if kind not in policies:
+            raise ConfigError(f"{context}.kind: {kind!r} has no source-policies.yaml entry")
+        source_root_id = _require_string(
+            _required_field(entry, "source_root_id", f"{context}.source_root_id"), f"{context}.source_root_id"
+        )
+        if source_root_id in seen_source_root_ids:
+            raise ConfigError(f"{context}.source_root_id: duplicate source_root_id {source_root_id!r}")
+        seen_source_root_ids.add(source_root_id)
+        roots.append(
+            SourceRoot(
+                source_root_id=source_root_id,
+                kind=kind,
+                path=_require_absolute_path(_required_field(entry, "path", f"{context}.path"), f"{context}.path"),
+                canonical=_require_bool(entry.get("canonical", False), f"{context}.canonical"),
+                required=_require_bool(entry.get("required", True), f"{context}.required"),
+            )
+        )
+
+    approved_roots = [r for r in roots if r.kind == "approved_memory"]
+    canonical_approved_roots = [r for r in approved_roots if r.canonical]
+    if approved_roots and not canonical_approved_roots:
+        raise ConfigError(f"{source_name}: an approved_memory root must have canonical: true")
+    if len(canonical_approved_roots) > 1:
+        raise ConfigError(f"{source_name}: at most one canonical approved_memory root is allowed")
+
+    scan_roots: list[ScanRoot] = []
+    seen_scan_root_ids: set[str] = set()
+    for i, entry in enumerate(_optional_list(data.get("scan_roots"), f"{source_name}: scan_roots")):
+        context = f"{source_name}: scan_roots[{i}]"
+        entry = _require_mapping(entry, context)
+        scan_root_id = _require_string(
+            _required_field(entry, "scan_root_id", f"{context}.scan_root_id"), f"{context}.scan_root_id"
+        )
+        if scan_root_id in seen_scan_root_ids:
+            raise ConfigError(f"{context}.scan_root_id: duplicate scan_root_id {scan_root_id!r}")
+        seen_scan_root_ids.add(scan_root_id)
+        if _require_bool(entry.get("follow_symlinks", False), f"{context}.follow_symlinks"):
+            raise ConfigError(f"{context}.follow_symlinks: must be false")
+        scan_roots.append(
+            ScanRoot(
+                scan_root_id=scan_root_id,
+                path=_require_absolute_path(_required_field(entry, "path", f"{context}.path"), f"{context}.path"),
+                max_depth=_require_int(
+                    _required_field(entry, "max_depth", f"{context}.max_depth"), f"{context}.max_depth", minimum=0, maximum=32
+                ),
+                exclude_dirs=_require_string_list(entry.get("exclude_dirs", []), f"{context}.exclude_dirs"),
+                follow_symlinks=False,
+            )
+        )
+
+    discovered_sources: list[DiscoveredSource] = []
+    for i, entry in enumerate(_optional_list(data.get("discovered_sources"), f"{source_name}: discovered_sources")):
+        context = f"{source_name}: discovered_sources[{i}]"
+        entry = _require_mapping(entry, context)
+        kind = _require_string(_required_field(entry, "kind", f"{context}.kind"), f"{context}.kind")
+        if kind not in KNOWN_KINDS:
+            raise ConfigError(f"{context}.kind: unknown kind {kind!r}")
+        if kind not in policies:
+            raise ConfigError(f"{context}.kind: {kind!r} has no source-policies.yaml entry")
+        scan_root_id = _require_string(
+            _required_field(entry, "scan_root_id", f"{context}.scan_root_id"), f"{context}.scan_root_id"
+        )
+        if scan_root_id not in seen_scan_root_ids:
+            raise ConfigError(f"{context}.scan_root_id: unknown scan_root_id {scan_root_id!r}")
+        discovered_sources.append(DiscoveredSource(kind=kind, scan_root_id=scan_root_id))
+
+    wake_raw = _optional_mapping(data.get("wake"), f"{source_name}: wake")
+    wake = WakeSettings(
+        lock_wait_seconds=_wake_int(wake_raw, "lock_wait_seconds", 10),
+        stale_seconds=_wake_int(wake_raw, "stale_seconds", 60),
+        guard_wait_ms=_wake_int(wake_raw, "guard_wait_ms", 50),
+        spawn_timeout_seconds=_wake_int(wake_raw, "spawn_timeout_seconds", 5),
+        safety_margin_seconds=_wake_int(wake_raw, "safety_margin_seconds", 30),
+    )
+    required_minimum = wake.spawn_timeout_seconds + wake.lock_wait_seconds + wake.safety_margin_seconds
+    if wake.stale_seconds <= required_minimum:
+        raise ConfigError(
+            f"{source_name}: wake.stale_seconds ({wake.stale_seconds}) must be strictly greater than "
+            f"spawn_timeout_seconds + lock_wait_seconds + safety_margin_seconds ({required_minimum})"
+        )
+
+    return LocalConfig(
+        roots=tuple(roots),
+        scan_roots=tuple(scan_roots),
+        discovered_sources=tuple(discovered_sources),
+        wake=wake,
+        state_dir=_require_absolute_path(
+            _required_field(data, "state_dir", f"{source_name}: state_dir"), f"{source_name}: state_dir"
+        ),
+        db_path=_require_absolute_path(
+            _required_field(data, "db_path", f"{source_name}: db_path"), f"{source_name}: db_path"
+        ),
+    )
+
+
+def load_config(repo_config_dir: Path, local_config_path: Path) -> AppConfig:
+    policies_raw = _optional_mapping(load_yaml_strict(repo_config_dir / "source-policies.yaml"), "source-policies.yaml")
+    overrides_raw = _optional_mapping(load_yaml_strict(repo_config_dir / "metadata-overrides.yaml"), "metadata-overrides.yaml")
+    local_raw = _optional_mapping(load_yaml_strict(local_config_path), local_config_path.name)
+
+    policies = _parse_policies(policies_raw)
+    overrides = _parse_overrides(overrides_raw)
+    local = _parse_local_config(local_raw, policies, local_config_path.name)
+    _validate_overrides(overrides, policies, local.roots)
+
+    return AppConfig(policies=policies, overrides=overrides, local=local)

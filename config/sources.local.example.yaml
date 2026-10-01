@@ -1,0 +1,55 @@
+roots:
+  - source_root_id: approved-memory
+    kind: approved_memory
+    path: /ABSOLUTE/PATH/TO/ai-agent-config/memories/approved
+    canonical: true
+    required: true
+  - source_root_id: review-memory
+    kind: review_memory
+    path: /ABSOLUTE/PATH/TO/ai-agent-config/memories/review
+    canonical: false
+    required: true
+  - source_root_id: claude-auto-memory
+    kind: claude_auto_memory
+    path: /ABSOLUTE/PATH/TO/.claude/projects
+    canonical: false
+    required: true
+  - source_root_id: codex-rollout-summaries
+    kind: codex_rollout_summaries
+    path: /ABSOLUTE/PATH/TO/.codex/memories/rollout_summaries
+    canonical: false
+    required: true
+  - source_root_id: codex-raw-memories
+    kind: codex_raw_memories
+    path: /ABSOLUTE/PATH/TO/.codex/memories/raw_memories.md
+    canonical: false
+    required: true
+
+scan_roots:
+  - scan_root_id: playground
+    path: /ABSOLUTE/PATH/TO/playground
+    max_depth: 5
+    exclude_dirs:
+      - node_modules
+      - .git
+      - .venv
+      - vendor
+      - dist
+      - build
+    follow_symlinks: false
+
+discovered_sources:
+  - kind: superpowers_docs
+    scan_root_id: playground
+  - kind: remember_notes
+    scan_root_id: playground
+
+wake:
+  lock_wait_seconds: 10
+  stale_seconds: 60
+  guard_wait_ms: 50
+  spawn_timeout_seconds: 5
+  safety_margin_seconds: 30
+
+state_dir: /ABSOLUTE/PATH/TO/.local/state/agent-context
+db_path: /ABSOLUTE/PATH/TO/.local/state/agent-context/index.db

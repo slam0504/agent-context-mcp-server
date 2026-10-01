@@ -1,0 +1,7 @@
+documents: {}
+
+project_aliases:
+  claude_project_slug:
+    "-Users-eason-tseng-playground-asurada": asurada
+    "-Users-eason-tseng-playground-project-asurada": asurada
+  repo_identity: {}
