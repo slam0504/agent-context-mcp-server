@@ -99,3 +99,60 @@ def test_codex_rollout_summaries_parse_detects_stale_marker_heading(tmp_path, wr
     ctx = _ctx("codex_rollout_summaries", tmp_path)
     doc = _parse_file(CodexRolloutSummariesAdapter(), ctx, path, tmp_path)
     assert any(s.signal == "explicit_stale_marker" for s in doc.signals)
+
+
+def test_codex_raw_memories_enumerate_yields_single_file_when_root_is_a_file(tmp_path, write_bytes_file):
+    path = write_bytes_file(tmp_path / "raw_memories.md", b"Some unstructured content.\n")
+    ctx = _ctx("codex_raw_memories", path, chunked=True, max_file_bytes=4_000_000)
+    files = list(CodexRawMemoriesAdapter().enumerate(ctx, path))
+    assert len(files) == 1
+    assert files[0].relative_path == "raw_memories.md"
+    assert files[0].canonical_path == path
+
+
+def test_codex_raw_memories_enumerate_yields_nothing_when_root_is_not_a_file(tmp_path):
+    missing = tmp_path / "does-not-exist.md"
+    ctx = _ctx("codex_raw_memories", missing, chunked=True, max_file_bytes=4_000_000)
+    assert list(CodexRawMemoriesAdapter().enumerate(ctx, missing)) == []
+
+
+def test_codex_raw_memories_enumerate_propagates_oserror_from_root_stat(tmp_path, write_bytes_file, monkeypatch):
+    # root_path.is_file() is NOT used (see enumerate()'s own comment): on Python 3.14,
+    # Path.is_file() delegates to os.path.isfile(), which calls the module-level os.stat()
+    # and itself catches OSError, returning False — so a PermissionError while stat'ing
+    # root_path would silently yield zero files with no error instead of surfacing as an
+    # enumeration_error, indistinguishable from "raw_memories.md just doesn't exist yet".
+    # Patching os.stat (not Path.stat) is what actually exercises that swallow path, since
+    # is_file()/isfile() never go through the Path.stat() method at all.
+    import os
+
+    path = write_bytes_file(tmp_path / "raw_memories.md", b"Some unstructured content.\n")
+    ctx = _ctx("codex_raw_memories", path, chunked=True, max_file_bytes=4_000_000)
+
+    real_stat = os.stat
+
+    def _flaky_stat(p, *args, **kwargs):
+        if os.fspath(p) == str(path):
+            raise PermissionError("simulated permission error")
+        return real_stat(p, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", _flaky_stat)
+    with pytest.raises(OSError):
+        list(CodexRawMemoriesAdapter().enumerate(ctx, path))
+
+
+def test_codex_raw_memories_parse_has_no_ownership_hints(tmp_path, write_bytes_file):
+    path = write_bytes_file(tmp_path / "raw_memories.md", b"Just a single unstructured paragraph.\n")
+    ctx = _ctx("codex_raw_memories", path, chunked=True, max_file_bytes=4_000_000)
+    doc = _parse_file(CodexRawMemoriesAdapter(), ctx, path, path, relative_path="raw_memories.md")
+    assert doc.ownership_hints == ()
+
+
+def test_codex_raw_memories_parse_chunks_large_unstructured_content(tmp_path, write_bytes_file):
+    paragraphs = "\n\n".join(f"Paragraph {i} with some filler text to pad it out a bit." for i in range(100))
+    path = write_bytes_file(tmp_path / "raw_memories.md", paragraphs.encode("utf-8"))
+    ctx = _ctx("codex_raw_memories", path, chunked=True, max_file_bytes=4_000_000)
+    doc = _parse_file(CodexRawMemoriesAdapter(), ctx, path, path, relative_path="raw_memories.md")
+    assert len(doc.chunks) > 1
+    for chunk in doc.chunks:
+        assert len(chunk.text) <= 1500

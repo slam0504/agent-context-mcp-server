@@ -96,3 +96,45 @@ class CodexRolloutSummariesAdapter:
             signals=tuple(signals), doc_timestamp=doc_timestamp, doc_timestamp_source=doc_timestamp_source,
             memory_type=None,
         )
+
+
+class CodexRawMemoriesAdapter:
+    kind = "codex_raw_memories"
+    version = "v1"
+
+    def enumerate(self, ctx: AdapterContext, root_path: Path) -> Iterator[SourceFile]:
+        assert ctx.root is not None
+        # root_path.is_file() is deliberately NOT used: on Python 3.14 it catches OSError
+        # internally and returns False, so a PermissionError while stat'ing root_path would
+        # silently yield zero files with no error instead of surfacing as an
+        # enumeration_error. .stat() (follows symlinks, same as is_file()'s semantics) is
+        # called directly instead; FileNotFoundError means "nothing to enumerate" (the
+        # normal case when root_path isn't configured/created yet), any other OSError
+        # propagates to the caller as a whole-source enumeration failure.
+        try:
+            st = root_path.stat()
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(st.st_mode):
+            return
+        yield SourceFile(
+            source_root_id=ctx.root.source_root_id, relative_path=root_path.name,
+            canonical_path=root_path, size=st.st_size, mtime_ns=st.st_mtime_ns,
+        )
+
+    def parse(self, snap: SourceSnapshot, ctx: AdapterContext) -> ParsedDocument:
+        text = normalize_text(snap.data.decode("utf-8"))
+        fm = Frontmatter(present=False, data={}, raw_lines=(), start_line=0, body=text, body_start_line=1, issues=())
+        title, summary = _title_and_summary_from_body(fm)
+
+        signals = []
+        for signal in (explicit_stale_marker_v1(fm), lifecycle_words_v1(fm.body)):
+            if signal is not None:
+                signals.append(signal)
+
+        return ParsedDocument(
+            file=snap.file, content_hash=snap.content_hash, title=title, summary=summary,
+            chunks=chunk_markdown(fm.body, fm.body_start_line),
+            candidates=MetadataCandidates(frontmatter=fm), ownership_hints=(),
+            signals=tuple(signals), doc_timestamp=None, doc_timestamp_source=None, memory_type=None,
+        )
