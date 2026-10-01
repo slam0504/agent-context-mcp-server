@@ -1,0 +1,97 @@
+# tests/adapters/test_artifacts.py
+from pathlib import Path
+
+from agent_context.adapters.artifacts import RememberNotesAdapter, SuperpowersDocsAdapter
+from agent_context.adapters.base import AdapterContext, ParsedDocument, SourceFile, read_snapshot
+from agent_context.adapters.discovery import RepoRecord
+from agent_context.config.models import SourceKindPolicy
+from agent_context.metadata.enums import Authority, RetrievalPolicy, Scope
+
+
+def _policy(kind, include_globs, exclude_globs=()):
+    return SourceKindPolicy(
+        source_kind=kind, authority_ceiling=Authority.ARTIFACT, default_authority=Authority.ARTIFACT,
+        default_scope=Scope.PROJECT, default_policy=RetrievalPolicy.MANUAL_ONLY,
+        include_globs=include_globs, exclude_globs=exclude_globs, status_map={},
+        max_file_bytes=1_000_000, chunked=False,
+    )
+
+
+def _repo_record(main_checkout: Path, status="ok", repo_identity="github.com/acme/repo"):
+    return RepoRecord(repo_identity=repo_identity, common_dir=main_checkout / ".git", main_checkout=main_checkout, status=status, scan_root_id="pg")
+
+
+def _ctx(policy, repo):
+    return AdapterContext(root=None, repo=repo, policy=policy)
+
+
+def _parse_file(adapter, ctx, path: Path, root_path: Path, source_root_id: str) -> ParsedDocument:
+    stat = path.stat()
+    relative = path.relative_to(root_path).as_posix()
+    source_file = SourceFile(source_root_id=source_root_id, relative_path=relative, canonical_path=path, size=stat.st_size, mtime_ns=stat.st_mtime_ns)
+    snap = read_snapshot(source_file, root_path, max_bytes=ctx.policy.max_file_bytes, chunked=ctx.policy.chunked)
+    return adapter.parse(snap, ctx)
+
+
+def test_superpowers_docs_enumerate_finds_plans_and_specs(tmp_path, write_bytes_file):
+    write_bytes_file(tmp_path / "docs" / "superpowers" / "plans" / "2026-10-01-a.md", b"# A\n")
+    write_bytes_file(tmp_path / "docs" / "superpowers" / "specs" / "2026-10-01-b.md", b"# B\n")
+    write_bytes_file(tmp_path / "docs" / "other" / "c.md", b"# C\n")
+    policy = _policy("superpowers_docs", include_globs=("docs/superpowers/plans/*.md", "docs/superpowers/specs/*.md"))
+    ctx = _ctx(policy, _repo_record(tmp_path))
+    files = sorted(f.relative_path for f in SuperpowersDocsAdapter().enumerate(ctx, tmp_path))
+    assert files == ["docs/superpowers/plans/2026-10-01-a.md", "docs/superpowers/specs/2026-10-01-b.md"]
+
+
+def test_superpowers_docs_enumerate_yields_nothing_for_ambiguous_repo(tmp_path, write_bytes_file):
+    write_bytes_file(tmp_path / "docs" / "superpowers" / "plans" / "2026-10-01-a.md", b"# A\n")
+    policy = _policy("superpowers_docs", include_globs=("docs/superpowers/plans/*.md",))
+    ctx = _ctx(policy, _repo_record(tmp_path, status="ambiguous"))
+    assert list(SuperpowersDocsAdapter().enumerate(ctx, tmp_path)) == []
+
+
+def test_superpowers_docs_parse_reads_timestamp_from_filename_and_checkbox_signal(tmp_path, write_bytes_file):
+    path = write_bytes_file(
+        tmp_path / "docs" / "superpowers" / "plans" / "2026-10-01-example-plan.md",
+        b"# Example Plan\n\n- [x] Task 0\n- [ ] Task 1\n",
+    )
+    policy = _policy("superpowers_docs", include_globs=("docs/superpowers/plans/*.md",))
+    repo = _repo_record(tmp_path)
+    ctx = _ctx(policy, repo)
+    doc = _parse_file(SuperpowersDocsAdapter(), ctx, path, tmp_path, f"superpowers_docs:{repo.repo_identity}")
+    assert doc.doc_timestamp == "2026-10-01"
+    assert doc.doc_timestamp_source == "filename"
+    assert doc.title == "Example Plan"
+    assert any(s.signal == "checkbox_progress" and s.value == "1/2" for s in doc.signals)
+
+
+def test_superpowers_docs_parse_emits_a_pure_repo_identity_hint(tmp_path, write_bytes_file):
+    path = write_bytes_file(tmp_path / "docs" / "superpowers" / "plans" / "2026-10-01-a.md", b"# A\n")
+    policy = _policy("superpowers_docs", include_globs=("docs/superpowers/plans/*.md",))
+    repo = _repo_record(tmp_path, repo_identity="github.com/acme/repo")
+    ctx = _ctx(policy, repo)
+    doc = _parse_file(SuperpowersDocsAdapter(), ctx, path, tmp_path, f"superpowers_docs:{repo.repo_identity}")
+    assert len(doc.ownership_hints) == 1
+    hint = doc.ownership_hints[0]
+    assert hint.kind == "repo_identity"
+    assert hint.value == "github.com/acme/repo"
+
+
+def test_remember_notes_today_glob_also_matches_done_suffixed_file(tmp_path, write_bytes_file):
+    write_bytes_file(tmp_path / ".remember" / "today-2026-10-01.md", b"# Today\n")
+    write_bytes_file(tmp_path / ".remember" / "today-2026-09-30.done.md", b"# Done\n")
+    write_bytes_file(tmp_path / ".remember" / "ignored.md", b"# Ignored\n")
+    policy = _policy("remember_notes", include_globs=(".remember/today-*.md",))
+    ctx = _ctx(policy, _repo_record(tmp_path))
+    files = sorted(f.relative_path for f in RememberNotesAdapter().enumerate(ctx, tmp_path))
+    assert files == [".remember/today-2026-09-30.done.md", ".remember/today-2026-10-01.md"]
+
+
+def test_remember_notes_parse_falls_back_to_heading_date_when_filename_has_none(tmp_path, write_bytes_file):
+    path = write_bytes_file(tmp_path / ".remember" / "now.md", b"# Now\n\n## 2026-10-01\n\nNote body.\n")
+    policy = _policy("remember_notes", include_globs=(".remember/now.md",))
+    repo = _repo_record(tmp_path)
+    ctx = _ctx(policy, repo)
+    doc = _parse_file(RememberNotesAdapter(), ctx, path, tmp_path, f"remember_notes:{repo.repo_identity}")
+    assert doc.doc_timestamp == "2026-10-01"
+    assert doc.doc_timestamp_source == "heading"
