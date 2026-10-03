@@ -362,6 +362,64 @@ def test_read_snapshot_rejects_fifo_without_blocking(tmp_path, write_bytes_file)
     assert result.error_kind == "path_changed"
 
 
+def test_read_snapshot_rejects_swap_to_a_different_regular_inode_in_the_window_between_lstat_and_open(
+    tmp_path, write_bytes_file, monkeypatch,
+):
+    # F7 wave 2 high-risk branch: unlike the FIFO test above (rejected at the very first
+    # S_ISREG check, before os.open() is ever called) and the symlink-swap test above it
+    # (rejected by O_NOFOLLOW's ELOOP at os.open() itself), this swap is a plain regular
+    # file replacing another plain regular file at the SAME path — os.open() succeeds
+    # cleanly (no ELOOP, still S_ISREG). Only the fstat() (st_dev, st_ino) identity check
+    # against the earlier lstat() catches it. If this branch were missing or wrong, the
+    # REPLACEMENT file's content would be returned as if it were the original.
+    import os
+
+    root = tmp_path / "root"
+    original = write_bytes_file(root / "doc.md", b"original content")
+    replacement = write_bytes_file(tmp_path / "replacement.md", b"REPLACEMENT SECRET CONTENT")
+    source_file = _source_file(original)
+
+    real_open = os.open
+
+    def _swap_then_open(p, *args, **kwargs):
+        if os.fspath(p) == str(original):
+            os.replace(replacement, original)  # same path, genuinely different inode
+        return real_open(p, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _swap_then_open)
+    result = read_snapshot(source_file, root, max_bytes=1000, chunked=False)
+    assert isinstance(result, IngestError)
+    assert result.error_kind == "path_changed"
+
+
+def test_read_snapshot_rejects_fifo_swapped_in_after_the_lstat_check(tmp_path, write_bytes_file, monkeypatch):
+    # F7 wave 2 high-risk branch: distinct from test_read_snapshot_rejects_fifo_without_blocking
+    # above, where the FIFO already exists at lstat() time and is rejected before os.open()
+    # is ever reached. Here the FIFO replaces a REGULAR file in the window between the
+    # pre-lstat (which sees S_ISREG and passes) and os.open() — os.open() itself must
+    # exercise O_NONBLOCK and not block, and the post-open fstat() must reject the FIFO via
+    # the same S_ISREG re-check (the FIFO fails it, regardless of (dev, ino)).
+    import os
+
+    root = tmp_path / "root"
+    original = write_bytes_file(root / "doc.md", b"original content")
+    fifo_path = tmp_path / "pipe.md"
+    os.mkfifo(fifo_path)
+    source_file = _source_file(original)
+
+    real_open = os.open
+
+    def _swap_then_open(p, *args, **kwargs):
+        if os.fspath(p) == str(original):
+            os.replace(fifo_path, original)
+        return real_open(p, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _swap_then_open)
+    result = read_snapshot(source_file, root, max_bytes=1000, chunked=False)
+    assert isinstance(result, IngestError)
+    assert result.error_kind == "path_changed"
+
+
 def test_read_snapshot_returns_ingest_error_when_symlink_check_lstat_denied(tmp_path, write_bytes_file, monkeypatch):
     # f.canonical_path.is_symlink() is deliberately NOT used: on Python 3.14 it catches
     # OSError internally and returns False, so a PermissionError while stat'ing the path

@@ -182,6 +182,53 @@ def test_non_string_status_has_no_review_state_or_lifecycle_effect_and_records_t
     assert any(issue.field == "status" and issue.kind == "type_error" for issue in resolved.quality_issues)
 
 
+def test_unknown_status_value_with_non_empty_status_map_has_no_effect():
+    # Wave 2 item 4 / M7: a validly-typed (str) status that simply is not a key of a
+    # NON-EMPTY status_map must have no review_state/lifecycle effect at all — not match
+    # some other entry, not raise, not get silently treated as valid.
+    from agent_context.config.models import StatusMapping
+
+    status_map = {"approved": StatusMapping(review_state="approved", lifecycle=Lifecycle.ACTIVE)}
+    policy = _policy(status_map=status_map)
+    resolver = PolicyResolver({"claude_auto_memory": policy})
+    resolved = resolver.resolve(_input(fm_data={"status": "made-up-status"}))
+    assert resolved.review_state is None
+    assert resolved.lifecycle == Lifecycle.UNKNOWN
+
+
+def test_status_driven_superseded_lifecycle_caps_effective_policy_same_as_explicit_lifecycle():
+    # Wave 2 item 4 / M7: status -> lifecycle via a NON-EMPTY status_map must cap the
+    # effective policy exactly like an explicit frontmatter `lifecycle: superseded` field
+    # already does (see test_superseded_lifecycle_caps_effective_policy_to_manual_only
+    # below) — the status_map path must never loosen what lifecycle_cap enforces.
+    from agent_context.config.models import StatusMapping
+
+    status_map = {"archived": StatusMapping(review_state=None, lifecycle=Lifecycle.SUPERSEDED)}
+    policy = _policy(status_map=status_map, default_policy=RetrievalPolicy.AUTO_HINT)
+    resolver = PolicyResolver({"claude_auto_memory": policy})
+    resolved = resolver.resolve(_input(fm_data={"status": "archived"}))
+    assert resolved.lifecycle == Lifecycle.SUPERSEDED
+    assert RESTRICTIVENESS[resolved.effective_retrieval_policy] >= RESTRICTIVENESS[RetrievalPolicy.MANUAL_ONLY]
+
+
+def test_status_driven_active_lifecycle_does_not_loosen_authority_ceiling_cap():
+    # Wave 2 item 4 / M7: a status_map entry mapping to Lifecycle.ACTIVE carries no cap of
+    # its own, but the authority ceiling's cap must still apply in full — the status/
+    # lifecycle dimension must never be able to loosen what authority already restricted.
+    from agent_context.config.models import StatusMapping
+
+    status_map = {"live": StatusMapping(review_state=None, lifecycle=Lifecycle.ACTIVE)}
+    policy = _policy(
+        status_map=status_map, authority_ceiling=Authority.ARTIFACT, default_authority=Authority.ARTIFACT,
+        default_policy=RetrievalPolicy.MANUAL_ONLY,
+    )
+    resolver = PolicyResolver({"claude_auto_memory": policy})
+    resolved = resolver.resolve(_input(fm_data={"status": "live"}))
+    assert resolved.lifecycle == Lifecycle.ACTIVE
+    assert AUTHORITY_TRUST[resolved.authority] <= AUTHORITY_TRUST[Authority.ARTIFACT]
+    assert resolved.effective_retrieval_policy == RetrievalPolicy.MANUAL_ONLY
+
+
 def test_superseded_lifecycle_caps_effective_policy_to_manual_only():
     policy = _policy()
     resolver = PolicyResolver({"claude_auto_memory": policy})
