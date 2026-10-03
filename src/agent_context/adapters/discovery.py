@@ -16,7 +16,7 @@ class RepoRecord:
     repo_identity: str
     common_dir: Path
     main_checkout: Path | None
-    status: Literal["ok", "ambiguous"]
+    status: Literal["ok", "ambiguous", "git_error"]
     scan_root_id: str
 
 
@@ -42,6 +42,22 @@ def discover_repos(scan_root: ScanRoot) -> list[RepoRecord]:
     # surfacing the failure — the exact bug this whole-source-failure contract exists to
     # prevent.
     checkouts_by_common_dir: dict[str, list[GitInfo]] = {}
+    git_error_records: list[RepoRecord] = []
+
+    def _git_error_record(path: Path) -> RepoRecord:
+        # M5: `.git` exists but git itself rejected this directory (CalledProcessError —
+        # safe.directory/dubious ownership, a corrupt repo, ...): git_info() already
+        # returned None, so there is no GitInfo to group by common_dir. Silently dropping
+        # this directory would make it indistinguishable from "nothing here", and in
+        # Plan 2 a disappearance from discovery must not be treated as a deletion. The
+        # repo_identity is a hash of this path, never the raw path itself (same rule as the
+        # no-remote "repo-local:" case), prefixed distinctly so it can never collide with a
+        # real repo-local hash.
+        digest = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
+        return RepoRecord(
+            repo_identity=f"git-error:{digest}", common_dir=path, main_checkout=None,
+            status="git_error", scan_root_id=scan_root.scan_root_id,
+        )
 
     def _has_git_marker(path: Path) -> bool:
         # .stat() (follows symlinks, matching the old .exists()'s semantics) rather than
@@ -68,6 +84,8 @@ def discover_repos(scan_root: ScanRoot) -> list[RepoRecord]:
                 info = git_info(entry)
                 if info is not None:
                     checkouts_by_common_dir.setdefault(str(info.common_dir), []).append(info)
+                else:
+                    git_error_records.append(_git_error_record(entry))
                 continue
             _walk(entry, depth + 1)
 
@@ -83,6 +101,8 @@ def discover_repos(scan_root: ScanRoot) -> list[RepoRecord]:
         info = git_info(scan_root.path)
         if info is not None:
             checkouts_by_common_dir.setdefault(str(info.common_dir), []).append(info)
+        else:
+            git_error_records.append(_git_error_record(scan_root.path))
     else:
         entries = sorted(scan_root.path.iterdir())
         _process_entries(entries, 0)
@@ -102,6 +122,7 @@ def discover_repos(scan_root: ScanRoot) -> list[RepoRecord]:
                 main_checkout=main_checkout, status=status, scan_root_id=scan_root.scan_root_id,
             )
         )
+    records.extend(git_error_records)
 
     # F3 (spec 3.3 「無法唯一判定時標成 ambiguous，不自行選擇」): two or more DISTINCT
     # common_dir groups sharing the same repo_identity (e.g. two independent clones of the

@@ -328,6 +328,12 @@ def _inventory_for_discovered_repo(kind: str, repo: RepoRecord, policy: SourceKi
             files = list(adapter.enumerate(ctx, repo.main_checkout))
         except OSError as exc:
             enumeration_error = str(exc)
+    elif repo.status == "git_error":
+        # M5: git itself rejected this directory (safe.directory/dubious ownership, a
+        # corrupt repo, ...) despite a `.git` marker being present. Same non-success
+        # treatment as the ambiguous case below — it must not look like a clean, complete
+        # enumeration that just happens to have zero files.
+        enumeration_error = f"repo discovery error: git rejected this directory ({repo.repo_identity})"
     else:
         # F4: an ambiguous repo (no unique main checkout) must not look like a clean,
         # complete enumeration that just happens to have zero files — reuse

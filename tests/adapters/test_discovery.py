@@ -146,6 +146,24 @@ def test_discover_does_not_mark_unrelated_repos_ambiguous(tmp_path, gitutil):
     assert all(r.status == "ok" for r in records)
 
 
+def test_discover_records_git_error_instead_of_silently_dropping_directory(tmp_path):
+    # M5: a directory with a `.git` marker that git itself rejects (safe.directory /
+    # dubious ownership, a corrupt repo, ...) used to be silently skipped — discover_repos()
+    # returned an empty list, indistinguishable from "nothing here", and in Plan 2 a
+    # disappearance from discovery must not be treated as a deletion. A `.git` FILE (the
+    # worktree-pointer-file format) pointing at a nonexistent gitdir reconstructs this:
+    # the marker exists, but `git rev-parse` fails inside it.
+    candidate = tmp_path / "broken-repo"
+    candidate.mkdir()
+    (candidate / ".git").write_text("gitdir: /nonexistent/gitdir/elsewhere\n", encoding="utf-8")
+
+    records = discover_repos(_scan_root(tmp_path))
+
+    assert len(records) == 1
+    assert records[0].status == "git_error"
+    assert records[0].main_checkout is None
+
+
 def test_discover_detects_when_scan_root_itself_is_a_repo(tmp_path, gitutil):
     gitutil.init_repo(tmp_path)
     records = discover_repos(_scan_root(tmp_path))
