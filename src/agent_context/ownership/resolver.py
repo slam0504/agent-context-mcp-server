@@ -213,9 +213,9 @@ class ProjectResolver:
     def session_context(self, cwd: Path) -> SessionContext:
         try:
             # Canonicalize cwd ONCE (strict, inside _self_and_ancestor_dirs) and derive
-            # BOTH project ids and slug strings from that SAME verified list — never touch
-            # the filesystem again afterward. The previous version built `context` inside
-            # this try block but then called ancestor_slugs(cwd) OUTSIDE it for the alias
+            # BOTH project ids and slug strings from that SAME verified list — the alias
+            # phase does not re-resolve. The previous version built `context` inside this
+            # try block but then called ancestor_slugs(cwd) OUTSIDE it for the alias
             # lookup, which re-resolves cwd non-strictly from scratch — a second,
             # unprotected resolution that could silently swallow a PermissionError and
             # still add an alias even though the (supposedly fail-closed) context was

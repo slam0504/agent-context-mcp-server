@@ -29,7 +29,7 @@ class Frontmatter:
 
 
 def normalize_text(text: str) -> str:
-    if text.startswith("﻿"):
+    if text.startswith("﻿"):  # UTF-8 BOM (written as an escape, not an invisible literal, for reviewability — M10)
         text = text[1:]
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
