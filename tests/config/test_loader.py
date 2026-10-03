@@ -647,7 +647,15 @@ def test_repo_identity_aliases_bare_string_raises(tmp_path):
         load_config(config_dir, local_path)
 
 
-@pytest.mark.parametrize("key", ["github.com/acme/repo", "remote:", "repo-local:0123456789abcdef", "git-error:0123456789abcdef", "bogus:x"])
+@pytest.mark.parametrize(
+    "key",
+    [
+        "github.com/acme/repo", "remote:", "repo-local:0123456789abcdef", "git-error:0123456789abcdef", "bogus:x",
+        # Wave 6 X1: non-canonical remote payloads the constructor never emits, e.g. the
+        # reviewer's key, which used to load but could never equal "remote:github.com/acme/repo".
+        "remote:HTTPS://GitHub.com/acme/repo.git", "remote:github.com/acme/repo.git", "remote:github.com/acme/repo/",
+    ],
+)
 def test_repo_identity_alias_key_must_be_a_tagged_remote_identity(tmp_path, key):
     # Wave 5 V2: alias keys are full "remote:<normalized>" identities. An untagged key, an
     # unknown tag, or a non-remote identity (only remote identities are aliasable) would
