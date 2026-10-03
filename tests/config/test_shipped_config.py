@@ -1,11 +1,59 @@
 from pathlib import Path
 
+import pytest
 import yaml
 
+from agent_context.adapters.base import safe_walk
 from agent_context.config.loader import load_config
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = REPO_ROOT / "config"
+_POLICIES = yaml.safe_load((CONFIG_DIR / "source-policies.yaml").read_text(encoding="utf-8"))
+
+# F1: for each of the 7 shipped source kinds, a small fixture tree with both a file the
+# kind's include/exclude globs are meant to select and a nested-too-deep sibling that a
+# segment-crossing fnmatch bug would have wrongly selected too. `expected` lists exactly
+# the relative paths that must be enumerated.
+_FIXTURE_CASES: dict[str, tuple[tuple[str, bytes], ...]] = {
+    "approved_memory": (("feedback.md", b"a"), ("sub/nested.md", b"b")),
+    "review_memory": (("review.md", b"a"), ("sub/nested.md", b"b")),
+    "claude_auto_memory": (
+        ("slug/memory/note.md", b"a"), ("slug/memory/MEMORY.md", b"b"),
+        ("outer/slug/memory/note.md", b"c"), ("slug/memory/sub/note.md", b"d"),
+    ),
+    "superpowers_docs": (
+        ("docs/superpowers/plans/a.md", b"a"), ("docs/superpowers/specs/b.md", b"b"),
+        ("docs/superpowers/plans/archive/c.md", b"c"), ("docs/other/d.md", b"d"),
+    ),
+    "remember_notes": (
+        (".remember/now.md", b"a"), (".remember/archive-2024.md", b"b"),
+        (".remember/archive/2024/log.md", b"c"), (".remember/ignored.md", b"d"),
+    ),
+    "codex_rollout_summaries": (("summary.md", b"a"), ("sub/nested.md", b"b")),
+    "codex_raw_memories": (("raw_memories.md", b"a"), ("sub/nested.md", b"b")),
+}
+
+_EXPECTED: dict[str, tuple[str, ...]] = {
+    "approved_memory": ("feedback.md",),
+    "review_memory": ("review.md",),
+    "claude_auto_memory": ("slug/memory/note.md",),
+    "superpowers_docs": ("docs/superpowers/plans/a.md", "docs/superpowers/specs/b.md"),
+    "remember_notes": (".remember/archive-2024.md", ".remember/now.md"),
+    "codex_rollout_summaries": ("summary.md",),
+    "codex_raw_memories": ("raw_memories.md",),
+}
+
+
+@pytest.mark.parametrize("kind", sorted(_FIXTURE_CASES))
+def test_shipped_policy_globs_select_exactly_the_intended_files(tmp_path, write_bytes_file, kind):
+    for relative_path, data in _FIXTURE_CASES[kind]:
+        write_bytes_file(tmp_path / relative_path, data)
+    policy = _POLICIES[kind]
+    found = sorted(
+        p.relative_to(tmp_path).as_posix()
+        for p in safe_walk(tmp_path, include_globs=policy["include_globs"], exclude_globs=policy.get("exclude_globs") or [])
+    )
+    assert found == sorted(_EXPECTED[kind])
 
 
 def test_shipped_source_policies_defines_all_seven_kinds():

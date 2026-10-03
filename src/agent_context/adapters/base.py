@@ -82,6 +82,38 @@ class Adapter(Protocol):
     def parse(self, snap: SourceSnapshot, ctx: AdapterContext) -> ParsedDocument: ...
 
 
+def _match_segments(pattern_segments: Sequence[str], path_segments: Sequence[str]) -> bool:
+    if not pattern_segments:
+        return not path_segments
+    head, *rest = pattern_segments
+    if head == "**":
+        # Zero-or-more WHOLE segments: either stop consuming "**" here (zero segments), or
+        # consume exactly one path segment and keep "**" in play for the rest.
+        if _match_segments(rest, path_segments):
+            return True
+        return bool(path_segments) and _match_segments(pattern_segments, path_segments[1:])
+    if not path_segments:
+        return False
+    # fnmatch WITHIN one segment only: pattern_segments/path_segments were split on "/"
+    # before this function was ever called, so head and path_segments[0] cannot themselves
+    # contain "/" — fnmatch's "*"/"?"/"[...]" have no opportunity to cross a path boundary.
+    if not fnmatch.fnmatch(path_segments[0], head):
+        return False
+    return _match_segments(rest, path_segments[1:])
+
+
+def _glob_matches(pattern: str, relative_posix: str) -> bool:
+    """Segment-aware replacement for a bare fnmatch.fnmatch(relative_posix, pattern) (F1):
+    fnmatch's "*" has no notion of path segments and silently matches across "/", so e.g.
+    "docs/superpowers/plans/*.md" used to also match "docs/superpowers/plans/archive/x.md".
+    Splitting both the pattern and the path on "/" first and matching segment-by-segment
+    (via _match_segments, with "**" meaning zero-or-more WHOLE segments) restores the
+    single-level semantics spec 3.5's glob list documents, while still allowing "**" where
+    recursion is actually wanted.
+    """
+    return _match_segments(pattern.split("/"), relative_posix.split("/"))
+
+
 def safe_walk(
     root_path: Path, include_globs: Sequence[str], exclude_globs: Sequence[str], max_depth: int | None = None
 ) -> Iterator[Path]:
@@ -131,9 +163,9 @@ def safe_walk(
                 yield from _walk(entry, depth + 1)
             elif stat.S_ISREG(st.st_mode):
                 relative_posix = entry.relative_to(root_path).as_posix()
-                if exclude_globs and any(fnmatch.fnmatch(relative_posix, pattern) for pattern in exclude_globs):
+                if exclude_globs and any(_glob_matches(pattern, relative_posix) for pattern in exclude_globs):
                     continue
-                if include_globs and not any(fnmatch.fnmatch(relative_posix, pattern) for pattern in include_globs):
+                if include_globs and not any(_glob_matches(pattern, relative_posix) for pattern in include_globs):
                     continue
                 yield entry
 

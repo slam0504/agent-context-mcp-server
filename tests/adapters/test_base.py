@@ -61,12 +61,63 @@ def test_safe_walk_applies_exclude_glob(tmp_path, write_bytes_file):
 
 
 def test_safe_walk_respects_max_depth(tmp_path, write_bytes_file):
+    # F1: previously this test passed BOTH "**/*.md" and "*.md" as include globs. Under the
+    # old fnmatch-crosses-"/" bug, a bare "*.md" already fnmatch-matched the deep nested
+    # file too (fnmatch's "*" has no notion of path segments), so max_depth alone — not the
+    # glob engine — was doing all the work of excluding "deep.md" here, hiding the bug this
+    # whole wave fixes. A single "**/*.md" is now sufficient and exercises the real matcher.
     write_bytes_file(tmp_path / "a" / "b" / "c" / "deep.md", b"deep")
     write_bytes_file(tmp_path / "shallow.md", b"shallow")
-    found = sorted(safe_walk(tmp_path, include_globs=["**/*.md", "*.md"], exclude_globs=[], max_depth=1))
+    found = sorted(safe_walk(tmp_path, include_globs=["**/*.md"], exclude_globs=[], max_depth=1))
     names = [p.name for p in found]
     assert "shallow.md" in names
     assert "deep.md" not in names
+
+
+# --- segment-aware glob matching (F1) ---
+
+def test_safe_walk_single_level_include_glob_does_not_cross_into_subdirectory(tmp_path, write_bytes_file):
+    write_bytes_file(tmp_path / "docs" / "superpowers" / "plans" / "a.md", b"a")
+    write_bytes_file(tmp_path / "docs" / "superpowers" / "plans" / "archive" / "b.md", b"b")
+    found = sorted(
+        p.relative_to(tmp_path).as_posix()
+        for p in safe_walk(tmp_path, include_globs=["docs/superpowers/plans/*.md"], exclude_globs=[])
+    )
+    assert found == ["docs/superpowers/plans/a.md"]
+
+
+def test_safe_walk_star_segment_does_not_cross_multiple_levels(tmp_path, write_bytes_file):
+    write_bytes_file(tmp_path / "slug" / "memory" / "a.md", b"a")
+    write_bytes_file(tmp_path / "outer" / "slug" / "memory" / "a.md", b"b")
+    write_bytes_file(tmp_path / "slug" / "memory" / "sub" / "x.md", b"c")
+    found = sorted(
+        p.relative_to(tmp_path).as_posix()
+        for p in safe_walk(tmp_path, include_globs=["*/memory/*.md"], exclude_globs=[])
+    )
+    assert found == ["slug/memory/a.md"]
+
+
+def test_safe_walk_exclude_glob_prefix_star_does_not_cross_into_subdirectory(tmp_path, write_bytes_file):
+    write_bytes_file(tmp_path / ".remember" / "archive-2024.md", b"a")
+    write_bytes_file(tmp_path / ".remember" / "archive" / "2024" / "log.md", b"b")
+    found = sorted(
+        p.relative_to(tmp_path).as_posix()
+        for p in safe_walk(tmp_path, include_globs=["**/*.md"], exclude_globs=[".remember/archive*.md"])
+    )
+    # archive-2024.md IS excluded (single segment, matches "archive*.md"); the nested log
+    # under archive/2024/ is NOT matched by the exclude glob (extra segments) so it stays —
+    # demonstrating the exclude glob itself does not reach across "/" either.
+    assert found == [".remember/archive/2024/log.md"]
+
+
+def test_safe_walk_double_star_matches_root_level_and_nested_files(tmp_path, write_bytes_file):
+    write_bytes_file(tmp_path / "root.md", b"a")
+    write_bytes_file(tmp_path / "a" / "b" / "nested.md", b"b")
+    found = sorted(
+        p.relative_to(tmp_path).as_posix()
+        for p in safe_walk(tmp_path, include_globs=["**/*.md"], exclude_globs=[])
+    )
+    assert found == ["a/b/nested.md", "root.md"]
 
 
 def test_safe_walk_propagates_oserror_for_missing_root(tmp_path):
