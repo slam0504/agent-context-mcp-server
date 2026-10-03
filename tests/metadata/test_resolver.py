@@ -303,6 +303,19 @@ _AUTHORITIES = list(Authority)
 _SCOPES = list(Scope)
 _POLICIES = list(RetrievalPolicy)
 _OWNERSHIP_STATUSES = ["resolved", "unknown", "conflict"]
+# M7 (spec 8.1 「不論 frontmatter 與 override 如何設定，低可信來源永遠無法超過其 trust
+# ceiling」): deliberately not valid members of ANY of the four enums below, so drawing one
+# of these for a frontmatter field exercises classify_enum_value()'s type_error/enum_invalid
+# paths (a list/dict -> type_error, the string -> enum_invalid) instead of only ever
+# drawing values the resolver already knows how to parse cleanly.
+_INVALID_FRONTMATTER_VALUES = (123, ["nested"], {"k": "v"}, "not-a-real-enum-value")
+
+
+def _frontmatter_field_strategy(enum_cls):
+    # Realistic frontmatter carries the ENUM'S STRING VALUE (e.g. "approved"), not a Python
+    # enum instance — that is what split_frontmatter()'s YAML parser would actually produce.
+    valid = st.sampled_from([member.value for member in enum_cls])
+    return st.one_of(st.none(), valid, st.sampled_from(_INVALID_FRONTMATTER_VALUES))
 
 
 @st.composite
@@ -330,9 +343,25 @@ def _resolve_cases(draw):
         )
     ownership_status = draw(st.sampled_from(_OWNERSHIP_STATUSES))
     ownership = OwnershipResult(status=ownership_status, project_id=("p" if ownership_status == "resolved" else None), claims=())
+
+    # M7: vary frontmatter too — previously _resolve_cases() always used an empty
+    # Frontmatter, so "regardless of how frontmatter AND override are set" was only ever
+    # exercised for the override half. fm_status is drawn separately (free text/int,
+    # including invalid types) since it is a status_map LOOKUP KEY, not an enum.
+    fm_data: dict = {}
+    for field_name, enum_cls in (
+        ("authority", Authority), ("scope", Scope), ("retrieval_policy", RetrievalPolicy), ("lifecycle", Lifecycle),
+    ):
+        value = draw(_frontmatter_field_strategy(enum_cls))
+        if value is not None:
+            fm_data[field_name] = value
+    fm_status = draw(st.one_of(st.none(), st.text(max_size=8), st.integers(), st.sampled_from(_INVALID_FRONTMATTER_VALUES)))
+    if fm_status is not None:
+        fm_data["status"] = fm_status
+
     inp = ResolveInput(
         source_kind="synthetic", root_is_canonical=root_is_canonical,
-        candidates=MetadataCandidates(frontmatter=_empty_frontmatter()),
+        candidates=MetadataCandidates(frontmatter=_empty_frontmatter(fm_data or None)),
         override=override, ownership=ownership, signals=(),
     )
     return policy, inp
