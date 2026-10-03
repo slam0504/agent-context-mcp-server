@@ -463,8 +463,37 @@ def test_run_inventory_extra_scan_root_seeing_a_subset_of_the_evidence_cannot_tu
 
     for report in (only_x, x_and_y):
         assert [r.status for r in report.repos] == ["ambiguous"]
-        assert len(report.sources) == 1
-        assert "ambiguous" in report.sources[0].enumeration_error
+        # Wave 5 V1: one non-success row per candidate identity (a and b).
+        assert len(report.sources) == 2
+        assert all("ambiguous" in s.enumeration_error for s in report.sources)
+
+
+def test_run_inventory_gives_every_candidate_identity_of_an_ambiguous_repo_a_non_success_row(tmp_path, gitutil):
+    # Wave 5 V1: repo "one" is observed with remotes a (main) and b (worktree); repo "two"
+    # is a separate clone of b. b maps to two common_dirs, so both repos are ambiguous, and
+    # BOTH candidate identities get a non-success row -- otherwise b would have no row at
+    # all, and a later reconcile could read "no row" as "deleted".
+    container = tmp_path / "scan"
+    one = container / "one"
+    gitutil.init_repo(one)
+    gitutil.add_worktree(one, container / "one-wt", "feature")
+    gitutil.run_git(["config", "extensions.worktreeConfig", "true"], one)
+    gitutil.run_git(["config", "--worktree", "remote.origin.url", "https://github.com/acme/a.git"], one)
+    gitutil.run_git(["config", "--worktree", "remote.origin.url", "https://github.com/acme/b.git"], container / "one-wt")
+    two = container / "two"
+    gitutil.init_repo(two)
+    gitutil.set_remote(two, "https://github.com/acme/b.git")
+    scan_root = ScanRoot(scan_root_id="pg", path=container, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+
+    report = run_inventory(_config(tmp_path, scan_roots=[scan_root], discovered_sources=[DiscoveredSource(kind="superpowers_docs", scan_root_id="pg")]))
+
+    assert all(s.enumeration_error is not None for s in report.sources), report.sources
+    assert all(r.status == "ambiguous" for r in report.repos)
+    assert {s.source_root_id for s in report.sources} == {
+        "superpowers_docs:repo:remote:github.com/acme/a",
+        "superpowers_docs:repo:remote:github.com/acme/b",
+    }
+    _assert_unique_source_root_ids(report)
 
 
 def test_classify_repo_evidence_is_one_record_per_common_dir_for_every_evidence_mix():
@@ -504,7 +533,7 @@ def test_classify_repo_evidence_is_one_record_per_common_dir_for_every_evidence_
     expected_corrupt_identity = "git-error:" + hashlib.sha256(str(corrupt).encode("utf-8")).hexdigest()[:16]
     assert (by_dir[corrupt].status, by_dir[corrupt].repo_identity, by_dir[corrupt].scan_root_id) == ("git_error", expected_corrupt_identity, "x")
     assert (by_dir[shared].status, by_dir[shared].main_checkout) == ("git_error", None)
-    assert (by_dir[two].status, by_dir[two].main_checkout, by_dir[two].repo_identity) == ("ambiguous", None, "github.com/acme/a")
+    assert (by_dir[two].status, by_dir[two].main_checkout, by_dir[two].repo_identity) == ("ambiguous", None, "remote:github.com/acme/a")
 
 
 def test_run_inventory_marks_ambiguous_repo_with_enumeration_error_not_clean_empty(tmp_path, gitutil):
@@ -606,7 +635,7 @@ def test_run_inventory_scan_root_error_row_id_does_not_collide_with_a_repo_ident
 
     ids = [s.source_root_id for s in report.sources]
     assert len(ids) == len(set(ids)), f"duplicate source_root_id(s): {ids}"
-    assert "superpowers_docs:repo:github.com/acme/repo" in ids
+    assert "superpowers_docs:repo:remote:github.com/acme/repo" in ids
     error_rows = [s for s in report.sources if s.enumeration_error is not None]
     assert len(error_rows) == 1
     assert error_rows[0].source_root_id == "superpowers_docs:scan-root-error:github.com/acme/repo"
@@ -639,11 +668,11 @@ def test_run_inventory_scan_root_error_row_id_does_not_collide_with_a_host_port_
     _assert_unique_source_root_ids(report)
     rows = {s.source_root_id: s for s in report.sources}
     assert set(rows) == {
-        "superpowers_docs:repo:scan-root-error:443/acme/repo",
+        "superpowers_docs:repo:remote:scan-root-error:443/acme/repo",
         "superpowers_docs:scan-root-error:443/acme/repo",
     }
-    assert rows["superpowers_docs:repo:scan-root-error:443/acme/repo"].enumeration_error is None
-    assert rows["superpowers_docs:repo:scan-root-error:443/acme/repo"].file_count == 1
+    assert rows["superpowers_docs:repo:remote:scan-root-error:443/acme/repo"].enumeration_error is None
+    assert rows["superpowers_docs:repo:remote:scan-root-error:443/acme/repo"].file_count == 1
     assert rows["superpowers_docs:scan-root-error:443/acme/repo"].enumeration_error is not None
 
 
@@ -676,13 +705,13 @@ def test_run_inventory_fails_loud_when_two_rows_share_a_source_root_id(tmp_path,
     config = _config(tmp_path, scan_roots=[good_scan_root, failing_scan_root], discovered_sources=discovered)
     monkeypatch.setattr(
         inventory_module, "scan_root_error_source_root_id",
-        lambda kind, scan_root_id: repo_source_root_id(kind, "github.com/acme/repo"),
+        lambda kind, scan_root_id: repo_source_root_id(kind, "remote:github.com/acme/repo"),
     )
 
     with pytest.raises(inventory_module.DuplicateSourceRootIdError) as excinfo:
         run_inventory(config)
 
-    assert "superpowers_docs:repo:github.com/acme/repo" in str(excinfo.value)
+    assert "superpowers_docs:repo:remote:github.com/acme/repo" in str(excinfo.value)
 
 
 def test_run_inventory_nested_permission_error_fails_only_that_source(tmp_path, write_bytes_file, monkeypatch):

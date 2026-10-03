@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Literal
 
 from agent_context.config.models import Overrides
-from agent_context.ownership.git import GitInfo, git_info, normalize_remote
+from agent_context.ownership.git import GitInfo, git_info
+from agent_context.ownership.identity import InvalidRepoIdentity, identity_for_git_info, project_id_for_identity
 from agent_context.ownership.slug import SlugDirectoryIndex, canonical_path, claude_slug
 
 
@@ -52,12 +53,9 @@ class SessionContext:
 
 
 def repo_project_id(info: GitInfo, overrides: Overrides) -> str:
-    if info.remote:
-        normalized = normalize_remote(info.remote)
-        alias = overrides.repo_identity_aliases.get(normalized)
-        return alias if alias is not None else f"repo:{normalized}"
-    digest = hashlib.sha256(str(info.common_dir).encode("utf-8")).hexdigest()[:16]
-    return f"repo-local:{digest}"
+    # Same constructor and mapping as discovery and for_repo_identity() (ownership.identity),
+    # so a repo entered from its GitInfo and from its RepoRecord identity gets one project_id.
+    return project_id_for_identity(identity_for_git_info(info), overrides.repo_identity_aliases)
 
 
 def directory_project_id(d: Path, overrides: Overrides) -> str:
@@ -161,15 +159,16 @@ class ProjectResolver:
             )
 
     def for_repo_identity(self, repo_identity: str) -> OwnershipResult:
-        if repo_identity.startswith("repo-local:"):
-            # Already the final, canonical form produced by discover_repos()/repo_project_id()
-            # for a no-remote repo — must not be wrapped in another "repo:" prefix, and
-            # repo_identity_aliases keys are normalized remotes, not repo-local hashes, so no
-            # alias lookup applies here.
-            project_id = repo_identity
-        else:
-            alias = self._overrides.repo_identity_aliases.get(repo_identity)
-            project_id = alias if alias is not None else f"repo:{repo_identity}"
+        # Wave 5 V2: repo_identity is a tagged union (ownership.identity). An untagged,
+        # unknown-tag, malformed or git-error identity is never guessed to be a remote:
+        # fail closed to unknown with a visible resolution_error claim.
+        try:
+            project_id = project_id_for_identity(repo_identity, self._overrides.repo_identity_aliases)
+        except InvalidRepoIdentity as exc:
+            return OwnershipResult(
+                status="unknown", project_id=None,
+                claims=(OwnershipClaim(rule="resolution_error", project_id=None, evidence=str(exc)),),
+            )
         claim = OwnershipClaim(rule="repo_identity", project_id=project_id, evidence=repo_identity)
         return OwnershipResult(status="resolved", project_id=project_id, claims=(claim,))
 

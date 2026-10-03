@@ -19,8 +19,11 @@ def _policy(kind, include_globs, exclude_globs=()):
     )
 
 
-def _repo_record(main_checkout: Path, status="ok", repo_identity="github.com/acme/repo"):
-    return RepoRecord(repo_identity=repo_identity, common_dir=main_checkout / ".git", main_checkout=main_checkout, status=status, scan_root_id="pg")
+def _repo_record(main_checkout: Path, status="ok", repo_identity="remote:github.com/acme/repo"):
+    return RepoRecord(
+        repo_identity=repo_identity, common_dir=main_checkout / ".git", main_checkout=main_checkout, status=status,
+        scan_root_id="pg", candidate_identities=(repo_identity,),
+    )
 
 
 def _ctx(policy, repo):
@@ -60,7 +63,7 @@ def test_discovered_adapters_tag_source_files_with_the_repo_source_root_id_famil
     ):
         files = list(adapter.enumerate(_ctx(_policy(kind, include_globs=(glob,)), repo), tmp_path))
         assert [f.source_root_id for f in files] == [repo_source_root_id(kind, repo.repo_identity)]
-        assert files[0].source_root_id == f"{kind}:repo:github.com/acme/repo"
+        assert files[0].source_root_id == f"{kind}:repo:remote:github.com/acme/repo"
 
 
 def test_superpowers_docs_enumerate_yields_nothing_for_ambiguous_repo(tmp_path, write_bytes_file):
@@ -88,13 +91,13 @@ def test_superpowers_docs_parse_reads_timestamp_from_filename_and_checkbox_signa
 def test_superpowers_docs_parse_emits_a_pure_repo_identity_hint(tmp_path, write_bytes_file):
     path = write_bytes_file(tmp_path / "docs" / "superpowers" / "plans" / "2026-10-01-a.md", b"# A\n")
     policy = _policy("superpowers_docs", include_globs=("docs/superpowers/plans/*.md",))
-    repo = _repo_record(tmp_path, repo_identity="github.com/acme/repo")
+    repo = _repo_record(tmp_path, repo_identity="remote:github.com/acme/repo")
     ctx = _ctx(policy, repo)
     doc = _parse_file(SuperpowersDocsAdapter(), ctx, path, tmp_path, f"superpowers_docs:{repo.repo_identity}")
     assert len(doc.ownership_hints) == 1
     hint = doc.ownership_hints[0]
     assert hint.kind == "repo_identity"
-    assert hint.value == "github.com/acme/repo"
+    assert hint.value == "remote:github.com/acme/repo"
 
 
 def test_remember_notes_today_glob_also_matches_done_suffixed_file(tmp_path, write_bytes_file):

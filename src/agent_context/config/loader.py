@@ -21,6 +21,7 @@ from agent_context.config.models import (
     WakeSettings,
 )
 from agent_context.metadata.enums import AUTHORITY_TRUST, Authority, Lifecycle, RetrievalPolicy, Scope
+from agent_context.ownership.identity import REMOTE_TAG, InvalidRepoIdentity, parse_repo_identity
 
 
 class ConfigError(Exception):
@@ -386,6 +387,21 @@ def _parse_overrides(data: Mapping[str, Any]) -> Overrides:
     repo_identity_aliases = _optional_string_mapping(
         aliases_raw.get("repo_identity"), "metadata-overrides.yaml: project_aliases.repo_identity"
     )
+    for key in repo_identity_aliases:
+        # Wave 5 V2: keys are full tagged identities, "remote:<normalized remote>" — the
+        # exact string discovery and repo_project_id() look up. Only remote identities are
+        # aliasable (a repo-local identity already IS its project_id), so any other key —
+        # untagged, unknown tag, empty remote, repo-local, git-error — could never match
+        # and would be a silently ineffective alias.
+        try:
+            parsed = parse_repo_identity(key)
+        except InvalidRepoIdentity as exc:
+            raise ConfigError(f"metadata-overrides.yaml: project_aliases.repo_identity: {exc}") from exc
+        if parsed.tag != REMOTE_TAG:
+            raise ConfigError(
+                f"metadata-overrides.yaml: project_aliases.repo_identity: key {key!r} must be a "
+                "'remote:<normalized remote>' identity; only remote identities can be aliased"
+            )
     return Overrides(
         documents=documents,
         claude_slug_aliases=dict(claude_slug_aliases),

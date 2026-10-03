@@ -4,4 +4,7 @@ project_aliases:
   claude_project_slug:
     "-Users-eason-tseng-playground-asurada": asurada
     "-Users-eason-tseng-playground-project-asurada": asurada
+  # Keys are full repo identities "remote:<normalized remote>" (only remote identities
+  # can be aliased; spec 3.4), e.g.
+  #   "remote:github.com/acme/repo": acme
   repo_identity: {}

@@ -193,7 +193,7 @@ def test_cli_inventory_duplicate_source_root_id_exits_3_without_writing_a_report
     output_path = tmp_path / "out.json"
 
     def _colliding_run_inventory(config):
-        raise inventory_module.DuplicateSourceRootIdError(["superpowers_docs:repo:github.com/acme/repo"])
+        raise inventory_module.DuplicateSourceRootIdError(["superpowers_docs:repo:remote:github.com/acme/repo"])
 
     monkeypatch.setattr(inventory_module, "run_inventory", _colliding_run_inventory)
 
@@ -205,5 +205,5 @@ def test_cli_inventory_duplicate_source_root_id_exits_3_without_writing_a_report
     assert exit_code == 3
     assert not output_path.exists()
     captured = capsys.readouterr()
-    assert "superpowers_docs:repo:github.com/acme/repo" in captured.err
+    assert "superpowers_docs:repo:remote:github.com/acme/repo" in captured.err
     assert "Traceback" not in captured.err

@@ -647,6 +647,25 @@ def test_repo_identity_aliases_bare_string_raises(tmp_path):
         load_config(config_dir, local_path)
 
 
+@pytest.mark.parametrize("key", ["github.com/acme/repo", "remote:", "repo-local:0123456789abcdef", "git-error:0123456789abcdef", "bogus:x"])
+def test_repo_identity_alias_key_must_be_a_tagged_remote_identity(tmp_path, key):
+    # Wave 5 V2: alias keys are full "remote:<normalized>" identities. An untagged key, an
+    # unknown tag, or a non-remote identity (only remote identities are aliasable) would
+    # never match anything -- a silently ineffective alias -- so it is a located error.
+    overrides = {"documents": {}, "project_aliases": {"claude_project_slug": {}, "repo_identity": {key: "acme"}}}
+    config_dir, local_path = _write_config(tmp_path, overrides=overrides)
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(config_dir, local_path)
+    assert "project_aliases.repo_identity" in str(excinfo.value)
+
+
+def test_repo_identity_alias_with_tagged_remote_key_loads(tmp_path):
+    overrides = {"documents": {}, "project_aliases": {"claude_project_slug": {}, "repo_identity": {"remote:github.com/acme/repo": "acme"}}}
+    config_dir, local_path = _write_config(tmp_path, overrides=overrides)
+    config = load_config(config_dir, local_path)
+    assert config.overrides.repo_identity_aliases == {"remote:github.com/acme/repo": "acme"}
+
+
 def test_status_map_bare_string_raises(tmp_path):
     policy = _minimal_policy(status_map="not-a-mapping")
     config_dir, local_path = _write_config(tmp_path, policies={"claude_auto_memory": policy})

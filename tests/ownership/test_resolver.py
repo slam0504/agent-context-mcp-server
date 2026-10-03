@@ -1,6 +1,8 @@
 import hashlib
 from pathlib import Path
 
+import pytest
+
 from agent_context.config.models import Overrides
 from agent_context.ownership.git import git_info
 from agent_context.ownership.resolver import (
@@ -180,7 +182,7 @@ def test_for_path_uses_repo_identity_alias(tmp_path, gitutil):
     repo = tmp_path / "repo"
     gitutil.init_repo(repo)
     gitutil.set_remote(repo, "https://github.com/acme/repo.git")
-    resolver = ProjectResolver(_overrides(repo_identity_aliases={"github.com/acme/repo": "acme-canonical"}))
+    resolver = ProjectResolver(_overrides(repo_identity_aliases={"remote:github.com/acme/repo": "acme-canonical"}))
     result = resolver.for_path(repo)
     assert result.project_id == "acme-canonical"
 
@@ -213,7 +215,7 @@ def test_directory_project_id_hashes_plain_directories(tmp_path):
 
 def test_for_repo_identity_without_alias_uses_repo_prefixed_id():
     resolver = ProjectResolver(_overrides())
-    result = resolver.for_repo_identity("github.com/acme/repo")
+    result = resolver.for_repo_identity("remote:github.com/acme/repo")
     assert result.status == "resolved"
     assert result.project_id == "repo:github.com/acme/repo"
 
@@ -226,8 +228,8 @@ def test_for_repo_identity_does_not_double_prefix_repo_local_identity():
 
 
 def test_for_repo_identity_with_alias_resolves_to_alias():
-    resolver = ProjectResolver(_overrides(repo_identity_aliases={"github.com/acme/repo": "acme-canonical"}))
-    result = resolver.for_repo_identity("github.com/acme/repo")
+    resolver = ProjectResolver(_overrides(repo_identity_aliases={"remote:github.com/acme/repo": "acme-canonical"}))
+    result = resolver.for_repo_identity("remote:github.com/acme/repo")
     assert result.status == "resolved"
     assert result.project_id == "acme-canonical"
 
@@ -235,13 +237,13 @@ def test_for_repo_identity_with_alias_resolves_to_alias():
 def test_several_repo_identities_converging_to_the_same_project_id_is_allowed():
     overrides = _overrides(
         repo_identity_aliases={
-            "github.com/acme/repo-a": "monorepo",
-            "github.com/acme/repo-b": "monorepo",
+            "remote:github.com/acme/repo-a": "monorepo",
+            "remote:github.com/acme/repo-b": "monorepo",
         }
     )
     resolver = ProjectResolver(overrides)
-    result_a = resolver.for_repo_identity("github.com/acme/repo-a")
-    result_b = resolver.for_repo_identity("github.com/acme/repo-b")
+    result_a = resolver.for_repo_identity("remote:github.com/acme/repo-a")
+    result_b = resolver.for_repo_identity("remote:github.com/acme/repo-b")
     assert result_a.status == "resolved"
     assert result_b.status == "resolved"
     assert result_a.project_id == result_b.project_id == "monorepo"
@@ -295,8 +297,8 @@ def test_resolve_hints_dispatches_path_hint_through_for_path(tmp_path, gitutil):
 
 
 def test_resolve_hints_dispatches_repo_identity_hint():
-    resolver = ProjectResolver(_overrides(repo_identity_aliases={"github.com/acme/repo": "acme-canonical"}))
-    hint = OwnershipHint(kind="repo_identity", value="github.com/acme/repo", evidence="github.com/acme/repo")
+    resolver = ProjectResolver(_overrides(repo_identity_aliases={"remote:github.com/acme/repo": "acme-canonical"}))
+    hint = OwnershipHint(kind="repo_identity", value="remote:github.com/acme/repo", evidence="remote:github.com/acme/repo")
     result = resolver.resolve_hints((hint,))
     assert result is not None
     assert result.project_id == "acme-canonical"
@@ -620,3 +622,49 @@ def test_session_context_fails_closed_when_a_later_ancestor_project_id_lookup_fa
     assert context.trusted is False
     assert context.project_ids == frozenset()
     assert context.error is not None
+
+
+# --- Wave 5 V2: tagged repo identity union, one project_id per repo from every entry point ---
+
+
+@pytest.mark.parametrize(
+    "identity",
+    ["github.com/acme/repo", "bogus:github.com/acme/repo", "remote:", "repo-local:ABCDEF0123456789", "repo-local:abc", "git-error:0123456789abcdef", ""],
+)
+def test_for_repo_identity_fails_closed_for_untagged_unknown_or_malformed_identities(identity):
+    # Never guess that an untagged string is a remote: unknown + resolution_error.
+    result = ProjectResolver(_overrides()).for_repo_identity(identity)
+    assert result.status == "unknown"
+    assert result.project_id is None
+    assert [c.rule for c in result.claims] == ["resolution_error"]
+
+
+@pytest.mark.parametrize(
+    "remote, aliases, expected",
+    [
+        (None, {}, "local"),
+        ("https://github.com/acme/repo.git", {}, "repo:github.com/acme/repo"),
+        ("git@github.com:acme/repo.git", {"remote:github.com/acme/repo": "acme"}, "acme"),
+        ("https://repo-local:0123456789abcdef/.git", {}, "repo:repo-local:0123456789abcdef"),
+    ],
+)
+def test_project_id_is_identical_from_git_info_and_from_the_discovered_repo_identity(tmp_path, gitutil, remote, aliases, expected):
+    from agent_context.adapters.discovery import discover_repos
+    from agent_context.config.models import ScanRoot
+
+    repo = tmp_path / "repo"
+    gitutil.init_repo(repo)
+    if remote is not None:
+        gitutil.set_remote(repo, remote)
+    resolver = ProjectResolver(_overrides(repo_identity_aliases=aliases))
+    (record,) = discover_repos(ScanRoot(scan_root_id="pg", path=repo, max_depth=1, exclude_dirs=(), follow_symlinks=False))
+
+    from_git_info = repo_project_id(git_info(repo), _overrides(repo_identity_aliases=aliases))
+    from_path = resolver.for_path(repo).project_id
+    from_record = resolver.for_repo_identity(record.repo_identity).project_id
+
+    assert from_git_info == from_path == from_record
+    if expected == "local":
+        assert from_record == record.repo_identity and from_record.startswith("repo-local:")
+    else:
+        assert from_record == expected
