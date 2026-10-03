@@ -133,44 +133,97 @@ def literal_glob_prefix(pattern: str) -> str:
     return "/".join(prefix_segments)
 
 
-def safe_prefix_start_path(root_path: Path, prefix: str) -> Path | None:
-    """Resolve a literal_glob_prefix() result into a safe start_path for safe_walk(),
-    without ever traversing a symlink at ANY path component (wave 2 item 2 hardening).
+def _open_dir_fd_chain(base_dir: Path, segments: Sequence[str]) -> int | None:
+    """R3 (wave 3): open `base_dir`, then each of `segments`, as a directory file
+    descriptor one component at a time via os.open(..., O_DIRECTORY | O_NOFOLLOW,
+    dir_fd=parent) — never by resolving or opening a multi-segment PATH STRING, which
+    would let the kernel transparently follow a symlink at any INTERMEDIATE component
+    (O_NOFOLLOW only ever governs the FINAL component of whatever path string it is given;
+    every earlier component is still resolved normally). This replaces wave 2's
+    safe_prefix_start_path(), which lstat-checked components then returned a Path that
+    safe_walk()/read_snapshot() re-resolved BY PATH afterward — a directory swapped for a
+    symlink into the window between that check and the later path-based use was traversed,
+    and the containment check could not catch it when the symlink's target (e.g. ".git")
+    is itself inside the checkout. Opening each component as its own fd makes "check" and
+    "use" the SAME atomic operation: a symlink at any component — ancestor or final — now
+    fails that exact os.open() call (ELOOP or ENOTDIR, platform-dependent) with no window
+    for it to be swapped in or out around a separate check.
 
-    A single lstat() on the fully joined path only reveals whether the FINAL component is
-    a symlink — every component BEFORE the last one is transparently followed by the OS
-    during path resolution (this is true of both stat() and lstat(); only the treatment of
-    the very last component differs between them), so e.g. "docs/superpowers/plans" with
-    "superpowers" itself a symlink into ".git" would lstat() as a perfectly ordinary
-    directory, silently handing safe_walk() a start_path that is really inside ".git".
-    Each segment from root_path down to the prefix is therefore lstat'd individually, one
-    directory at a time, with no intermediate resolve() that could paper over a symlink.
-
-    Returns None when the prefix is unavailable: a missing component, OR any component
-    (intermediate or final) being a symlink, are BOTH treated as "zero files for this
-    prefix" — the same non-error outcome safe_walk() already gives a symlinked file or
-    directory anywhere inside an already-entered tree (see its own S_ISLNK skip), not a
-    whole-source failure. A symlinked prefix component is a refusal to traverse, not an
-    unexpected I/O error. Any OTHER OSError (e.g. permission denied) propagates uncaught,
-    matching spec 3.8's whole-source-failure contract used everywhere else in this module.
+    Returns the final directory fd (caller must os.close() it) or None when the LAST
+    component simply does not exist yet (FileNotFoundError on that one component) — "zero
+    files for this prefix", the same contract as wave 2. Any OTHER OSError on ANY component
+    (ELOOP, ENOTDIR, permission denied, ...) propagates uncaught as a whole-source
+    enumeration failure — a deliberate hardening from wave 2, where a symlinked prefix
+    quietly produced zero files instead of a loud error: there is no longer a separate
+    "static" case to treat more gently, since checking and using a component are now the
+    same operation regardless of whether the symlink was there from the start or raced in.
     """
-    if not prefix:
-        return root_path
-    current = root_path
-    for segment in prefix.split("/"):
-        current = current / segment
+    fd = os.open(base_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    for segment in segments:
         try:
-            st = current.lstat()
+            next_fd = os.open(segment, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
         except FileNotFoundError:
+            os.close(fd)
             return None
-        if stat.S_ISLNK(st.st_mode):
-            return None
-    return current
+        except OSError:
+            os.close(fd)
+            raise
+        os.close(fd)
+        fd = next_fd
+    return fd
+
+
+def enumerate_prefix_files_via_fd(
+    root_path: Path, prefix: str, source_root_id: str,
+    include_globs: Sequence[str], exclude_globs: Sequence[str],
+) -> Iterator[SourceFile]:
+    """R3 (wave 3): walk a bounded discovered-repo prefix entirely via directory file
+    descriptors — replaces the safe_prefix_start_path() + safe_walk(start_path=...) combo,
+    which still opened the walk's entries BY PATH after the prefix check (see
+    _open_dir_fd_chain's docstring for the race this closes).
+
+    The prefix directory is opened via _open_dir_fd_chain(); None means zero files for
+    this prefix (missing), any raised OSError propagates uncaught (enumeration failure).
+    The subtree is then walked with os.fwalk(dir_fd=..., follow_symlinks=False), so a
+    symlinked subdirectory is listed but never descended into, and every file entry is
+    lstat'd fd-relative (os.lstat(name, dir_fd=dirfd)) — never by a path string — before
+    being trusted as a regular file. os.fwalk()'s own default (onerror=None) SILENTLY
+    IGNORES a scandir()/stat() OSError partway through the walk instead of raising it —
+    the exact "masquerades as a clean, complete walk" bug safe_walk()'s own comments warn
+    about — so an onerror callback that re-raises is passed explicitly.
+    """
+
+    def _reraise(exc: OSError) -> None:
+        raise exc
+
+    prefix_segments = prefix.split("/") if prefix else []
+    prefix_fd = _open_dir_fd_chain(root_path, prefix_segments)
+    if prefix_fd is None:
+        return
+    try:
+        for dirpath, _dirnames, filenames, dirfd in os.fwalk(".", onerror=_reraise, dir_fd=prefix_fd, follow_symlinks=False):
+            dir_relative = "" if dirpath == "." else dirpath[2:]  # strip the leading "./"
+            for filename in sorted(filenames):
+                st = os.lstat(filename, dir_fd=dirfd)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                relative_path = "/".join(part for part in (prefix, dir_relative, filename) if part)
+                if exclude_globs and any(_glob_matches(pattern, relative_path) for pattern in exclude_globs):
+                    continue
+                if include_globs and not any(_glob_matches(pattern, relative_path) for pattern in include_globs):
+                    continue
+                source_path = root_path.joinpath(*relative_path.split("/"))
+                yield SourceFile(
+                    source_root_id=source_root_id, relative_path=relative_path,
+                    source_path=source_path, canonical_path=source_path,
+                    size=st.st_size, mtime_ns=st.st_mtime_ns,
+                )
+    finally:
+        os.close(prefix_fd)
 
 
 def safe_walk(
     root_path: Path, include_globs: Sequence[str], exclude_globs: Sequence[str], max_depth: int | None = None,
-    start_path: Path | None = None,
 ) -> Iterator[Path]:
     # Spec 3.8 classifies ANY enumeration failure for a source as a whole-source failure
     # ("該 source 的 reconciliation 失敗"), regardless of whether the failure happens at the
@@ -195,9 +248,6 @@ def safe_walk(
     # blocked entry would resolve "successfully" to a bogus path and keep walking. strict=True
     # makes the underlying lstat() failure propagate as an OSError like any other here.
     #
-    # root_path.resolve(strict=True) runs regardless of start_path (F2's bounded-walk entry
-    # point below): a missing/unreadable checkout root must still fail the whole source even
-    # when the walk itself only ever starts inside a bounded subtree of it.
     root_resolved = root_path.resolve(strict=True)
 
     def _walk(current: Path, depth: int) -> Iterator[Path]:
@@ -228,16 +278,12 @@ def safe_walk(
                     continue
                 yield entry
 
-    # start_path (F2) lets a caller begin iteration at a bounded subdirectory (e.g. a
-    # glob's literal prefix) while relative_posix/containment checks above still use the
-    # ORIGINAL root_path/root_resolved — relative paths stay repo-root-relative and the
-    # escape check still protects the whole checkout, only the depth-0 starting point moves.
-    yield from _walk(start_path if start_path is not None else root_path, 0)
+    yield from _walk(root_path, 0)
 
 
 def enumerate_source_files(
     root_path: Path, source_root_id: str, include_globs: Sequence[str], exclude_globs: Sequence[str],
-    max_depth: int | None = None, start_path: Path | None = None,
+    max_depth: int | None = None,
 ) -> Iterator[SourceFile]:
     """Shared "walk -> stat -> SourceFile" loop (M4), replacing the three near-identical
     copies that used to live in adapters/artifacts.py, adapters/codex.py and
@@ -245,10 +291,11 @@ def enumerate_source_files(
     safe_walk() already guarantees every yielded entry is a non-symlink regular file, so
     this is a consistency guarantee rather than a behavior change. canonical_path is
     resolved once here (diagnostic only, spec 5.1); source_path is the raw walked path that
-    read_snapshot() actually opens later (F9/F7 — the two must not be conflated). start_path
-    (F2) bounds the walk to a subdirectory while relative_path stays root_path-relative.
+    read_snapshot() actually opens later (F9/F7 — the two must not be conflated). Used by
+    the non-prefix-bounded adapters (memory.py, codex.py's rollout summaries); the
+    prefix-bounded discovered-repo case uses enumerate_prefix_files_via_fd() (R3) instead.
     """
-    for path in safe_walk(root_path, include_globs, exclude_globs, max_depth=max_depth, start_path=start_path):
+    for path in safe_walk(root_path, include_globs, exclude_globs, max_depth=max_depth):
         st = path.lstat()
         relative = path.relative_to(root_path).as_posix()
         yield SourceFile(
@@ -306,11 +353,14 @@ def _ingest_error(f: SourceFile, kind: Literal["read_error", "path_changed", "to
 def read_snapshot(f: SourceFile, root_path: Path, max_bytes: int, chunked: bool) -> SourceSnapshot | IngestError:
     # TOCTOU: f.size (and f.canonical_path) reflect enumerate()-time state and may be stale
     # by the time we actually read — a file can grow, or source_path can be replaced by a
-    # symlink/FIFO/other non-regular file, in between. This function re-verifies identity
-    # at read time against source_path itself (never trusting canonical_path, which is
-    # diagnostic-only per SourceFile's docstring) and reads from a single fd opened with
-    # O_NOFOLLOW, closing the lstat-vs-open race instead of doing a path-based check-then-
-    # open (which still leaves a window between the check and a path-based open()).
+    # symlink/FIFO/other non-regular file, in between. R3 (wave 3): wave 2's single
+    # os.open(path, flags) with O_NOFOLLOW only guarded the FINAL path component — an
+    # INTERMEDIATE directory swapped for a symlink (e.g. into .git, still "inside" the
+    # checkout, so the containment check below cannot catch it) was still transparently
+    # followed by the kernel resolving the rest of that one multi-segment path string. The
+    # file is now opened by walking root_path down to it one directory-fd at a time
+    # (_open_dir_fd_chain, O_NOFOLLOW at every component), so no intermediate component can
+    # ever be a symlink without that exact open() failing.
     path = f.source_path
     try:
         pre_lstat = path.lstat()
@@ -320,44 +370,70 @@ def read_snapshot(f: SourceFile, root_path: Path, max_bytes: int, chunked: bool)
         return _ingest_error(f, "path_changed", "path is no longer a regular file (possibly a symlink)")
 
     try:
-        # strict=True: the non-strict default would silently swallow a PermissionError from
-        # an intermediate path component and return a best-effort (possibly wrong) resolved
-        # path, defeating the whole point of this inside-root check.
+        # Defense in depth only (kept from wave 2): this does NOT catch a symlink INSIDE
+        # the checkout (e.g. an intermediate component swapped for a symlink to .git) —
+        # the resolved target is still "inside root_path" and passes. The actual security
+        # boundary is the fd-relative, component-by-component open below.
         resolved = path.resolve(strict=True)
         resolved.relative_to(root_path.resolve(strict=True))
     except (OSError, ValueError) as exc:
         return _ingest_error(f, "path_changed", f"path no longer resolves inside root: {exc}")
 
-    flags = os.O_RDONLY | os.O_CLOEXEC
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    if hasattr(os, "O_NONBLOCK"):
-        # Prevents open() from blocking forever if source_path has become a FIFO with no
-        # writer between the lstat() above and this call — the S_ISREG re-check on the
-        # fstat() below then rejects it without ever attempting a read.
-        flags |= os.O_NONBLOCK
+    # codex_raw_memories's SourceRoot.path IS the target file itself (not a containing
+    # directory) — the one adapter kind that does not follow the "directory root,
+    # relative_path relative to it" convention every other kind uses. This stat is purely
+    # for ROUTING which base directory to open the fd chain from; it is not itself a
+    # security boundary (the fd-relative opens below are), so a race here only ever
+    # degrades to a normal open() failure, never a traversal.
+    try:
+        root_is_single_file = stat.S_ISREG(root_path.lstat().st_mode)
+    except OSError:
+        root_is_single_file = False
+    base_dir = root_path.parent if root_is_single_file else root_path
+
+    segments = f.relative_path.split("/")
+    parent_segments, final_name = segments[:-1], segments[-1]
+    try:
+        parent_fd = _open_dir_fd_chain(base_dir, parent_segments)
+    except OSError as exc:
+        kind = "path_changed" if exc.errno in (errno.ELOOP, errno.ENOTDIR) else "read_error"
+        return _ingest_error(f, kind, f"failed to open parent directory: {exc}")
+    if parent_fd is None:
+        return _ingest_error(f, "path_changed", "parent directory no longer exists")
 
     try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        # ELOOP from O_NOFOLLOW means the final path component became a symlink in the
-        # window between the lstat() above and this open() — the same "path_changed" kind
-        # as every other path-identity-changed case, not a generic I/O failure.
-        kind = "path_changed" if exc.errno == errno.ELOOP else "read_error"
-        return _ingest_error(f, kind, f"failed to open file: {exc}")
+        flags = os.O_RDONLY | os.O_CLOEXEC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            # Prevents open() from blocking forever if source_path has become a FIFO with
+            # no writer between the lstat() above and this call — the S_ISREG re-check on
+            # the fstat() below then rejects it without ever attempting a read.
+            flags |= os.O_NONBLOCK
 
-    try:
-        post_stat = os.fstat(fd)
-        if not stat.S_ISREG(post_stat.st_mode) or (post_stat.st_dev, post_stat.st_ino) != (pre_lstat.st_dev, pre_lstat.st_ino):
-            return _ingest_error(f, "path_changed", "path identity changed between check and open")
-        with os.fdopen(fd, "rb", closefd=True) as handle:
-            fd = -1  # ownership transferred to `handle`; the finally block must not close it again
-            data = handle.read() if chunked else handle.read(max_bytes + 1)
-    except OSError as exc:
-        return _ingest_error(f, "read_error", f"failed to read file: {exc}")
+        try:
+            fd = os.open(final_name, flags, dir_fd=parent_fd)
+        except OSError as exc:
+            # ELOOP from O_NOFOLLOW means the final component became a symlink in the
+            # window between the lstat() above and this open() — the same "path_changed"
+            # kind as every other path-identity-changed case, not a generic I/O failure.
+            kind = "path_changed" if exc.errno == errno.ELOOP else "read_error"
+            return _ingest_error(f, kind, f"failed to open file: {exc}")
+
+        try:
+            post_stat = os.fstat(fd)
+            if not stat.S_ISREG(post_stat.st_mode) or (post_stat.st_dev, post_stat.st_ino) != (pre_lstat.st_dev, pre_lstat.st_ino):
+                return _ingest_error(f, "path_changed", "path identity changed between check and open")
+            with os.fdopen(fd, "rb", closefd=True) as handle:
+                fd = -1  # ownership transferred to `handle`; the finally block must not close it again
+                data = handle.read() if chunked else handle.read(max_bytes + 1)
+        except OSError as exc:
+            return _ingest_error(f, "read_error", f"failed to read file: {exc}")
+        finally:
+            if fd != -1:
+                os.close(fd)
     finally:
-        if fd != -1:
-            os.close(fd)
+        os.close(parent_fd)
 
     if not chunked and len(data) > max_bytes:
         return _ingest_error(f, "too_large", f"file exceeds max_file_bytes={max_bytes}")

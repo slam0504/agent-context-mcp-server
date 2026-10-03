@@ -10,9 +10,8 @@ from agent_context.adapters.base import (
     ParsedDocument,
     SourceFile,
     SourceSnapshot,
-    enumerate_source_files,
+    enumerate_prefix_files_via_fd,
     literal_glob_prefix,
-    safe_prefix_start_path,
     title_and_summary,
 )
 from agent_context.adapters.chunker import chunk_markdown
@@ -53,9 +52,9 @@ def _doc_timestamp_with_heading_fallback(fm: Frontmatter, relative_path: str) ->
 def _enumerate_repo_files(ctx: AdapterContext, root_path: Path, source_root_id: str) -> Iterator[SourceFile]:
     # F2: a discovered repo's checkout is walked ONLY under each include glob's literal
     # directory prefix (e.g. "docs/superpowers/plans", ".remember") — never the whole
-    # checkout (.git/, node_modules/, build output, etc). A missing prefix directory is
-    # zero files for that prefix; root_path itself missing/unreadable still raises (checked
-    # by safe_walk's own root_path.resolve(strict=True), independent of start_path).
+    # checkout (.git/, node_modules/, build output, etc). R3 (wave 3): the walk itself is
+    # entirely fd-based (enumerate_prefix_files_via_fd) — see its own docstring and
+    # _open_dir_fd_chain's for the TOCTOU this closes versus wave 2's path-based design.
     if ctx.repo is None or ctx.repo.status != "ok" or ctx.repo.main_checkout is None:
         return
     # Checked BEFORE the per-prefix loop and deliberately uncaught here: a missing/
@@ -67,11 +66,8 @@ def _enumerate_repo_files(ctx: AdapterContext, root_path: Path, source_root_id: 
     # yield the same repo-relative file twice.
     seen_relative_paths: set[str] = set()
     for prefix in prefixes:
-        start_path = safe_prefix_start_path(root_path, prefix)
-        if start_path is None:
-            continue
-        for source_file in enumerate_source_files(
-            root_path, source_root_id, ctx.policy.include_globs, ctx.policy.exclude_globs, start_path=start_path,
+        for source_file in enumerate_prefix_files_via_fd(
+            root_path, prefix, source_root_id, ctx.policy.include_globs, ctx.policy.exclude_globs,
         ):
             if source_file.relative_path in seen_relative_paths:
                 continue

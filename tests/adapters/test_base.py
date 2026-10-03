@@ -1,3 +1,4 @@
+import shutil
 from pathlib import Path
 
 import pytest
@@ -334,7 +335,11 @@ def test_read_snapshot_rejects_symlink_swap_in_the_window_between_lstat_and_open
     real_open = os.open
 
     def _swap_then_open(p, *args, **kwargs):
-        if os.fspath(p) == str(path):
+        # R3 (wave 3): the final file is now opened fd-relative — os.open(name, flags,
+        # dir_fd=parent_fd) with just the bare filename, not a full path string — so the
+        # swap must trigger on that bare name plus the presence of dir_fd (distinguishing
+        # this call from the directory-chain opens, which use different component names).
+        if kwargs.get("dir_fd") is not None and os.fspath(p) == path.name:
             path.unlink()
             path.symlink_to(outside)
         return real_open(p, *args, **kwargs)
@@ -382,7 +387,7 @@ def test_read_snapshot_rejects_swap_to_a_different_regular_inode_in_the_window_b
     real_open = os.open
 
     def _swap_then_open(p, *args, **kwargs):
-        if os.fspath(p) == str(original):
+        if kwargs.get("dir_fd") is not None and os.fspath(p) == original.name:
             os.replace(replacement, original)  # same path, genuinely different inode
         return real_open(p, *args, **kwargs)
 
@@ -410,12 +415,40 @@ def test_read_snapshot_rejects_fifo_swapped_in_after_the_lstat_check(tmp_path, w
     real_open = os.open
 
     def _swap_then_open(p, *args, **kwargs):
-        if os.fspath(p) == str(original):
+        if kwargs.get("dir_fd") is not None and os.fspath(p) == original.name:
             os.replace(fifo_path, original)
         return real_open(p, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", _swap_then_open)
     result = read_snapshot(source_file, root, max_bytes=1000, chunked=False)
+    assert isinstance(result, IngestError)
+    assert result.error_kind == "path_changed"
+
+
+def test_read_snapshot_rejects_intermediate_component_swapped_to_git_symlink_after_enumeration(tmp_path, write_bytes_file):
+    # R3 adversarial test (c): a file was enumerated normally (its SourceFile captured,
+    # exactly like a real inventory run would); an INTERMEDIATE directory on its relative
+    # path is then swapped for a symlink into .git before read_snapshot() is called. .git
+    # even contains a file at the SAME relative sub-path ("plans/a.md") so that the wave 2
+    # "defense in depth" pre_lstat/containment checks (which still operate on the full PATH
+    # string) both SUCCEED when followed through the new symlink — containment passes
+    # because .git is itself inside the checkout, exactly the gap R3 describes ("containment
+    # passes because the target is still inside the checkout"). Only the fd-relative,
+    # component-by-component open (which never follows the symlink at all, regardless of
+    # what it points at) catches this — no bytes from .git are ever read.
+    git_dir = tmp_path / ".git"
+    write_bytes_file(git_dir / "plans" / "a.md", b"SECRET FROM GIT")
+    real_file = write_bytes_file(tmp_path / "docs" / "superpowers" / "plans" / "a.md", b"original content")
+    source_file = SourceFile(
+        source_root_id="root", relative_path="docs/superpowers/plans/a.md",
+        source_path=real_file, canonical_path=real_file, size=real_file.stat().st_size, mtime_ns=real_file.stat().st_mtime_ns,
+    )
+
+    superpowers_dir = tmp_path / "docs" / "superpowers"
+    shutil.rmtree(superpowers_dir)
+    superpowers_dir.symlink_to(git_dir)
+
+    result = read_snapshot(source_file, tmp_path, max_bytes=1000, chunked=False)
     assert isinstance(result, IngestError)
     assert result.error_kind == "path_changed"
 

@@ -185,16 +185,20 @@ def test_remember_notes_enumerate_only_walks_dot_remember_prefix(tmp_path, write
 
 def test_superpowers_docs_enumerate_refuses_a_symlinked_final_prefix_component(tmp_path, write_bytes_file):
     # The FINAL prefix component itself ("plans") is a symlink pointing straight at .git.
-    # If start_path were entered without checking its own symlink-ness, safe_walk() would
-    # transparently iterdir() through it and list/read .git's contents.
+    # Wave 3 (R3): opening it now goes through a directory file descriptor chain with
+    # O_NOFOLLOW at every component, so this is no longer "zero files" (wave 2's quieter
+    # behavior) but a loud enumeration failure -- the same ELOOP/ENOTDIR a symlink
+    # component produces whether it was there from the start (this test) or swapped in by
+    # a race (the adversarial tests below); there is no longer a separate "check" step for
+    # a static symlink to be quietly caught by before the walk even begins.
     git_dir = tmp_path / ".git"
     write_bytes_file(git_dir / "secret.md", b"SECRET")
     (tmp_path / "docs" / "superpowers").mkdir(parents=True)
     (tmp_path / "docs" / "superpowers" / "plans").symlink_to(git_dir)
     policy = _policy("superpowers_docs", include_globs=("docs/superpowers/plans/*.md",))
     ctx = _ctx(policy, _repo_record(tmp_path))
-    files = list(SuperpowersDocsAdapter().enumerate(ctx, tmp_path))
-    assert files == []
+    with pytest.raises(OSError):
+        list(SuperpowersDocsAdapter().enumerate(ctx, tmp_path))
 
 
 def test_superpowers_docs_enumerate_refuses_an_intermediate_symlinked_prefix_component(tmp_path, write_bytes_file):
@@ -202,39 +206,104 @@ def test_superpowers_docs_enumerate_refuses_an_intermediate_symlinked_prefix_com
     # joined path "docs/superpowers/plans" still resolves (via the OS transparently
     # following the intermediate symlink) to the real directory ".git/plans" — a single
     # lstat() on the FULL joined path would see a perfectly normal, non-symlink directory
-    # at the end and never reveal that an ancestor was symlinked. Every component from the
-    # checkout root down to start_path must be lstat'd individually.
+    # at the end and never reveal that an ancestor was symlinked. Wave 3 (R3): every
+    # component is opened as its own directory file descriptor with O_NOFOLLOW, so this is
+    # now a loud enumeration failure, same as the final-component case above.
     git_dir = tmp_path / ".git"
     write_bytes_file(git_dir / "plans" / "secret.md", b"SECRET")
     (tmp_path / "docs").mkdir()
     (tmp_path / "docs" / "superpowers").symlink_to(git_dir)
     policy = _policy("superpowers_docs", include_globs=("docs/superpowers/plans/*.md",))
     ctx = _ctx(policy, _repo_record(tmp_path))
-    files = list(SuperpowersDocsAdapter().enumerate(ctx, tmp_path))
-    assert files == []
+    with pytest.raises(OSError):
+        list(SuperpowersDocsAdapter().enumerate(ctx, tmp_path))
 
 
-def test_superpowers_docs_enumerate_unreadable_directory_inside_a_prefix_still_raises(tmp_path, write_bytes_file, monkeypatch):
-    # Distinct from the already-covered "unrelated sibling" and ".git" cases: this
-    # unreadable directory is INSIDE the walked prefix itself, so it must still fail the
-    # whole source (spec 3.8), not be silently skipped.
-    write_bytes_file(tmp_path / "docs" / "superpowers" / "plans" / "a.md", b"a")
-    blocked = tmp_path / "docs" / "superpowers" / "plans" / "blocked"
-    blocked.mkdir()
-    (blocked / "inner.md").write_text("x", encoding="utf-8")
+def test_superpowers_docs_enumerate_refuses_ancestor_component_swapped_to_git_symlink_during_the_walk(
+    tmp_path, write_bytes_file, monkeypatch,
+):
+    # R3 adversarial test (a): the ancestor component ("superpowers") is a REAL directory
+    # at the moment the prefix resolution begins, then gets swapped for a symlink to .git
+    # in the window between the prefix check and the walk -- exactly the TOCTOU wave 2's
+    # safe_prefix_start_path() + safe_walk(start_path=...) design left open (a directory
+    # swapped for a symlink was traversed by the later path-based iterdir(), and the
+    # containment check could not catch it because .git is INSIDE the checkout). The new
+    # fd-based design has no separate check step to race against: opening "superpowers" IS
+    # the only filesystem access, atomically, with O_NOFOLLOW, so this must fail exactly
+    # like the already-symlinked case above -- no .git file is ever listed.
+    import os as os_module
 
-    real_iterdir = Path.iterdir
+    git_dir = tmp_path / ".git"
+    write_bytes_file(git_dir / "secret.md", b"SECRET")
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    (docs_dir / "superpowers" / "plans").mkdir(parents=True)
 
-    def _flaky_iterdir(self):
-        if self == blocked:
-            raise PermissionError("simulated permission error")
-        return real_iterdir(self)
+    real_open = os_module.open
 
-    monkeypatch.setattr(Path, "iterdir", _flaky_iterdir)
+    def _swap_superpowers_then_open(path, *args, **kwargs):
+        if os_module.fspath(path) == "superpowers":
+            target = docs_dir / "superpowers"
+            target.rmdir()
+            target.symlink_to(git_dir)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os_module, "open", _swap_superpowers_then_open)
     policy = _policy("superpowers_docs", include_globs=("docs/superpowers/plans/*.md",))
     ctx = _ctx(policy, _repo_record(tmp_path))
     with pytest.raises(OSError):
         list(SuperpowersDocsAdapter().enumerate(ctx, tmp_path))
+
+
+def test_superpowers_docs_enumerate_refuses_final_prefix_component_swapped_to_git_symlink_during_the_walk(
+    tmp_path, write_bytes_file, monkeypatch,
+):
+    # R3 adversarial test (b): same race as above, but the FINAL prefix component
+    # ("plans") is the one swapped for a symlink to .git, in the window between the prefix
+    # check and the walk.
+    import os as os_module
+
+    git_dir = tmp_path / ".git"
+    write_bytes_file(git_dir / "secret.md", b"SECRET")
+    superpowers_dir = tmp_path / "docs" / "superpowers"
+    superpowers_dir.mkdir(parents=True)
+    (superpowers_dir / "plans").mkdir()
+
+    real_open = os_module.open
+
+    def _swap_plans_then_open(path, *args, **kwargs):
+        if os_module.fspath(path) == "plans":
+            target = superpowers_dir / "plans"
+            target.rmdir()
+            target.symlink_to(git_dir)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os_module, "open", _swap_plans_then_open)
+    policy = _policy("superpowers_docs", include_globs=("docs/superpowers/plans/*.md",))
+    ctx = _ctx(policy, _repo_record(tmp_path))
+    with pytest.raises(OSError):
+        list(SuperpowersDocsAdapter().enumerate(ctx, tmp_path))
+
+
+def test_superpowers_docs_enumerate_unreadable_directory_inside_a_prefix_still_raises(tmp_path, write_bytes_file):
+    # Distinct from the already-covered "unrelated sibling" and ".git" cases: this
+    # unreadable directory is INSIDE the walked prefix itself, so it must still fail the
+    # whole source (spec 3.8), not be silently skipped. R3 (wave 3): the walk is now
+    # fd-based (os.fwalk/os.scandir, not Path.iterdir()), so a REAL permission-denied
+    # directory (chmod 0) is used here instead of monkeypatching Path.iterdir, which the
+    # new implementation no longer calls.
+    write_bytes_file(tmp_path / "docs" / "superpowers" / "plans" / "a.md", b"a")
+    blocked = tmp_path / "docs" / "superpowers" / "plans" / "blocked"
+    blocked.mkdir()
+    (blocked / "inner.md").write_text("x", encoding="utf-8")
+    blocked.chmod(0)
+    try:
+        policy = _policy("superpowers_docs", include_globs=("docs/superpowers/plans/*.md",))
+        ctx = _ctx(policy, _repo_record(tmp_path))
+        with pytest.raises(OSError):
+            list(SuperpowersDocsAdapter().enumerate(ctx, tmp_path))
+    finally:
+        blocked.chmod(0o755)
 
 
 def test_superpowers_docs_enumerate_overlapping_prefixes_do_not_duplicate_files(tmp_path, write_bytes_file):
