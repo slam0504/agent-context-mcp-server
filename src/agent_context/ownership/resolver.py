@@ -134,24 +134,31 @@ class ProjectResolver:
         return self.merge(claims)
 
     def for_path(self, path: Path) -> OwnershipResult:
+        # M2: an existing non-git directory must resolve to the SAME "dir:<hash>" id that
+        # session_context()/for_claude_slug() already give it via directory_project_id() —
+        # not "unknown". Spec 3.4 step 1 makes no git-vs-plain-directory distinction; the
+        # old early "not path.exists()" check (replaced by directory_project_id()'s own
+        # strict canonicalization below) conflated "doesn't exist" with "exists but isn't a
+        # git repo", collapsing both to unknown.
         try:
-            if not path.exists():
-                return OwnershipResult(status="unknown", project_id=None, claims=())
             info = git_info(path)
+            if info is not None:
+                project_id = repo_project_id(info, self._overrides)
+                claim = OwnershipClaim(rule="git_repo", project_id=project_id, evidence=str(info.common_dir))
+                return OwnershipResult(status="resolved", project_id=project_id, claims=(claim,))
+            project_id = directory_project_id(path, self._overrides)
+            claim = OwnershipClaim(rule="directory", project_id=project_id, evidence=str(path))
+            return OwnershipResult(status="resolved", project_id=project_id, claims=(claim,))
         except OSError as exc:
-            # Fail closed (spec 3.4 "cannot resolve → unknown"): git_info()'s now-strict
-            # .resolve() calls may raise here. A visible resolution_error claim, not a
-            # crash — this result still flows through resolve_hints()/_accumulate_inventory
-            # as an ordinary "unknown" ownership outcome.
+            # Fail closed (spec 3.4 "cannot resolve → unknown"): a missing path, or any
+            # OSError from git_info()'s/directory_project_id()'s now-strict .resolve()
+            # calls, lands here. A visible resolution_error claim, not a crash — this
+            # result still flows through resolve_hints()/_accumulate_inventory as an
+            # ordinary "unknown" ownership outcome.
             return OwnershipResult(
                 status="unknown", project_id=None,
                 claims=(OwnershipClaim(rule="resolution_error", project_id=None, evidence=str(exc)),),
             )
-        if info is None:
-            return OwnershipResult(status="unknown", project_id=None, claims=())
-        project_id = repo_project_id(info, self._overrides)
-        claim = OwnershipClaim(rule="git_repo", project_id=project_id, evidence=str(info.common_dir))
-        return OwnershipResult(status="resolved", project_id=project_id, claims=(claim,))
 
     def for_repo_identity(self, repo_identity: str) -> OwnershipResult:
         if repo_identity.startswith("repo-local:"):

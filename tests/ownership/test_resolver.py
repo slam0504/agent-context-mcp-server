@@ -120,11 +120,40 @@ def test_for_claude_slug_alias_with_multiple_dirs_is_conflict_regardless(tmp_pat
     assert len(result.claims) == 3
 
 
-def test_for_path_unknown_when_not_a_git_repo(tmp_path):
+def test_for_path_resolves_a_non_git_directory_to_the_same_id_as_directory_project_id(tmp_path):
+    # M2: for_path() on an existing non-git directory used to return "unknown", diverging
+    # from session_context()/for_claude_slug() — both of which give the SAME directory
+    # "dir:<hash>" via directory_project_id(). A Codex rollout whose header cwd is a non-git
+    # directory could then never match a session rooted in that same directory.
     resolver = ProjectResolver(_overrides())
     result = resolver.for_path(tmp_path)
+    assert result.status == "resolved"
+    assert result.project_id == directory_project_id(tmp_path.resolve(), _overrides())
+
+
+def test_for_path_unknown_when_path_does_not_exist(tmp_path):
+    missing = tmp_path / "does-not-exist"
+    resolver = ProjectResolver(_overrides())
+    result = resolver.for_path(missing)
     assert result.status == "unknown"
     assert result.project_id is None
+
+
+def test_for_path_on_non_git_ancestor_matches_session_context_for_a_descendant_cwd(tmp_path):
+    # Spec 3.4 step 1 / M2's exact scenario: a Codex rollout's header cwd is a non-git
+    # directory that is an ANCESTOR of the actual session cwd. for_path() on that ancestor
+    # must produce an id that session_context() for the descendant cwd also contains —
+    # otherwise the rollout can never be attributed to that session.
+    non_git_root = tmp_path / "non-git-root"
+    sub_dir = non_git_root / "sub"
+    sub_dir.mkdir(parents=True)
+    resolver = ProjectResolver(_overrides())
+
+    ancestor_result = resolver.for_path(non_git_root)
+    session = resolver.session_context(sub_dir)
+
+    assert ancestor_result.status == "resolved"
+    assert ancestor_result.project_id in session.project_ids
 
 
 def test_for_path_resolves_hashed_repo_local_id_without_remote(tmp_path, gitutil):
