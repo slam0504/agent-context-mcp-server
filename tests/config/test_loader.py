@@ -68,6 +68,23 @@ def test_load_yaml_strict_rejects_duplicate_keys(tmp_path):
         load_yaml_strict(path)
 
 
+def test_load_yaml_strict_missing_file_raises_located_config_error_not_raw_oserror(tmp_path):
+    # M1: a missing sources.local.yaml is the most common first-run case; it must be a
+    # ConfigError the CLI can catch and print as one line, not a raw FileNotFoundError
+    # traceback.
+    missing = tmp_path / "does-not-exist.yaml"
+    with pytest.raises(ConfigError) as exc_info:
+        load_yaml_strict(missing)
+    assert str(missing) in str(exc_info.value)
+
+
+def test_load_yaml_strict_non_utf8_file_raises_located_config_error(tmp_path):
+    path = tmp_path / "bad-encoding.yaml"
+    path.write_bytes(b"\xff\xfe not valid utf-8")
+    with pytest.raises(ConfigError):
+        load_yaml_strict(path)
+
+
 def test_load_yaml_strict_parses_valid_yaml(tmp_path):
     path = tmp_path / "ok.yaml"
     path.write_text("a: 1\nb: two\n", encoding="utf-8")
@@ -666,3 +683,140 @@ def test_config_error_message_includes_filename_and_indexed_location(tmp_path):
     assert "sources.local.yaml" in message
     assert "scan_roots[1]" in message
     assert "path" in message
+
+
+# --- F6: strict loader must reject unknown keys everywhere, not just duplicate keys ---
+
+def test_documents_override_typo_key_raises_instead_of_loading_as_all_none(tmp_path):
+    # Sandbox-confirmed bug this fixes: "retreival_policy: excluded" (typo'd "retrieval")
+    # used to silently load as an all-None override — the document the user meant to
+    # exclude stayed on the kind's default policy instead of raising loudly.
+    local = _minimal_local(
+        tmp_path,
+        roots=[{"source_root_id": "auto-mem", "kind": "claude_auto_memory", "path": str(tmp_path / "x"), "canonical": False, "required": True}],
+    )
+    overrides = {
+        "documents": {"auto-mem": {"a.md": {"retreival_policy": "excluded"}}},
+        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+    }
+    config_dir, local_path = _write_config(tmp_path, overrides=overrides, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_documents_override_entry_with_no_fields_raises(tmp_path):
+    # An override entry with every field absent is a no-op that looks like configuration —
+    # reject it instead of silently loading an all-None DocumentOverride.
+    local = _minimal_local(
+        tmp_path,
+        roots=[{"source_root_id": "auto-mem", "kind": "claude_auto_memory", "path": str(tmp_path / "x"), "canonical": False, "required": True}],
+    )
+    overrides = {
+        "documents": {"auto-mem": {"a.md": {}}},
+        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+    }
+    config_dir, local_path = _write_config(tmp_path, overrides=overrides, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def _case_policy_top_level_unknown_key(tmp_path):
+    policy = _minimal_policy(bogus_key="x")
+    return {"policies": {"claude_auto_memory": policy}}
+
+
+def _case_status_map_entry_unknown_key(tmp_path):
+    policy = _minimal_policy(status_map={"approved": {"review_state": "approved", "bogus_key": "x"}})
+    return {"policies": {"claude_auto_memory": policy}}
+
+
+def _case_metadata_overrides_top_level_unknown_key(tmp_path):
+    overrides = {
+        "documents": {}, "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+        "bogus_key": "x",
+    }
+    return {"overrides": overrides}
+
+
+def _case_documents_entry_unknown_key(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        roots=[{"source_root_id": "auto-mem", "kind": "claude_auto_memory", "path": str(tmp_path / "x"), "canonical": False, "required": True}],
+    )
+    overrides = {
+        "documents": {"auto-mem": {"a.md": {"authority": "artifact", "bogus_key": "x"}}},
+        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+    }
+    return {"overrides": overrides, "local": local}
+
+
+def _case_project_aliases_top_level_unknown_key(tmp_path):
+    overrides = {
+        "documents": {},
+        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}, "bogus_key": {}},
+    }
+    return {"overrides": overrides}
+
+
+def _case_roots_entry_unknown_key(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        roots=[{
+            "source_root_id": "auto-mem", "kind": "claude_auto_memory", "path": str(tmp_path / "x"),
+            "canonical": False, "required": True, "bogus_key": "x",
+        }],
+    )
+    return {"local": local}
+
+
+def _case_scan_roots_entry_unknown_key(tmp_path):
+    local = _minimal_local(
+        tmp_path,
+        scan_roots=[{
+            "scan_root_id": "pg", "path": str(tmp_path), "max_depth": 5, "exclude_dirs": [],
+            "follow_symlinks": False, "bogus_key": "x",
+        }],
+    )
+    return {"local": local}
+
+
+def _case_discovered_sources_entry_unknown_key(tmp_path):
+    policy = _minimal_policy(authority_ceiling="artifact", default_authority="artifact", default_scope="project", default_policy="manual-only")
+    local = _minimal_local(
+        tmp_path,
+        scan_roots=[{"scan_root_id": "pg", "path": str(tmp_path), "max_depth": 5, "exclude_dirs": [], "follow_symlinks": False}],
+        discovered_sources=[{"kind": "superpowers_docs", "scan_root_id": "pg", "bogus_key": "x"}],
+    )
+    return {"policies": {"superpowers_docs": policy}, "local": local}
+
+
+def _case_wake_unknown_key(tmp_path):
+    local = _minimal_local(tmp_path, wake={"lock_wait_seconds": 10, "bogus_key": "x"})
+    return {"local": local}
+
+
+def _case_local_top_level_unknown_key(tmp_path):
+    local = _minimal_local(tmp_path, bogus_key="x")
+    return {"local": local}
+
+
+_UNKNOWN_KEY_CASES = {
+    "policy_top_level": _case_policy_top_level_unknown_key,
+    "status_map_entry": _case_status_map_entry_unknown_key,
+    "metadata_overrides_top_level": _case_metadata_overrides_top_level_unknown_key,
+    "documents_entry": _case_documents_entry_unknown_key,
+    "project_aliases_top_level": _case_project_aliases_top_level_unknown_key,
+    "roots_entry": _case_roots_entry_unknown_key,
+    "scan_roots_entry": _case_scan_roots_entry_unknown_key,
+    "discovered_sources_entry": _case_discovered_sources_entry_unknown_key,
+    "wake": _case_wake_unknown_key,
+    "local_top_level": _case_local_top_level_unknown_key,
+}
+
+
+@pytest.mark.parametrize("case_name", sorted(_UNKNOWN_KEY_CASES))
+def test_unknown_key_in_each_mapping_kind_raises(tmp_path, case_name):
+    kwargs = _UNKNOWN_KEY_CASES[case_name](tmp_path)
+    config_dir, local_path = _write_config(tmp_path, **kwargs)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)

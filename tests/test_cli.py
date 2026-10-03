@@ -79,6 +79,24 @@ def test_cli_inventory_returns_nonzero_on_enumeration_error(tmp_path):
     assert exit_code == 1
 
 
+def test_cli_inventory_returns_exit_2_with_stderr_message_for_missing_local_config(tmp_path, capsys):
+    # M1: a missing sources.local.yaml is the most common first-run case. Sandbox-confirmed
+    # bug this fixes: it used to end in a raw FileNotFoundError traceback. ConfigError must
+    # be caught by the CLI, printed as one line to stderr, and return exit code 2 — distinct
+    # from exit 1 (enumeration errors) so scripts can tell "bad config" apart from
+    # "config loaded but some source failed".
+    config_dir, _ = _write_minimal_project_config(tmp_path)
+    missing_local = tmp_path / "does-not-exist.yaml"
+
+    exit_code = main(["inventory", "--config-dir", str(config_dir), "--local-config", str(missing_local)])
+
+    assert exit_code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "does-not-exist.yaml" in captured.err
+    assert "Traceback" not in captured.err
+
+
 def test_cli_inventory_nested_permission_error_fails_only_that_source(tmp_path, monkeypatch):
     # Full end-to-end regression for spec 3.8's "來源列舉錯誤只讓該 source 失敗，其他 source
     # 照常處理": a nested PermissionError under ONE root must fail only that root's source,

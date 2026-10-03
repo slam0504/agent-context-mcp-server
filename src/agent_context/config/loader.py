@@ -53,7 +53,17 @@ _StrictUniqueKeyLoader.add_constructor(
 
 
 def load_yaml_strict(path: Path) -> Any:
-    text = path.read_text(encoding="utf-8")
+    # M1: every config problem — including the most common first-run case, a missing
+    # sources.local.yaml — must be a located ConfigError the CLI can catch and print as one
+    # line, never a raw OSError/UnicodeDecodeError traceback. The bytes-for-hash-and-parse
+    # constraint (read_bytes() + explicit UTF-8 strict decode) applies to DOCUMENT content,
+    # not config files; read_text() here is the existing, simpler convention for config.
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"{path}: failed to read config file: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"{path}: not valid UTF-8: {exc}") from exc
     try:
         return yaml.load(text, Loader=_StrictUniqueKeyLoader)
     except _DuplicateKeyError as exc:
@@ -131,6 +141,19 @@ def _require_mapping(value: Any, context: str) -> Mapping[str, Any]:
     return value
 
 
+def _reject_unknown_keys(mapping: Mapping[str, Any], known_keys: frozenset[str], context: str) -> None:
+    # F6: a "strict" loader that rejects duplicate keys (load_yaml_strict) but silently
+    # ignores a MISSPELLED key is inconsistent with its own contract — sandbox-confirmed:
+    # "retreival_policy: excluded" loaded as an all-None override with no error, so the
+    # document the user meant to exclude stayed on the default policy. Called at every
+    # mapping this module parses (policy entries, status_map entries, roots[]/scan_roots[]/
+    # discovered_sources[] entries, wake, documents entries, project_aliases, and each
+    # file's top level) so a typo anywhere fails loudly instead of failing open.
+    unknown = sorted(set(mapping) - known_keys)
+    if unknown:
+        raise ConfigError(f"{context}: unknown key(s) {unknown}")
+
+
 def _require_string_mapping(value: Any, context: str) -> Mapping[str, str]:
     mapping = _require_mapping(value, context)
     for key, val in mapping.items():
@@ -198,6 +221,8 @@ _REQUIRED_POLICY_FIELDS = (
     "authority_ceiling", "default_authority", "default_scope", "default_policy",
     "include_globs", "exclude_globs", "max_file_bytes", "chunked",
 )
+_KNOWN_POLICY_FIELDS = frozenset({*_REQUIRED_POLICY_FIELDS, "status_map"})
+_KNOWN_STATUS_MAP_ENTRY_FIELDS = frozenset({"review_state", "lifecycle"})
 
 
 def _parse_policies(data: Mapping[str, Any]) -> dict[str, SourceKindPolicy]:
@@ -208,11 +233,13 @@ def _parse_policies(data: Mapping[str, Any]) -> dict[str, SourceKindPolicy]:
         missing = [f for f in _REQUIRED_POLICY_FIELDS if f not in fields]
         if missing:
             raise ConfigError(f"source-policies.yaml: {source_kind} missing fields {missing}")
+        _reject_unknown_keys(fields, _KNOWN_POLICY_FIELDS, f"source-policies.yaml: {source_kind}")
 
         status_map: dict[str, StatusMapping] = {}
         status_map_raw = _optional_mapping(fields.get("status_map"), f"source-policies.yaml: {source_kind}.status_map")
         for key, mapping_fields in status_map_raw.items():
             mapping_fields = _optional_mapping(mapping_fields, f"source-policies.yaml: {source_kind}.status_map.{key}")
+            _reject_unknown_keys(mapping_fields, _KNOWN_STATUS_MAP_ENTRY_FIELDS, f"source-policies.yaml: {source_kind}.status_map.{key}")
             review_state = mapping_fields.get("review_state")
             if review_state is not None and not isinstance(review_state, str):
                 raise ConfigError(
@@ -220,7 +247,7 @@ def _parse_policies(data: Mapping[str, Any]) -> dict[str, SourceKindPolicy]:
                 )
             status_map[key] = StatusMapping(
                 review_state=review_state,
-                lifecycle=_optional_enum(mapping_fields.get("lifecycle"), Lifecycle, f"{source_kind}.status_map.{key}"),
+                lifecycle=_optional_enum(mapping_fields.get("lifecycle"), Lifecycle, f"source-policies.yaml: {source_kind}.status_map.{key}"),
             )
 
         policy = SourceKindPolicy(
@@ -262,26 +289,38 @@ def _parse_policies(data: Mapping[str, Any]) -> dict[str, SourceKindPolicy]:
     return policies
 
 
+_KNOWN_OVERRIDES_TOP_LEVEL_FIELDS = frozenset({"documents", "project_aliases"})
+_KNOWN_DOCUMENT_OVERRIDE_FIELDS = frozenset({"authority", "lifecycle", "scope", "retrieval_policy"})
+_KNOWN_PROJECT_ALIASES_FIELDS = frozenset({"claude_project_slug", "repo_identity"})
+
+
 def _parse_overrides(data: Mapping[str, Any]) -> Overrides:
+    _reject_unknown_keys(data, _KNOWN_OVERRIDES_TOP_LEVEL_FIELDS, "metadata-overrides.yaml")
     documents_raw = _optional_mapping(data.get("documents"), "metadata-overrides.yaml: documents")
     documents: dict[tuple[str, str], DocumentOverride] = {}
     for source_root_id, by_path in documents_raw.items():
         by_path = _require_mapping(by_path, f"metadata-overrides.yaml: documents.{source_root_id}")
         for relative_path, override_fields in by_path.items():
             _validate_relative_path(relative_path, f"metadata-overrides.yaml: documents.{source_root_id}")
-            override_fields = _optional_mapping(
-                override_fields, f"metadata-overrides.yaml: documents.{source_root_id}.{relative_path}"
-            )
+            context = f"metadata-overrides.yaml: documents[{source_root_id}][{relative_path}]"
+            override_fields = _optional_mapping(override_fields, context)
+            _reject_unknown_keys(override_fields, _KNOWN_DOCUMENT_OVERRIDE_FIELDS, context)
+            if not override_fields:
+                # F6: an override entry with every field absent is a no-op that looks like
+                # configuration (it silently produces an all-None DocumentOverride) — reject
+                # it instead of loading it as if it meant something.
+                raise ConfigError(f"{context}: override entry has no fields")
             documents[(source_root_id, relative_path)] = DocumentOverride(
                 source_root_id=source_root_id,
                 relative_path=relative_path,
-                authority=_optional_enum(override_fields.get("authority"), Authority, "documents"),
-                lifecycle=_optional_enum(override_fields.get("lifecycle"), Lifecycle, "documents"),
-                scope=_optional_enum(override_fields.get("scope"), Scope, "documents"),
-                retrieval_policy=_optional_enum(override_fields.get("retrieval_policy"), RetrievalPolicy, "documents"),
+                authority=_optional_enum(override_fields.get("authority"), Authority, f"{context}.authority"),
+                lifecycle=_optional_enum(override_fields.get("lifecycle"), Lifecycle, f"{context}.lifecycle"),
+                scope=_optional_enum(override_fields.get("scope"), Scope, f"{context}.scope"),
+                retrieval_policy=_optional_enum(override_fields.get("retrieval_policy"), RetrievalPolicy, f"{context}.retrieval_policy"),
             )
 
     aliases_raw = _optional_mapping(data.get("project_aliases"), "metadata-overrides.yaml: project_aliases")
+    _reject_unknown_keys(aliases_raw, _KNOWN_PROJECT_ALIASES_FIELDS, "metadata-overrides.yaml: project_aliases")
     claude_slug_aliases = _optional_string_mapping(
         aliases_raw.get("claude_project_slug"), "metadata-overrides.yaml: project_aliases.claude_project_slug"
     )
@@ -311,7 +350,7 @@ def _validate_overrides(overrides: Overrides, policies: Mapping[str, SourceKindP
             raise ConfigError(f"{context}: cannot override a project-scoped kind to global")
 
         if override.retrieval_policy is not None:
-            effective_authority = override.authority or policy.default_authority
+            effective_authority = override.authority if override.authority is not None else policy.default_authority
             _validate_policy_against_authority(context, override.retrieval_policy, effective_authority)
 
 
@@ -321,12 +360,21 @@ def _wake_int(wake_raw: Mapping[str, Any], key: str, default: int) -> int:
     return _require_int(_required_field(wake_raw, key, f"wake.{key}"), f"wake.{key}", minimum=1)
 
 
+_KNOWN_LOCAL_TOP_LEVEL_FIELDS = frozenset({"roots", "scan_roots", "discovered_sources", "wake", "state_dir", "db_path"})
+_KNOWN_ROOT_ENTRY_FIELDS = frozenset({"source_root_id", "kind", "path", "canonical", "required"})
+_KNOWN_SCAN_ROOT_ENTRY_FIELDS = frozenset({"scan_root_id", "path", "max_depth", "exclude_dirs", "follow_symlinks"})
+_KNOWN_DISCOVERED_SOURCE_ENTRY_FIELDS = frozenset({"kind", "scan_root_id"})
+_KNOWN_WAKE_FIELDS = frozenset({"lock_wait_seconds", "stale_seconds", "guard_wait_ms", "spawn_timeout_seconds", "safety_margin_seconds"})
+
+
 def _parse_local_config(data: Mapping[str, Any], policies: Mapping[str, SourceKindPolicy], source_name: str) -> LocalConfig:
+    _reject_unknown_keys(data, _KNOWN_LOCAL_TOP_LEVEL_FIELDS, source_name)
     roots: list[SourceRoot] = []
     seen_source_root_ids: set[str] = set()
     for i, entry in enumerate(_optional_list(data.get("roots"), f"{source_name}: roots")):
         context = f"{source_name}: roots[{i}]"
         entry = _require_mapping(entry, context)
+        _reject_unknown_keys(entry, _KNOWN_ROOT_ENTRY_FIELDS, context)
         # _require_string BEFORE the `in KNOWN_KINDS`/`in policies` membership checks: both
         # are set/dict membership tests, which raise a bare TypeError ("unhashable type")
         # instead of a ConfigError if kind is e.g. a list — it must be proven to be a
@@ -378,6 +426,7 @@ def _parse_local_config(data: Mapping[str, Any], policies: Mapping[str, SourceKi
     for i, entry in enumerate(_optional_list(data.get("scan_roots"), f"{source_name}: scan_roots")):
         context = f"{source_name}: scan_roots[{i}]"
         entry = _require_mapping(entry, context)
+        _reject_unknown_keys(entry, _KNOWN_SCAN_ROOT_ENTRY_FIELDS, context)
         scan_root_id = _require_string(
             _required_field(entry, "scan_root_id", f"{context}.scan_root_id"), f"{context}.scan_root_id"
         )
@@ -403,6 +452,7 @@ def _parse_local_config(data: Mapping[str, Any], policies: Mapping[str, SourceKi
     for i, entry in enumerate(_optional_list(data.get("discovered_sources"), f"{source_name}: discovered_sources")):
         context = f"{source_name}: discovered_sources[{i}]"
         entry = _require_mapping(entry, context)
+        _reject_unknown_keys(entry, _KNOWN_DISCOVERED_SOURCE_ENTRY_FIELDS, context)
         kind = _require_string(_required_field(entry, "kind", f"{context}.kind"), f"{context}.kind")
         if kind not in KNOWN_KINDS:
             raise ConfigError(f"{context}.kind: unknown kind {kind!r}")
@@ -423,6 +473,7 @@ def _parse_local_config(data: Mapping[str, Any], policies: Mapping[str, SourceKi
         discovered_sources.append(DiscoveredSource(kind=kind, scan_root_id=scan_root_id))
 
     wake_raw = _optional_mapping(data.get("wake"), f"{source_name}: wake")
+    _reject_unknown_keys(wake_raw, _KNOWN_WAKE_FIELDS, f"{source_name}: wake")
     wake = WakeSettings(
         lock_wait_seconds=_wake_int(wake_raw, "lock_wait_seconds", 10),
         stale_seconds=_wake_int(wake_raw, "stale_seconds", 60),

@@ -1,12 +1,21 @@
-"""agent-context command-line entry point."""
+"""agent-context command-line entry point.
+
+Limitation (Cm3): _default_config_dir() locates the shipped config/ directory relative to
+this source file's own path, which only resolves correctly for an editable (`pip install
+-e`) or source-tree install. A regular (non-editable) install puts this module somewhere
+under site-packages with no config/ directory alongside it, so the default silently points
+at a nonexistent path; such installs must always pass --config-dir explicitly.
+"""
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 
 def _default_config_dir() -> Path:
+    # See the module docstring (Cm3): only correct for an editable/source-tree install.
     return Path(__file__).resolve().parent.parent.parent / "config"
 
 
@@ -19,7 +28,12 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command")
 
     inventory_parser = subparsers.add_parser("inventory", help="Read-only metadata inventory (spec 2.8)")
-    inventory_parser.add_argument("--config-dir", type=Path, default=_default_config_dir())
+    inventory_parser.add_argument(
+        "--config-dir", type=Path, default=_default_config_dir(),
+        help="Directory containing source-policies.yaml and metadata-overrides.yaml. "
+        "The default only resolves correctly for an editable/source-tree install "
+        "(see this module's docstring); pass this explicitly for any other install.",
+    )
     inventory_parser.add_argument("--local-config", type=Path, default=_default_local_config_path())
     inventory_parser.add_argument("--format", choices=["json", "markdown"], default="json")
     inventory_parser.add_argument("--output", type=Path, default=None)
@@ -46,11 +60,23 @@ def _run_inventory_command(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from agent_context.config.loader import ConfigError
+
     parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.command == "inventory":
-        return _run_inventory_command(args)
+        try:
+            return _run_inventory_command(args)
+        except ConfigError as exc:
+            # M1: every config problem (missing file, bad YAML, unknown key, ...) is a
+            # located ConfigError by the time it reaches here — one line on stderr and
+            # exit 2, never a traceback. Exit 2 is deliberately distinct from exit 1
+            # (enumeration/slug-index errors from a successfully loaded config) so a
+            # calling script can tell "bad config" apart from "config loaded, something
+            # else failed".
+            print(f"agent-context: {exc}", file=sys.stderr)
+            return 2
 
     parser.print_help()
     return 0
