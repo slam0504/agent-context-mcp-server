@@ -366,22 +366,24 @@ def test_read_snapshot_returns_ingest_error_when_symlink_check_lstat_denied(tmp_
     # f.canonical_path.is_symlink() is deliberately NOT used: on Python 3.14 it catches
     # OSError internally and returns False, so a PermissionError while stat'ing the path
     # would silently be treated as "not a symlink" and the (unverifiable) path would then
-    # be read anyway. Patches os.lstat for the RAW (not pre-resolved) canonical_path, since
-    # f.canonical_path.lstat() is called directly on that exact path — no symlink-ancestor
-    # trick needed here, unlike the resolve()-based test below.
-    import os
-
+    # be read anyway. Patches Path.lstat() ITSELF — the public pathlib method
+    # read_snapshot() actually calls — rather than the os.lstat() syscall wrapper: pathlib's
+    # internal call chain from Path.lstat() down to a syscall differs between Python 3.13
+    # and 3.14 (confirmed: patching os.lstat here passed on 3.14 but silently failed to
+    # intercept the pre-lstat call on 3.13, so the test was actually exercising a DIFFERENT
+    # code path — the resolve()-based one below — and asserting the wrong error_kind for
+    # the right reason by accident). Path.lstat() is the stable, version-independent seam.
     path = write_bytes_file(tmp_path / "doc.md", b"content")
     source_file = _source_file(path)
 
-    real_lstat = os.lstat
+    real_lstat = Path.lstat
 
-    def _flaky_lstat(p, *args, **kwargs):
-        if os.fspath(p) == str(path):
+    def _flaky_lstat(self, *args, **kwargs):
+        if self == path:
             raise PermissionError("simulated permission error")
-        return real_lstat(p, *args, **kwargs)
+        return real_lstat(self, *args, **kwargs)
 
-    monkeypatch.setattr(os, "lstat", _flaky_lstat)
+    monkeypatch.setattr(Path, "lstat", _flaky_lstat)
     result = read_snapshot(source_file, tmp_path, max_bytes=1000, chunked=False)
     assert isinstance(result, IngestError)
     assert result.error_kind == "read_error"
