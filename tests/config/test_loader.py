@@ -425,7 +425,7 @@ def test_duplicate_discovered_source_same_kind_and_scan_root_id_raises(tmp_path)
 
 
 def test_static_source_root_id_containing_colon_raises(tmp_path):
-    # F3: generated discovered-repo source_root_ids are always "<kind>:<identity>" — a
+    # F3: generated discovered-repo source_root_ids are always "<kind>:<tag>:<payload>" — a
     # static roots[].source_root_id containing ":" could collide with one of those, so it
     # is rejected outright rather than risking a silent collision later.
     local = _minimal_local(

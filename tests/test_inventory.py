@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from agent_context.config.models import (
     AppConfig,
     DiscoveredSource,
@@ -261,7 +263,7 @@ def test_run_inventory_two_clones_in_one_scan_root_collapse_to_one_ambiguous_sou
     # distinct common_dir groups, each correctly marked ambiguous by discover_repos()'s own
     # within-call pass — but run_inventory() used to build ONE SourceInventory row PER
     # common_dir, giving two rows with the IDENTICAL source_root_id
-    # "superpowers_docs:<identity>". Exactly one row must exist per (kind, repo_identity).
+    # "superpowers_docs:repo:<identity>". Exactly one row must exist per (kind, repo_identity).
     clone_a = tmp_path / "clone-a"
     clone_b = tmp_path / "clone-b"
     gitutil.init_repo(clone_a)
@@ -478,10 +480,83 @@ def test_run_inventory_scan_root_error_row_id_does_not_collide_with_a_repo_ident
 
     ids = [s.source_root_id for s in report.sources]
     assert len(ids) == len(set(ids)), f"duplicate source_root_id(s): {ids}"
-    assert "superpowers_docs:github.com/acme/repo" in ids
+    assert "superpowers_docs:repo:github.com/acme/repo" in ids
     error_rows = [s for s in report.sources if s.enumeration_error is not None]
     assert len(error_rows) == 1
-    assert error_rows[0].source_root_id != "superpowers_docs:github.com/acme/repo"
+    assert error_rows[0].source_root_id == "superpowers_docs:scan-root-error:github.com/acme/repo"
+
+
+def test_run_inventory_scan_root_error_row_id_does_not_collide_with_a_host_port_remote_identity(tmp_path, gitutil, write_bytes_file):
+    # Wave 4 W1: normalize_remote() keeps host:port, so the remote
+    # "https://scan-root-error:443/acme/repo.git" normalizes to the identity
+    # "scan-root-error:443/acme/repo" -- and a failing scan root whose id is "443/acme/repo"
+    # produced the error row "superpowers_docs:scan-root-error:443/acme/repo", identical to
+    # the repo row "superpowers_docs:" + identity. Each id family now carries its own fixed
+    # tag right after "{kind}:" ("repo:" vs "scan-root-error:"), which no identity or
+    # scan_root_id content can forge.
+    repo = tmp_path / "repo-a"
+    gitutil.init_repo(repo)
+    gitutil.set_remote(repo, "https://scan-root-error:443/acme/repo.git")
+    write_bytes_file(repo / "docs" / "superpowers" / "plans" / "a.md", b"# A\n")
+    good_scan_root = ScanRoot(scan_root_id="good", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    failing_scan_root = ScanRoot(
+        scan_root_id="443/acme/repo", path=tmp_path / "does-not-exist", max_depth=5, exclude_dirs=(), follow_symlinks=False,
+    )
+    discovered = [
+        DiscoveredSource(kind="superpowers_docs", scan_root_id="good"),
+        DiscoveredSource(kind="superpowers_docs", scan_root_id="443/acme/repo"),
+    ]
+    config = _config(tmp_path, scan_roots=[good_scan_root, failing_scan_root], discovered_sources=discovered)
+
+    report = run_inventory(config)
+
+    _assert_unique_source_root_ids(report)
+    rows = {s.source_root_id: s for s in report.sources}
+    assert set(rows) == {
+        "superpowers_docs:repo:scan-root-error:443/acme/repo",
+        "superpowers_docs:scan-root-error:443/acme/repo",
+    }
+    assert rows["superpowers_docs:repo:scan-root-error:443/acme/repo"].enumeration_error is None
+    assert rows["superpowers_docs:repo:scan-root-error:443/acme/repo"].file_count == 1
+    assert rows["superpowers_docs:scan-root-error:443/acme/repo"].enumeration_error is not None
+
+
+def test_known_kinds_contain_no_colon_so_generated_id_tags_are_positionally_fixed():
+    # The W1 disjointness argument (see agent_context.adapters.discovery's id builders)
+    # relies on the text before the FIRST ":" of a generated id always being exactly the
+    # kind, so the tag that follows is always found at the same position.
+    from agent_context.config.models import KNOWN_KINDS
+
+    assert all(":" not in kind for kind in KNOWN_KINDS)
+
+
+def test_run_inventory_fails_loud_when_two_rows_share_a_source_root_id(tmp_path, gitutil, monkeypatch):
+    # Wave 4 W1 defense in depth: even if a future change to an id builder reintroduced a
+    # collision, run_inventory() must never return a report with two rows sharing one
+    # source_root_id as if it were a success. Inject the collision by making the
+    # scan-root-error builder emit the repo row's exact id.
+    import agent_context.inventory as inventory_module
+    from agent_context.adapters.discovery import repo_source_root_id
+
+    repo = tmp_path / "repo-a"
+    gitutil.init_repo(repo)
+    gitutil.set_remote(repo, "https://github.com/acme/repo.git")
+    good_scan_root = ScanRoot(scan_root_id="good", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    failing_scan_root = ScanRoot(scan_root_id="bad", path=tmp_path / "does-not-exist", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    discovered = [
+        DiscoveredSource(kind="superpowers_docs", scan_root_id="good"),
+        DiscoveredSource(kind="superpowers_docs", scan_root_id="bad"),
+    ]
+    config = _config(tmp_path, scan_roots=[good_scan_root, failing_scan_root], discovered_sources=discovered)
+    monkeypatch.setattr(
+        inventory_module, "scan_root_error_source_root_id",
+        lambda kind, scan_root_id: repo_source_root_id(kind, "github.com/acme/repo"),
+    )
+
+    with pytest.raises(inventory_module.DuplicateSourceRootIdError) as excinfo:
+        run_inventory(config)
+
+    assert "superpowers_docs:repo:github.com/acme/repo" in str(excinfo.value)
 
 
 def test_run_inventory_nested_permission_error_fails_only_that_source(tmp_path, write_bytes_file, monkeypatch):

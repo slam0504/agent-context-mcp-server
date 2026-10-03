@@ -12,7 +12,13 @@ from typing import Any
 
 from agent_context.adapters import ADAPTERS
 from agent_context.adapters.base import AdapterContext, Adapter, IngestError, SourceFile, parse_or_error, read_snapshot
-from agent_context.adapters.discovery import RepoRecord, discover_repos, mark_identity_collisions
+from agent_context.adapters.discovery import (
+    RepoRecord,
+    discover_repos,
+    mark_identity_collisions,
+    repo_source_root_id,
+    scan_root_error_source_root_id,
+)
 from agent_context.config.models import AppConfig, DiscoveredSource, SourceKindPolicy, SourceRoot, StatusMapping
 from agent_context.metadata.enums import Lifecycle, classify_enum_value
 from agent_context.metadata.frontmatter import QualityIssue
@@ -42,9 +48,27 @@ class FieldCounts:
     occurrence_count: int
 
 
+class DuplicateSourceRootIdError(RuntimeError):
+    """Raised by run_inventory() when two report rows share one source_root_id (wave 4 W1
+    defense in depth). The id families are disjoint by construction (see
+    discovery.repo_source_root_id()), so this firing means an internal invariant broke;
+    the inventory fails loudly instead of returning a report whose rows -- and every
+    (source_root_id, relative_path) document identity derived from them -- are ambiguous."""
+
+    def __init__(self, duplicate_ids: list[str]) -> None:
+        self.duplicate_ids = duplicate_ids
+        super().__init__(f"duplicate source_root_id(s) in inventory report: {duplicate_ids}")
+
+
 @dataclass(frozen=True)
 class SourceInventory:
     source_root_id: str
+    """Unique across InventoryReport.sources. Three disjoint families: a static root's
+    configured id (never contains ":"), "{kind}:repo:{repo_identity}" for a discovered repo,
+    and "{kind}:scan-root-error:{scan_root_id}" for a scan root that could not be discovered
+    -- see discovery.repo_source_root_id() for why the latter two can never coincide.
+    run_inventory() also checks uniqueness of the final list and raises
+    DuplicateSourceRootIdError rather than return a colliding report."""
     kind: str
     file_count: int
     parsed_file_count: int
@@ -320,7 +344,7 @@ def _inventory_for_static_root(root: SourceRoot, policy: SourceKindPolicy, adapt
 
 def _inventory_for_discovered_repo(kind: str, repo: RepoRecord, policy: SourceKindPolicy, adapter: Adapter, project_resolver: ProjectResolver, config: AppConfig) -> SourceInventory:
     ctx = AdapterContext(root=None, repo=repo, policy=policy)
-    source_root_id = f"{kind}:{repo.repo_identity}"
+    source_root_id = repo_source_root_id(kind, repo.repo_identity)
     files: Iterable[SourceFile] = ()
     enumeration_error: str | None = None
     if repo.status == "ok" and repo.main_checkout is not None:
@@ -401,6 +425,17 @@ def _merge_repo_observations_by_common_dir(records: Iterable[RepoRecord]) -> lis
     return merged
 
 
+def _check_unique_source_root_ids(sources: Iterable[SourceInventory]) -> None:
+    seen: set[str] = set()
+    duplicates: set[str] = set()
+    for source in sources:
+        if source.source_root_id in seen:
+            duplicates.add(source.source_root_id)
+        seen.add(source.source_root_id)
+    if duplicates:
+        raise DuplicateSourceRootIdError(sorted(duplicates))
+
+
 def run_inventory(config: AppConfig) -> InventoryReport:
     generated_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
     slug_index = build_slug_index(config.local.scan_roots)
@@ -455,14 +490,9 @@ def run_inventory(config: AppConfig) -> InventoryReport:
         kind_scan_root_ids = {d.scan_root_id for d in discovered_list}
 
         for scan_root_id in sorted(kind_scan_root_ids & set(repo_cache_errors)):
-            # R1 (wave 3): a scan-root discovery error row must live in a namespace that
-            # can never equal a successful repo row's "{kind}:{repo_identity}" id. A plain
-            # "{kind}:{scan_root_id}" collided whenever a (user-chosen) scan_root_id
-            # happened to equal some repo's identity string (e.g. a normalized remote).
-            # "scan-root-error:" is reserved here and can never be produced by
-            # discovery.RepoRecord's own identity forms ("repo-local:<hash>",
-            # "git-error:<hash>", or a normalized "host/path" remote).
-            source_root_id = f"{kind}:scan-root-error:{scan_root_id}"
+            # A scan-root discovery error row lives in its own tagged id family, disjoint
+            # from repo rows by construction (wave 4 W1; see repo_source_root_id()).
+            source_root_id = scan_root_error_source_root_id(kind, scan_root_id)
             sources.append(_empty_source_inventory(source_root_id, kind, repo_cache_errors[scan_root_id]))
 
         relevant_common_dirs: set[Path] = set()
@@ -494,6 +524,7 @@ def run_inventory(config: AppConfig) -> InventoryReport:
                 repo_for_source = group[0]
             sources.append(_inventory_for_discovered_repo(kind, repo_for_source, policy, adapter, project_resolver, config))
 
+    _check_unique_source_root_ids(sources)
     return InventoryReport(
         generated_at=generated_at, sources=tuple(sources), repos=tuple(global_repos),
         slug_index_errors=slug_index.errors,

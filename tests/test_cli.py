@@ -180,3 +180,30 @@ def test_cli_inventory_returns_nonzero_on_slug_index_error_even_with_no_enumerat
     exit_code = main(["inventory", "--config-dir", str(config_dir), "--local-config", str(local_path), "--format", "json"])
 
     assert exit_code == 1
+
+
+def test_cli_inventory_duplicate_source_root_id_exits_3_without_writing_a_report(tmp_path, monkeypatch, capsys):
+    # Wave 4 W1: a duplicate source_root_id is an internal invariant violation, not a
+    # per-source enumeration problem -- the CLI must fail loudly (one stderr line, exit 3,
+    # distinct from 1 = "report written, some source failed" and 2 = "bad config") and
+    # must not write a report that downstream steps could mistake for a usable result.
+    import agent_context.inventory as inventory_module
+
+    config_dir, local_path = _write_minimal_project_config(tmp_path)
+    output_path = tmp_path / "out.json"
+
+    def _colliding_run_inventory(config):
+        raise inventory_module.DuplicateSourceRootIdError(["superpowers_docs:repo:github.com/acme/repo"])
+
+    monkeypatch.setattr(inventory_module, "run_inventory", _colliding_run_inventory)
+
+    exit_code = main([
+        "inventory", "--config-dir", str(config_dir), "--local-config", str(local_path),
+        "--format", "json", "--output", str(output_path),
+    ])
+
+    assert exit_code == 3
+    assert not output_path.exists()
+    captured = capsys.readouterr()
+    assert "superpowers_docs:repo:github.com/acme/repo" in captured.err
+    assert "Traceback" not in captured.err

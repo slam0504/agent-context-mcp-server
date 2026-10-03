@@ -20,6 +20,31 @@ class RepoRecord:
     scan_root_id: str
 
 
+def repo_source_root_id(kind: str, repo_identity: str) -> str:
+    """source_root_id of a discovered repo's row (and of every SourceFile/IngestError in it).
+
+    Wave 4 W1 -- why the generated id families are disjoint by construction:
+    every generated id is "{kind}:{tag}:{payload}", where kind is one of KNOWN_KINDS (none
+    contains ":"), and tag is a constant chosen here -- "repo" for this family,
+    "scan-root-error" for scan_root_error_source_root_id() -- that contains no ":" either.
+    So for any generated id, the text before the first ":" is exactly the kind and the text
+    between the first and second ":" is exactly the tag, whatever the payload contains
+    (a normalized remote may contain ":" via host:port, a scan_root_id may contain anything).
+    Two ids from different families therefore differ at the tag; two ids from the same
+    family are equal only if (kind, payload) are equal. Static roots' source_root_ids are
+    rejected at config load if they contain ":", so they can never equal any generated id.
+    The previous scheme put the payload directly after "{kind}:", which let a payload
+    forge the other family's tag (e.g. remote host "scan-root-error:443").
+    """
+    return f"{kind}:repo:{repo_identity}"
+
+
+def scan_root_error_source_root_id(kind: str, scan_root_id: str) -> str:
+    """source_root_id of the row reporting that scan root `scan_root_id` could not be
+    discovered at all; see repo_source_root_id() for the disjointness argument."""
+    return f"{kind}:scan-root-error:{scan_root_id}"
+
+
 def mark_identity_collisions(records: list[RepoRecord]) -> list[RepoRecord]:
     """F3: mark every record ambiguous whose repo_identity is shared by another DISTINCT
     common_dir among `records` (spec 3.3 「無法唯一判定時標成 ambiguous，不自行選擇」) — e.g.

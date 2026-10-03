@@ -111,7 +111,7 @@ def test_discover_marks_both_clones_ambiguous_when_repo_identity_collides(tmp_pa
     # F3 (spec 3.3 「無法唯一判定時標成 ambiguous，不自行選擇」): two independent clones of
     # the SAME remote are two distinct common_dir groups (each has its own .git), so each
     # group's own single-checkout rule would call it "ok" — but both would then generate
-    # the identical source_root_id "<kind>:<repo_identity>", silently colliding. Neither
+    # the identical source_root_id "<kind>:repo:<repo_identity>", silently colliding. Neither
     # clone is "the" main checkout; both must come out ambiguous.
     clone_a = tmp_path / "clone-a"
     clone_b = tmp_path / "clone-b"

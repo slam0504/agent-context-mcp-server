@@ -15,6 +15,7 @@ from agent_context.adapters.base import (
     title_and_summary,
 )
 from agent_context.adapters.chunker import chunk_markdown
+from agent_context.adapters.discovery import repo_source_root_id
 from agent_context.metadata.frontmatter import Frontmatter, split_frontmatter
 from agent_context.metadata.resolver import MetadataCandidates
 from agent_context.metadata.signals import (
@@ -81,7 +82,7 @@ class SuperpowersDocsAdapter:
 
     def enumerate(self, ctx: AdapterContext, root_path: Path) -> Iterator[SourceFile]:
         assert ctx.repo is not None
-        yield from _enumerate_repo_files(ctx, root_path, f"superpowers_docs:{ctx.repo.repo_identity}")
+        yield from _enumerate_repo_files(ctx, root_path, repo_source_root_id(self.kind, ctx.repo.repo_identity))
 
     def parse(self, snap: SourceSnapshot, ctx: AdapterContext) -> ParsedDocument:
         assert ctx.repo is not None
@@ -111,7 +112,7 @@ class RememberNotesAdapter:
 
     def enumerate(self, ctx: AdapterContext, root_path: Path) -> Iterator[SourceFile]:
         assert ctx.repo is not None
-        yield from _enumerate_repo_files(ctx, root_path, f"remember_notes:{ctx.repo.repo_identity}")
+        yield from _enumerate_repo_files(ctx, root_path, repo_source_root_id(self.kind, ctx.repo.repo_identity))
 
     def parse(self, snap: SourceSnapshot, ctx: AdapterContext) -> ParsedDocument:
         assert ctx.repo is not None

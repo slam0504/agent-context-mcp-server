@@ -61,6 +61,7 @@ def _run_inventory_command(args: argparse.Namespace) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     from agent_context.config.loader import ConfigError
+    from agent_context.inventory import DuplicateSourceRootIdError
 
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -77,6 +78,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             # else failed".
             print(f"agent-context: {exc}", file=sys.stderr)
             return 2
+        except DuplicateSourceRootIdError as exc:
+            # Wave 4 W1: an internal invariant violation, raised before any report is
+            # written -- exit 3, distinct from 1 (report written, some source failed) and
+            # 2 (bad config), so no caller can mistake it for a usable inventory.
+            print(f"agent-context: {exc}", file=sys.stderr)
+            return 3
 
     parser.print_help()
     return 0

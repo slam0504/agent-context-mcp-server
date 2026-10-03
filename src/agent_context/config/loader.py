@@ -419,10 +419,10 @@ def _parse_local_config(data: Mapping[str, Any], policies: Mapping[str, SourceKi
         if source_root_id in seen_source_root_ids:
             raise ConfigError(f"{context}.source_root_id: duplicate source_root_id {source_root_id!r}")
         if ":" in source_root_id:
-            # F3: generated discovered-repo source_root_ids are always "<kind>:<identity>"
-            # (inventory.py: f"{kind}:{repo.repo_identity}") — a static id containing ":"
-            # could collide with one of those, so it is rejected outright here rather than
-            # risking a silent collision later at inventory time.
+            # F3: every generated source_root_id contains ":" ("{kind}:repo:{identity}" or
+            # "{kind}:scan-root-error:{scan_root_id}", see discovery.repo_source_root_id())
+            # — a static id containing ":" could collide with one of those, so it is
+            # rejected outright here rather than risking a silent collision at inventory time.
             raise ConfigError(f"{context}.source_root_id: must not contain ':' (reserved for generated ids), got {source_root_id!r}")
         seen_source_root_ids.add(source_root_id)
         roots.append(

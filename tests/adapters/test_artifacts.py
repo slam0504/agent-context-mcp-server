@@ -45,6 +45,24 @@ def test_superpowers_docs_enumerate_finds_plans_and_specs(tmp_path, write_bytes_
     assert files == ["docs/superpowers/plans/2026-10-01-a.md", "docs/superpowers/specs/2026-10-01-b.md"]
 
 
+def test_discovered_adapters_tag_source_files_with_the_repo_source_root_id_family(tmp_path, write_bytes_file):
+    # Wave 4 W1: SourceFile.source_root_id (and therefore every IngestError raised for it)
+    # must come from the SAME builder run_inventory() uses for the row id, so the two can
+    # never drift into different namespaces.
+    from agent_context.adapters.discovery import repo_source_root_id
+
+    write_bytes_file(tmp_path / "docs" / "superpowers" / "plans" / "a.md", b"# A\n")
+    write_bytes_file(tmp_path / ".remember" / "now.md", b"# now\n")
+    repo = _repo_record(tmp_path)
+    for adapter, kind, glob in (
+        (SuperpowersDocsAdapter(), "superpowers_docs", "docs/superpowers/plans/*.md"),
+        (RememberNotesAdapter(), "remember_notes", ".remember/now.md"),
+    ):
+        files = list(adapter.enumerate(_ctx(_policy(kind, include_globs=(glob,)), repo), tmp_path))
+        assert [f.source_root_id for f in files] == [repo_source_root_id(kind, repo.repo_identity)]
+        assert files[0].source_root_id == f"{kind}:repo:github.com/acme/repo"
+
+
 def test_superpowers_docs_enumerate_yields_nothing_for_ambiguous_repo(tmp_path, write_bytes_file):
     write_bytes_file(tmp_path / "docs" / "superpowers" / "plans" / "2026-10-01-a.md", b"# A\n")
     policy = _policy("superpowers_docs", include_globs=("docs/superpowers/plans/*.md",))
