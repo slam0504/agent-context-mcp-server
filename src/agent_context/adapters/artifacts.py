@@ -5,7 +5,7 @@ import re
 from collections.abc import Iterator
 from pathlib import Path
 
-from agent_context.adapters.base import AdapterContext, ParsedDocument, SourceFile, SourceSnapshot, enumerate_source_files, title_and_summary
+from agent_context.adapters.base import AdapterContext, ParsedDocument, SourceFile, SourceSnapshot, enumerate_source_files, literal_glob_prefix, title_and_summary
 from agent_context.adapters.chunker import chunk_markdown
 from agent_context.metadata.frontmatter import Frontmatter, split_frontmatter
 from agent_context.metadata.resolver import MetadataCandidates
@@ -42,9 +42,27 @@ def _doc_timestamp_with_heading_fallback(fm: Frontmatter, relative_path: str) ->
 
 
 def _enumerate_repo_files(ctx: AdapterContext, root_path: Path, source_root_id: str) -> Iterator[SourceFile]:
+    # F2: a discovered repo's checkout is walked ONLY under each include glob's literal
+    # directory prefix (e.g. "docs/superpowers/plans", ".remember") — never the whole
+    # checkout (.git/, node_modules/, build output, etc). A missing prefix directory is
+    # zero files for that prefix; root_path itself missing/unreadable still raises (checked
+    # by safe_walk's own root_path.resolve(strict=True), independent of start_path).
     if ctx.repo is None or ctx.repo.status != "ok" or ctx.repo.main_checkout is None:
         return
-    yield from enumerate_source_files(root_path, source_root_id, ctx.policy.include_globs, ctx.policy.exclude_globs)
+    # Checked BEFORE the per-prefix loop and deliberately uncaught here: a missing/
+    # unreadable checkout root must raise (whole-source failure), never be absorbed into
+    # the "missing prefix directory" skip below just because the checkout itself vanished.
+    root_path.lstat()
+    prefixes = sorted({literal_glob_prefix(pattern) for pattern in ctx.policy.include_globs}) or [""]
+    for prefix in prefixes:
+        start_path = root_path.joinpath(*prefix.split("/")) if prefix else root_path
+        try:
+            start_path.lstat()
+        except FileNotFoundError:
+            continue
+        yield from enumerate_source_files(
+            root_path, source_root_id, ctx.policy.include_globs, ctx.policy.exclude_globs, start_path=start_path,
+        )
 
 
 class SuperpowersDocsAdapter:

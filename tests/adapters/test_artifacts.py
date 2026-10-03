@@ -1,6 +1,8 @@
 # tests/adapters/test_artifacts.py
 from pathlib import Path
 
+import pytest
+
 from agent_context.adapters.artifacts import RememberNotesAdapter, SuperpowersDocsAdapter
 from agent_context.adapters.base import AdapterContext, ParsedDocument, SourceFile, read_snapshot
 from agent_context.adapters.discovery import RepoRecord
@@ -95,3 +97,85 @@ def test_remember_notes_parse_falls_back_to_heading_date_when_filename_has_none(
     doc = _parse_file(RememberNotesAdapter(), ctx, path, tmp_path, f"remember_notes:{repo.repo_identity}")
     assert doc.doc_timestamp == "2026-10-01"
     assert doc.doc_timestamp_source == "heading"
+
+
+# --- bounded enumeration (F2): only the include globs' literal directory prefixes are
+# walked, never the whole checkout ---
+
+def test_superpowers_docs_enumerate_never_descends_into_dot_git(tmp_path, write_bytes_file, monkeypatch):
+    write_bytes_file(tmp_path / "docs" / "superpowers" / "plans" / "a.md", b"a")
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    (git_dir / "config").write_text("x", encoding="utf-8")
+
+    real_iterdir = Path.iterdir
+
+    def _flaky_iterdir(self):
+        if self == git_dir:
+            raise PermissionError(".git must never be listed")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", _flaky_iterdir)
+    policy = _policy("superpowers_docs", include_globs=("docs/superpowers/plans/*.md", "docs/superpowers/specs/*.md"))
+    ctx = _ctx(policy, _repo_record(tmp_path))
+    files = sorted(f.relative_path for f in SuperpowersDocsAdapter().enumerate(ctx, tmp_path))
+    assert files == ["docs/superpowers/plans/a.md"]
+
+
+def test_superpowers_docs_enumerate_ignores_unreadable_unrelated_sibling_directory(tmp_path, write_bytes_file, monkeypatch):
+    # A root- or container-owned directory unrelated to docs/superpowers/ (e.g. a Postgres
+    # data directory living alongside the checkout's other contents) must not fail this
+    # source just because the walk happens to be unbounded today.
+    write_bytes_file(tmp_path / "docs" / "superpowers" / "plans" / "a.md", b"a")
+    blocked = tmp_path / "pgdata"
+    blocked.mkdir()
+    (blocked / "inner").write_text("x", encoding="utf-8")
+
+    real_iterdir = Path.iterdir
+
+    def _flaky_iterdir(self):
+        if self == blocked:
+            raise PermissionError("simulated permission error")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", _flaky_iterdir)
+    policy = _policy("superpowers_docs", include_globs=("docs/superpowers/plans/*.md",))
+    ctx = _ctx(policy, _repo_record(tmp_path))
+    files = sorted(f.relative_path for f in SuperpowersDocsAdapter().enumerate(ctx, tmp_path))
+    assert files == ["docs/superpowers/plans/a.md"]
+
+
+def test_superpowers_docs_enumerate_missing_prefix_directory_yields_zero_files(tmp_path):
+    # The checkout exists but has no docs/ at all — a missing PREFIX directory inside an
+    # existing checkout must read as zero files for that prefix, not an enumeration error.
+    policy = _policy("superpowers_docs", include_globs=("docs/superpowers/plans/*.md",))
+    ctx = _ctx(policy, _repo_record(tmp_path))
+    assert list(SuperpowersDocsAdapter().enumerate(ctx, tmp_path)) == []
+
+
+def test_superpowers_docs_enumerate_propagates_oserror_for_missing_checkout_root(tmp_path):
+    missing_root = tmp_path / "does-not-exist"
+    policy = _policy("superpowers_docs", include_globs=("docs/superpowers/plans/*.md",))
+    ctx = _ctx(policy, _repo_record(missing_root))
+    with pytest.raises(OSError):
+        list(SuperpowersDocsAdapter().enumerate(ctx, missing_root))
+
+
+def test_remember_notes_enumerate_only_walks_dot_remember_prefix(tmp_path, write_bytes_file, monkeypatch):
+    write_bytes_file(tmp_path / ".remember" / "now.md", b"now")
+    blocked = tmp_path / "node_modules"
+    blocked.mkdir()
+    (blocked / "inner").write_text("x", encoding="utf-8")
+
+    real_iterdir = Path.iterdir
+
+    def _flaky_iterdir(self):
+        if self == blocked:
+            raise PermissionError("simulated permission error")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", _flaky_iterdir)
+    policy = _policy("remember_notes", include_globs=(".remember/now.md", ".remember/archive*.md"))
+    ctx = _ctx(policy, _repo_record(tmp_path))
+    files = sorted(f.relative_path for f in RememberNotesAdapter().enumerate(ctx, tmp_path))
+    assert files == [".remember/now.md"]

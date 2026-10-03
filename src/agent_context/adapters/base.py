@@ -114,8 +114,28 @@ def _glob_matches(pattern: str, relative_posix: str) -> bool:
     return _match_segments(pattern.split("/"), relative_posix.split("/"))
 
 
+def literal_glob_prefix(pattern: str) -> str:
+    """The literal (wildcard-free) leading directory segments of an include glob (F2), used
+    to bound a discovered repo's walk to only the subtrees its policy could ever select
+    from (e.g. "docs/superpowers/plans/*.md" -> "docs/superpowers/plans"), instead of
+    walking the whole checkout including .git/, node_modules/, etc. The final segment is
+    always excluded even when it has no wildcard (it is the filename, not a directory);
+    scanning stops at the first directory segment that itself contains a wildcard
+    (including "**"), so patterns with no safe prefix bound to nothing (walk from the
+    checkout root, same as before this fix).
+    """
+    directory_segments = pattern.split("/")[:-1]
+    prefix_segments: list[str] = []
+    for segment in directory_segments:
+        if segment == "**" or any(ch in segment for ch in "*?["):
+            break
+        prefix_segments.append(segment)
+    return "/".join(prefix_segments)
+
+
 def safe_walk(
-    root_path: Path, include_globs: Sequence[str], exclude_globs: Sequence[str], max_depth: int | None = None
+    root_path: Path, include_globs: Sequence[str], exclude_globs: Sequence[str], max_depth: int | None = None,
+    start_path: Path | None = None,
 ) -> Iterator[Path]:
     # Spec 3.8 classifies ANY enumeration failure for a source as a whole-source failure
     # ("該 source 的 reconciliation 失敗"), regardless of whether the failure happens at the
@@ -139,6 +159,10 @@ def safe_walk(
     # instead of raising. That defeats this function's whole-source-failure contract: a
     # blocked entry would resolve "successfully" to a bogus path and keep walking. strict=True
     # makes the underlying lstat() failure propagate as an OSError like any other here.
+    #
+    # root_path.resolve(strict=True) runs regardless of start_path (F2's bounded-walk entry
+    # point below): a missing/unreadable checkout root must still fail the whole source even
+    # when the walk itself only ever starts inside a bounded subtree of it.
     root_resolved = root_path.resolve(strict=True)
 
     def _walk(current: Path, depth: int) -> Iterator[Path]:
@@ -169,12 +193,16 @@ def safe_walk(
                     continue
                 yield entry
 
-    yield from _walk(root_path, 0)
+    # start_path (F2) lets a caller begin iteration at a bounded subdirectory (e.g. a
+    # glob's literal prefix) while relative_posix/containment checks above still use the
+    # ORIGINAL root_path/root_resolved — relative paths stay repo-root-relative and the
+    # escape check still protects the whole checkout, only the depth-0 starting point moves.
+    yield from _walk(start_path if start_path is not None else root_path, 0)
 
 
 def enumerate_source_files(
     root_path: Path, source_root_id: str, include_globs: Sequence[str], exclude_globs: Sequence[str],
-    max_depth: int | None = None,
+    max_depth: int | None = None, start_path: Path | None = None,
 ) -> Iterator[SourceFile]:
     """Shared "walk -> stat -> SourceFile" loop (M4), replacing the three near-identical
     copies that used to live in adapters/artifacts.py, adapters/codex.py and
@@ -182,9 +210,10 @@ def enumerate_source_files(
     safe_walk() already guarantees every yielded entry is a non-symlink regular file, so
     this is a consistency guarantee rather than a behavior change. canonical_path is
     resolved once here (diagnostic only, spec 5.1); source_path is the raw walked path that
-    read_snapshot() actually opens later (F9/F7 — the two must not be conflated).
+    read_snapshot() actually opens later (F9/F7 — the two must not be conflated). start_path
+    (F2) bounds the walk to a subdirectory while relative_path stays root_path-relative.
     """
-    for path in safe_walk(root_path, include_globs, exclude_globs, max_depth=max_depth):
+    for path in safe_walk(root_path, include_globs, exclude_globs, max_depth=max_depth, start_path=start_path):
         st = path.lstat()
         relative = path.relative_to(root_path).as_posix()
         yield SourceFile(
