@@ -166,6 +166,22 @@ def test_status_produces_review_state_but_not_lifecycle_by_itself():
     assert resolved.lifecycle == Lifecycle.UNKNOWN
 
 
+def test_non_string_status_has_no_review_state_or_lifecycle_effect_and_records_type_error():
+    # F8 (codex C4): status must be a str, same as every other field inventory._classify_field
+    # already requires. `status: 1` with a status_map key "1" must NOT silently stringify
+    # into a matching lookup key — that would let a YAML int accidentally pick up a
+    # review_state/lifecycle its author never wrote.
+    from agent_context.config.models import StatusMapping
+
+    status_map = {"1": StatusMapping(review_state="approved", lifecycle=Lifecycle.SUPERSEDED)}
+    policy = _policy(status_map=status_map)
+    resolver = PolicyResolver({"claude_auto_memory": policy})
+    resolved = resolver.resolve(_input(fm_data={"status": 1}))
+    assert resolved.review_state is None
+    assert resolved.lifecycle == Lifecycle.UNKNOWN
+    assert any(issue.field == "status" and issue.kind == "type_error" for issue in resolved.quality_issues)
+
+
 def test_superseded_lifecycle_caps_effective_policy_to_manual_only():
     policy = _policy()
     resolver = PolicyResolver({"claude_auto_memory": policy})

@@ -1,6 +1,7 @@
 """approved_memory, review_memory and claude_auto_memory adapters (spec 3.5)."""
 from __future__ import annotations
 
+import datetime
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -29,10 +30,21 @@ def _common_signals(fm: Frontmatter) -> tuple[DerivedSignal, ...]:
 
 
 def _doc_timestamp(fm: Frontmatter) -> tuple[str | None, str | None]:
+    # F8 (codex C4): verified_on only becomes doc_timestamp when it is an actual date — a
+    # YAML datetime.date, or a str that date.fromisoformat() accepts. Any other value
+    # (a list, int, non-ISO string, ...) used to pass straight through str(verified_on)
+    # unconditionally, producing garbage like "[datetime.date(2026, 10, 2)]" for
+    # `verified_on: [2026-10-02]`; inventory already counts those as invalid separately.
     verified_on = fm.data.get("verified_on")
-    if verified_on is None:
-        return None, None
-    return str(verified_on), "frontmatter.verified_on"
+    if isinstance(verified_on, datetime.date):
+        return str(verified_on), "frontmatter.verified_on"
+    if isinstance(verified_on, str):
+        try:
+            datetime.date.fromisoformat(verified_on)
+        except ValueError:
+            return None, None
+        return verified_on, "frontmatter.verified_on"
+    return None, None
 
 
 class ApprovedMemoryAdapter:

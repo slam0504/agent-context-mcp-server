@@ -92,8 +92,26 @@ def _resolve_dimension(
     return adapter_value, MetadataLayer.ADAPTER_RULE
 
 
+def _valid_status_key(fm_data: Mapping[str, Any], quality_issues: list[QualityIssue]) -> str | None:
+    """Spec 2.5: `status` is a lookup KEY into the kind's status_map, not an enum — there is
+    no classify_enum_value() to delegate to. It must still be a str (F8 / codex C4): a
+    non-str value like `status: 1` must never silently stringify into a lookup key (an int
+    1 wrongly matching a status_map string key "1" that its author never meant to trigger).
+    Computed ONCE in PolicyResolver.resolve() and passed to both _frontmatter_lifecycle and
+    _review_state so an invalid type records exactly one "status"/"type_error" quality
+    issue, not two independent ones.
+    """
+    status_raw = fm_data.get("status")
+    if status_raw is None:
+        return None
+    if not isinstance(status_raw, str):
+        quality_issues.append(QualityIssue(field="status", kind="type_error", detail=f"status={status_raw!r} is not a string"))
+        return None
+    return status_raw.strip().lower()
+
+
 def _frontmatter_lifecycle(
-    fm_data: Mapping[str, Any], status_map: Mapping[str, StatusMapping], quality_issues: list[QualityIssue]
+    fm_data: Mapping[str, Any], status_key: str | None, status_map: Mapping[str, StatusMapping], quality_issues: list[QualityIssue]
 ) -> Lifecycle | None:
     raw = fm_data.get("lifecycle")
     if raw is not None:
@@ -102,19 +120,17 @@ def _frontmatter_lifecycle(
             return value
         quality_issues.append(QualityIssue(field="lifecycle", kind=kind, detail=f"lifecycle={raw!r} is not valid"))
 
-    status_raw = fm_data.get("status")
-    if status_raw is not None:
-        mapping = status_map.get(str(status_raw).strip().lower())
+    if status_key is not None:
+        mapping = status_map.get(status_key)
         if mapping is not None and mapping.lifecycle is not None:
             return mapping.lifecycle
     return None
 
 
-def _review_state(fm_data: Mapping[str, Any], status_map: Mapping[str, StatusMapping]) -> str | None:
-    status_raw = fm_data.get("status")
-    if status_raw is None:
+def _review_state(status_key: str | None, status_map: Mapping[str, StatusMapping]) -> str | None:
+    if status_key is None:
         return None
-    mapping = status_map.get(str(status_raw).strip().lower())
+    mapping = status_map.get(status_key)
     if mapping is not None and mapping.review_state is not None:
         return mapping.review_state
     return None
@@ -165,7 +181,8 @@ class PolicyResolver:
             )
             authority = Authority.UNKNOWN
 
-        fm_lifecycle = _frontmatter_lifecycle(fm_data, policy.status_map, quality_issues)
+        status_key = _valid_status_key(fm_data, quality_issues)
+        fm_lifecycle = _frontmatter_lifecycle(fm_data, status_key, policy.status_map, quality_issues)
         override_lifecycle = inp.override.lifecycle if inp.override else None
         if fm_lifecycle is not None:
             lifecycle, lifecycle_basis = fm_lifecycle, MetadataLayer.FRONTMATTER
@@ -194,7 +211,7 @@ class PolicyResolver:
         )
         metadata_basis["retrieval_policy"] = policy_basis
 
-        review_state = _review_state(fm_data, policy.status_map)
+        review_state = _review_state(status_key, policy.status_map)
 
         running = configured_policy
         adjustments: list[PolicyAdjustment] = []

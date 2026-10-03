@@ -73,6 +73,18 @@ def test_approved_memory_parse_reads_verified_on_as_doc_timestamp(tmp_path, writ
     assert doc.doc_timestamp_source == "frontmatter.verified_on"
 
 
+def test_approved_memory_parse_ignores_non_date_verified_on_value(tmp_path, write_bytes_file):
+    # F8 (codex C4): `verified_on: [2026-10-02]` (a YAML list, not a date) used to become
+    # str([datetime.date(2026, 10, 2)]) — a garbage doc_timestamp — via an unconditional
+    # str(verified_on). Only a datetime.date or an ISO-date-parseable str may ever become
+    # doc_timestamp; anything else is None (inventory already counts it invalid separately).
+    path = write_bytes_file(tmp_path / "a.md", b"---\nname: a\nverified_on: [2026-10-02]\n---\nBody.\n")
+    ctx = _ctx("approved_memory", tmp_path)
+    doc = _parse_file(ApprovedMemoryAdapter(), ctx, path, tmp_path)
+    assert doc.doc_timestamp is None
+    assert doc.doc_timestamp_source is None
+
+
 def test_review_memory_parse_has_no_ownership_hints(tmp_path, write_bytes_file):
     path = write_bytes_file(tmp_path / "pending.md", b"---\nname: pending\n---\nBody.\n")
     ctx = _ctx("review_memory", tmp_path)
