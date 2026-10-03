@@ -169,6 +169,31 @@ def test_run_inventory_handles_unicode_and_space_filenames(tmp_path, write_bytes
     assert report.sources[0].ingest_errors == ()
 
 
+def test_run_inventory_total_bytes_uses_actual_read_bytes_not_stale_enumerate_size(tmp_path, write_bytes_file, monkeypatch):
+    # M8: total_bytes used to sum snap.file.size — the enumerate()-time stat — which can be
+    # stale if the file changed between enumerate() and read_snapshot() (the same TOCTOU
+    # window read_snapshot() itself defends against). It must reflect the bytes actually
+    # read and hashed (len(snap.data)) instead, which is also correct for chunked sources
+    # that are always read in full regardless of the enumerate-time size.
+    from agent_context.adapters import ADAPTERS
+    from agent_context.adapters.base import SourceFile
+
+    path = write_bytes_file(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nShort body.\n")
+    actual_size = path.stat().st_size
+    stale_file = SourceFile(
+        source_root_id="approved-memory", relative_path="a.md",
+        source_path=path, canonical_path=path, size=actual_size + 500, mtime_ns=path.stat().st_mtime_ns,
+    )
+    monkeypatch.setattr(ADAPTERS["approved_memory"], "enumerate", lambda ctx, root_path: iter([stale_file]))
+
+    root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
+    config = _config(tmp_path, roots=[root])
+
+    report = run_inventory(config)
+
+    assert report.sources[0].total_bytes == actual_size
+
+
 def test_run_inventory_computes_effective_policy_counts(tmp_path, write_bytes_file):
     write_bytes_file(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
     root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)

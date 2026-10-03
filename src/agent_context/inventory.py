@@ -203,7 +203,11 @@ def _accumulate_inventory(
         doc = parsed_or_error
 
         parsed_file_count += 1
-        total_bytes += snap.file.size
+        # M8: len(snap.data) — the bytes actually read and hashed — not snap.file.size (the
+        # enumerate()-time stat), which can be stale by read time (the same TOCTOU window
+        # read_snapshot() itself defends against) and is also wrong for a chunked source
+        # read in full regardless of its enumerate-time size.
+        total_bytes += len(snap.data)
 
         full_text = snap.data.decode("utf-8", errors="replace")
         fm = doc.candidates.frontmatter
