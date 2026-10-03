@@ -413,7 +413,39 @@ def test_run_inventory_reports_enumeration_error_for_missing_scan_root_path(tmp_
 
     assert len(report.sources) == 1
     assert report.sources[0].enumeration_error is not None
-    assert report.sources[0].source_root_id == "superpowers_docs:pg"
+    assert report.sources[0].source_root_id == "superpowers_docs:scan-root-error:pg"
+
+
+def test_run_inventory_scan_root_error_row_id_does_not_collide_with_a_repo_identity(tmp_path, gitutil, write_bytes_file):
+    # Wave 3 R1: a scan-root discovery error row used to be "{kind}:{scan_root_id}" --
+    # the SAME namespace as a successful repo row's "{kind}:{repo_identity}". A scan_root_id
+    # that happens to literally equal another repo's identity (e.g. a normalized remote
+    # string) collided with that repo's row.
+    repo = tmp_path / "repo-a"
+    gitutil.init_repo(repo)
+    gitutil.set_remote(repo, "https://github.com/acme/repo.git")
+    write_bytes_file(repo / "docs" / "superpowers" / "plans" / "a.md", b"# A\n")
+
+    good_scan_root = ScanRoot(scan_root_id="good", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    # This scan_root_id is deliberately chosen to equal the repo's own repo_identity string.
+    colliding_scan_root = ScanRoot(
+        scan_root_id="github.com/acme/repo", path=tmp_path / "does-not-exist",
+        max_depth=5, exclude_dirs=(), follow_symlinks=False,
+    )
+    discovered = [
+        DiscoveredSource(kind="superpowers_docs", scan_root_id="good"),
+        DiscoveredSource(kind="superpowers_docs", scan_root_id="github.com/acme/repo"),
+    ]
+    config = _config(tmp_path, scan_roots=[good_scan_root, colliding_scan_root], discovered_sources=discovered)
+
+    report = run_inventory(config)
+
+    ids = [s.source_root_id for s in report.sources]
+    assert len(ids) == len(set(ids)), f"duplicate source_root_id(s): {ids}"
+    assert "superpowers_docs:github.com/acme/repo" in ids
+    error_rows = [s for s in report.sources if s.enumeration_error is not None]
+    assert len(error_rows) == 1
+    assert error_rows[0].source_root_id != "superpowers_docs:github.com/acme/repo"
 
 
 def test_run_inventory_nested_permission_error_fails_only_that_source(tmp_path, write_bytes_file, monkeypatch):

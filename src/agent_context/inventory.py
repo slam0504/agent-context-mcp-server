@@ -426,7 +426,14 @@ def run_inventory(config: AppConfig) -> InventoryReport:
         kind_scan_root_ids = {d.scan_root_id for d in discovered_list}
 
         for scan_root_id in sorted(kind_scan_root_ids & set(repo_cache_errors)):
-            source_root_id = f"{kind}:{scan_root_id}"
+            # R1 (wave 3): a scan-root discovery error row must live in a namespace that
+            # can never equal a successful repo row's "{kind}:{repo_identity}" id. A plain
+            # "{kind}:{scan_root_id}" collided whenever a (user-chosen) scan_root_id
+            # happened to equal some repo's identity string (e.g. a normalized remote).
+            # "scan-root-error:" is reserved here and can never be produced by
+            # discovery.RepoRecord's own identity forms ("repo-local:<hash>",
+            # "git-error:<hash>", or a normalized "host/path" remote).
+            source_root_id = f"{kind}:scan-root-error:{scan_root_id}"
             sources.append(_empty_source_inventory(source_root_id, kind, repo_cache_errors[scan_root_id]))
 
         relevant_common_dirs: set[Path] = set()
