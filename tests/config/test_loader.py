@@ -454,6 +454,26 @@ def test_override_relative_path_with_dot_dot_raises(tmp_path):
         load_config(config_dir, local_path)
 
 
+def test_discovered_sources_kind_policy_with_prefix_less_include_glob_raises(tmp_path):
+    # Wave 2 item 2: a discovered-source kind's policy include_glob with no non-empty
+    # literal directory prefix (e.g. "*.md", "**/*.md") would force the bounded walk to
+    # fall back to walking the whole checkout (including .git/) — that must fail loudly at
+    # config load time instead. Shipped discovered policies (superpowers_docs,
+    # remember_notes) all have prefixes; this exercises a future/misconfigured one.
+    policy = _minimal_policy(
+        authority_ceiling="artifact", default_authority="artifact", default_scope="project",
+        default_policy="manual-only", include_globs=["*.md"],
+    )
+    local = _minimal_local(
+        tmp_path,
+        scan_roots=[{"scan_root_id": "pg", "path": str(tmp_path), "max_depth": 5, "exclude_dirs": [], "follow_symlinks": False}],
+        discovered_sources=[{"kind": "superpowers_docs", "scan_root_id": "pg"}],
+    )
+    config_dir, local_path = _write_config(tmp_path, policies={"superpowers_docs": policy}, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
 def test_discovered_sources_unknown_kind_raises(tmp_path):
     # Must fail at load time, not three calls later with a bare KeyError out of
     # run_inventory()'s ADAPTERS[kind]/config.policies[kind] lookups.

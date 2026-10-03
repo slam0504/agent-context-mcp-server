@@ -133,6 +133,41 @@ def literal_glob_prefix(pattern: str) -> str:
     return "/".join(prefix_segments)
 
 
+def safe_prefix_start_path(root_path: Path, prefix: str) -> Path | None:
+    """Resolve a literal_glob_prefix() result into a safe start_path for safe_walk(),
+    without ever traversing a symlink at ANY path component (wave 2 item 2 hardening).
+
+    A single lstat() on the fully joined path only reveals whether the FINAL component is
+    a symlink — every component BEFORE the last one is transparently followed by the OS
+    during path resolution (this is true of both stat() and lstat(); only the treatment of
+    the very last component differs between them), so e.g. "docs/superpowers/plans" with
+    "superpowers" itself a symlink into ".git" would lstat() as a perfectly ordinary
+    directory, silently handing safe_walk() a start_path that is really inside ".git".
+    Each segment from root_path down to the prefix is therefore lstat'd individually, one
+    directory at a time, with no intermediate resolve() that could paper over a symlink.
+
+    Returns None when the prefix is unavailable: a missing component, OR any component
+    (intermediate or final) being a symlink, are BOTH treated as "zero files for this
+    prefix" — the same non-error outcome safe_walk() already gives a symlinked file or
+    directory anywhere inside an already-entered tree (see its own S_ISLNK skip), not a
+    whole-source failure. A symlinked prefix component is a refusal to traverse, not an
+    unexpected I/O error. Any OTHER OSError (e.g. permission denied) propagates uncaught,
+    matching spec 3.8's whole-source-failure contract used everywhere else in this module.
+    """
+    if not prefix:
+        return root_path
+    current = root_path
+    for segment in prefix.split("/"):
+        current = current / segment
+        try:
+            st = current.lstat()
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            return None
+    return current
+
+
 def safe_walk(
     root_path: Path, include_globs: Sequence[str], exclude_globs: Sequence[str], max_depth: int | None = None,
     start_path: Path | None = None,

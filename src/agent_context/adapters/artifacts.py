@@ -5,7 +5,16 @@ import re
 from collections.abc import Iterator
 from pathlib import Path
 
-from agent_context.adapters.base import AdapterContext, ParsedDocument, SourceFile, SourceSnapshot, enumerate_source_files, literal_glob_prefix, title_and_summary
+from agent_context.adapters.base import (
+    AdapterContext,
+    ParsedDocument,
+    SourceFile,
+    SourceSnapshot,
+    enumerate_source_files,
+    literal_glob_prefix,
+    safe_prefix_start_path,
+    title_and_summary,
+)
 from agent_context.adapters.chunker import chunk_markdown
 from agent_context.metadata.frontmatter import Frontmatter, split_frontmatter
 from agent_context.metadata.resolver import MetadataCandidates
@@ -54,15 +63,20 @@ def _enumerate_repo_files(ctx: AdapterContext, root_path: Path, source_root_id: 
     # the "missing prefix directory" skip below just because the checkout itself vanished.
     root_path.lstat()
     prefixes = sorted({literal_glob_prefix(pattern) for pattern in ctx.policy.include_globs}) or [""]
+    # Wave 2 item 2: overlapping literal prefixes (one a subdirectory of another) must not
+    # yield the same repo-relative file twice.
+    seen_relative_paths: set[str] = set()
     for prefix in prefixes:
-        start_path = root_path.joinpath(*prefix.split("/")) if prefix else root_path
-        try:
-            start_path.lstat()
-        except FileNotFoundError:
+        start_path = safe_prefix_start_path(root_path, prefix)
+        if start_path is None:
             continue
-        yield from enumerate_source_files(
+        for source_file in enumerate_source_files(
             root_path, source_root_id, ctx.policy.include_globs, ctx.policy.exclude_globs, start_path=start_path,
-        )
+        ):
+            if source_file.relative_path in seen_relative_paths:
+                continue
+            seen_relative_paths.add(source_file.relative_path)
+            yield source_file
 
 
 class SuperpowersDocsAdapter:

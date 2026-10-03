@@ -141,6 +141,22 @@ def _require_mapping(value: Any, context: str) -> Mapping[str, Any]:
     return value
 
 
+def _has_non_empty_literal_prefix(pattern: str) -> bool:
+    """Boolean mirror of adapters/base.py's literal_glob_prefix() — "does this glob have at
+    least one leading, wildcard-free directory segment?" — kept as an independent, minimal
+    duplicate here (not an import) because config/loader.py must not depend on
+    agent_context.adapters (see KNOWN_KINDS's own docstring in config/models.py: Task 4
+    predates the adapters existing and must stay buildable without them). This is a ~4-line
+    boolean check, not the full walk-bounding logic, so duplicating it is cheaper than
+    restructuring that import boundary in a frozen-scope wave.
+    """
+    directory_segments = pattern.split("/")[:-1]
+    if not directory_segments:
+        return False
+    first = directory_segments[0]
+    return first != "**" and not any(ch in first for ch in "*?[")
+
+
 def _reject_unknown_keys(mapping: Mapping[str, Any], known_keys: frozenset[str], context: str) -> None:
     # F6: a "strict" loader that rejects duplicate keys (load_yaml_strict) but silently
     # ignores a MISSPELLED key is inconsistent with its own contract — sandbox-confirmed:
@@ -458,6 +474,16 @@ def _parse_local_config(data: Mapping[str, Any], policies: Mapping[str, SourceKi
             raise ConfigError(f"{context}.kind: unknown kind {kind!r}")
         if kind not in policies:
             raise ConfigError(f"{context}.kind: {kind!r} has no source-policies.yaml entry")
+        # Wave 2 item 2: a discovered-source kind's policy include_glob with no non-empty
+        # literal directory prefix would force the bounded repo walk (adapters/artifacts.py)
+        # to fall back to walking the whole checkout, including .git/ — fail loudly here
+        # instead of silently falling back to that at run time.
+        prefix_less = [g for g in policies[kind].include_globs if not _has_non_empty_literal_prefix(g)]
+        if prefix_less:
+            raise ConfigError(
+                f"{context}.kind: {kind!r} policy include_globs {prefix_less} have no literal directory "
+                "prefix, which discovered sources require to bound their walk"
+            )
         scan_root_id = _require_string(
             _required_field(entry, "scan_root_id", f"{context}.scan_root_id"), f"{context}.scan_root_id"
         )

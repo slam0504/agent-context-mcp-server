@@ -179,3 +179,73 @@ def test_remember_notes_enumerate_only_walks_dot_remember_prefix(tmp_path, write
     ctx = _ctx(policy, _repo_record(tmp_path))
     files = sorted(f.relative_path for f in RememberNotesAdapter().enumerate(ctx, tmp_path))
     assert files == [".remember/now.md"]
+
+
+# --- Wave 2 item 2: bounded-walk symlink/.git/prefix hardening ---
+
+def test_superpowers_docs_enumerate_refuses_a_symlinked_final_prefix_component(tmp_path, write_bytes_file):
+    # The FINAL prefix component itself ("plans") is a symlink pointing straight at .git.
+    # If start_path were entered without checking its own symlink-ness, safe_walk() would
+    # transparently iterdir() through it and list/read .git's contents.
+    git_dir = tmp_path / ".git"
+    write_bytes_file(git_dir / "secret.md", b"SECRET")
+    (tmp_path / "docs" / "superpowers").mkdir(parents=True)
+    (tmp_path / "docs" / "superpowers" / "plans").symlink_to(git_dir)
+    policy = _policy("superpowers_docs", include_globs=("docs/superpowers/plans/*.md",))
+    ctx = _ctx(policy, _repo_record(tmp_path))
+    files = list(SuperpowersDocsAdapter().enumerate(ctx, tmp_path))
+    assert files == []
+
+
+def test_superpowers_docs_enumerate_refuses_an_intermediate_symlinked_prefix_component(tmp_path, write_bytes_file):
+    # An INTERMEDIATE component ("superpowers") is a symlink pointing at .git, so the full
+    # joined path "docs/superpowers/plans" still resolves (via the OS transparently
+    # following the intermediate symlink) to the real directory ".git/plans" — a single
+    # lstat() on the FULL joined path would see a perfectly normal, non-symlink directory
+    # at the end and never reveal that an ancestor was symlinked. Every component from the
+    # checkout root down to start_path must be lstat'd individually.
+    git_dir = tmp_path / ".git"
+    write_bytes_file(git_dir / "plans" / "secret.md", b"SECRET")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "superpowers").symlink_to(git_dir)
+    policy = _policy("superpowers_docs", include_globs=("docs/superpowers/plans/*.md",))
+    ctx = _ctx(policy, _repo_record(tmp_path))
+    files = list(SuperpowersDocsAdapter().enumerate(ctx, tmp_path))
+    assert files == []
+
+
+def test_superpowers_docs_enumerate_unreadable_directory_inside_a_prefix_still_raises(tmp_path, write_bytes_file, monkeypatch):
+    # Distinct from the already-covered "unrelated sibling" and ".git" cases: this
+    # unreadable directory is INSIDE the walked prefix itself, so it must still fail the
+    # whole source (spec 3.8), not be silently skipped.
+    write_bytes_file(tmp_path / "docs" / "superpowers" / "plans" / "a.md", b"a")
+    blocked = tmp_path / "docs" / "superpowers" / "plans" / "blocked"
+    blocked.mkdir()
+    (blocked / "inner.md").write_text("x", encoding="utf-8")
+
+    real_iterdir = Path.iterdir
+
+    def _flaky_iterdir(self):
+        if self == blocked:
+            raise PermissionError("simulated permission error")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", _flaky_iterdir)
+    policy = _policy("superpowers_docs", include_globs=("docs/superpowers/plans/*.md",))
+    ctx = _ctx(policy, _repo_record(tmp_path))
+    with pytest.raises(OSError):
+        list(SuperpowersDocsAdapter().enumerate(ctx, tmp_path))
+
+
+def test_superpowers_docs_enumerate_overlapping_prefixes_do_not_duplicate_files(tmp_path, write_bytes_file):
+    # Two include globs whose literal prefixes overlap (one is an ancestor of the other)
+    # must not cause safe_walk() to visit — and yield — the same file twice.
+    write_bytes_file(tmp_path / "docs" / "superpowers" / "plans" / "archive" / "old.md", b"old")
+    write_bytes_file(tmp_path / "docs" / "superpowers" / "plans" / "a.md", b"a")
+    policy = _policy(
+        "superpowers_docs",
+        include_globs=("docs/superpowers/plans/**/*.md", "docs/superpowers/plans/archive/*.md"),
+    )
+    ctx = _ctx(policy, _repo_record(tmp_path))
+    files = sorted(f.relative_path for f in SuperpowersDocsAdapter().enumerate(ctx, tmp_path))
+    assert files == ["docs/superpowers/plans/a.md", "docs/superpowers/plans/archive/old.md"]
