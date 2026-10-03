@@ -253,6 +253,11 @@ superpowers 文件與 `.remember/` 需要找出各個 repo，規則如下：
 - 每個 root 設定 `max_depth`、排除目錄清單與 `follow_symlinks: false`。
 - 發現 `.git` 目錄或 worktree 的 `.git` 檔案後，再以 Git 指令確認，不靠目錄名稱猜測。
 - 以 canonical `git-common-dir` 分組，預設只保留主要 checkout；無法唯一判定時標成 `ambiguous`，不自行選擇。
+- repo identity 是封閉的 tagged union：第一個 `:` 之前的 tag 只能是下列三種之一，三種格式彼此不會重疊，remote URL 的內容無法偽造其他 tag：
+  - `remote:<正規化後的 remote>`：origin remote 正規化後的 host 與路徑，例如 `remote:github.com/acme/repo`。
+  - `repo-local:<16 位小寫十六進位>`：沒有可用的 remote 時，取 canonical `git-common-dir` 的 SHA-256 前 16 碼，不使用原始絕對路徑。
+  - `git-error:<16 位小寫十六進位>`：有 `.git` 但 Git 拒絕的目錄，取其 canonical 路徑的 SHA-256 前 16 碼；只用於 discovery 紀錄，不對應任何 `project_id`。
+- 同一個 common dir 觀察到的所有 identity 都保留為候選 identity。任一候選 identity 對應到兩個以上的 common dir 時，相關的 repo 全部標成 `ambiguous`（`git-error` 維持原狀態）；每個候選 identity 都要有非成功的盤點結果，避免 reconciliation 把沒出現的 identity 誤判為已刪除。
 - reconciliation 保存 discovery manifest，記錄 `first_seen`、`last_seen`、repo identity、common dir 與主要 checkout。
 - 新 repo 會自動納入，但仍只索引 source policy 白名單中的相對路徑。
 - 探索只在 reconciliation 與 `doctor` 執行，**不得**出現在 search 或 `UserPromptSubmit` 路徑。
@@ -267,9 +272,20 @@ project_aliases:
   claude_project_slug:
     "-Users-eason-tseng-playground-asurada": asurada
     "-Users-eason-tseng-playground-project-asurada": asurada
+  repo_identity:
+    "remote:github.com/acme/asurada": asurada
 ```
 
 alias 必須一對一；同一個 slug 指向多個 project 時，設定驗證直接失敗。
+
+`project_aliases.repo_identity` 的 key 必須是完整的 `remote:<正規化後的 remote>` identity（見 3.3）；只有 remote identity 可以設定 alias，其他格式在設定驗證時直接失敗。
+
+repo 的 `project_id` 對應規則：
+
+- `remote:<X>`：有設定 alias 時使用 alias，否則為 `repo:<X>`。
+- `repo-local:<hash>`：`project_id` 就是這個 identity 本身。
+- 沒有 tag、未知的 tag、格式錯誤，或 `git-error:` identity：無法解析，標為 `unknown`，不當作 remote 猜測。
+- 不論從 Git 資訊（cwd 或文件路徑）或從 discovery 的 repo identity 進入，同一個 repo 都必須得到相同的 `project_id`。
 
 目前 session 的歸屬流程：
 
@@ -1028,6 +1044,8 @@ eval/
 
 ## 11. 修訂紀錄
 
+- v3.2（2026-10-04）：依 Plan 1 實作複審意見（codex-reviewer）修正。
+  - 3.3、3.4：repo identity 改為 `remote:`／`repo-local:`／`git-error:` 三種 tag 的封閉 union；同一個 common dir 的所有候選 identity 都參與衝突判定；`project_aliases.repo_identity` 的 key 改用完整的 `remote:` identity；明定 `project_id` 對應規則，無法解析時標為 `unknown`。
 - v3.1（2026-10-01）：依 v3 複審意見（codex-reviewer）修正。
   - 6.2：DB 不存在或 schema 不相容時，`index --paths` 只留下 marker 與 request，依 `full_sync` 退避與 wake token 啟動 worker 後回報 `deferred`，不執行 incremental transaction、不記錄 incremental failure。
   - 6.4：`guard_wait_ms` 只適用 launcher 的啟動嘗試；持有 token 的 worker 必須重試清理直到完成或確認已被取代；token 以暫存檔加 rename 寫入，不完整的 token 視為失效；新增 `spawn_timeout_seconds`（5 秒）與 `safety_margin_seconds`（30 秒），預設值滿足 `stale_seconds` 下限。
