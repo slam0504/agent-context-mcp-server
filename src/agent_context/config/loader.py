@@ -141,6 +141,17 @@ def _validate_relative_path(relative_path: Any, context: str) -> None:
         raise ConfigError(f"{context}: relative_path {relative_path!r} {problem}")
 
 
+def _require_directory_names(value: Any, context: str) -> tuple[str, ...]:
+    # exclude_dirs entries are compared against a single directory entry's NAME (discovery,
+    # slug index) -- anything that is not one plain name could never match, i.e. a
+    # silently ineffective exclusion. A plain name is a one-segment canonical relative path.
+    names = _require_string_list(value, context)
+    for name in names:
+        if "/" in name or _canonical_relative_posix_problem(name) is not None:
+            raise ConfigError(f"{context}: {name!r} must be a single directory name")
+    return names
+
+
 def _require_canonical_glob_list(value: Any, context: str) -> tuple[str, ...]:
     patterns = _require_string_list(value, context)
     for pattern in patterns:
@@ -490,7 +501,7 @@ def _parse_local_config(data: Mapping[str, Any], policies: Mapping[str, SourceKi
                 max_depth=_require_int(
                     _required_field(entry, "max_depth", f"{context}.max_depth"), f"{context}.max_depth", minimum=0, maximum=32
                 ),
-                exclude_dirs=_require_string_list(entry.get("exclude_dirs", []), f"{context}.exclude_dirs"),
+                exclude_dirs=_require_directory_names(entry.get("exclude_dirs", []), f"{context}.exclude_dirs"),
                 follow_symlinks=False,
             )
         )

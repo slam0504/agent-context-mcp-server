@@ -571,6 +571,21 @@ def test_documents_override_with_non_canonical_relative_path_raises(tmp_path, re
         load_config(config_dir, local_path)
 
 
+@pytest.mark.parametrize("bad_name", ["node_modules/x", "", ".", "..", "/abs", "a\x00b"])
+def test_scan_root_exclude_dirs_entry_that_is_not_a_single_directory_name_raises(tmp_path, bad_name):
+    # Wave 4 self-audit: exclude_dirs entries are compared against one directory entry's
+    # NAME during discovery and slug indexing, so "node_modules/x" (or "", ".", "..") can
+    # never match anything -- a silently ineffective exclusion. Reject at load.
+    local = _minimal_local(
+        tmp_path,
+        scan_roots=[{"scan_root_id": "pg", "path": str(tmp_path), "max_depth": 5, "exclude_dirs": [bad_name], "follow_symlinks": False}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(config_dir, local_path)
+    assert "exclude_dirs" in str(excinfo.value)
+
+
 def test_discovered_sources_unknown_kind_raises(tmp_path):
     # Must fail at load time, not three calls later with a bare KeyError out of
     # run_inventory()'s ADAPTERS[kind]/config.policies[kind] lookups.
