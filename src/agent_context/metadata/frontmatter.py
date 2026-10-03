@@ -29,7 +29,7 @@ class Frontmatter:
 
 
 def normalize_text(text: str) -> str:
-    if text.startswith("﻿"):  # UTF-8 BOM (written as an escape, not an invisible literal, for reviewability — M10)
+    if text.startswith("\ufeff"):  # UTF-8 BOM: the six ASCII source characters backslash,u,f,e,f,f (M10) -- never the literal U+FEFF glyph, so grep/diff show readable text here.
         text = text[1:]
     return text.replace("\r\n", "\n").replace("\r", "\n")
 

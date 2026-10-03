@@ -1,4 +1,5 @@
 import datetime
+from pathlib import Path
 
 from agent_context.metadata.frontmatter import (
     Frontmatter,
@@ -10,6 +11,18 @@ from agent_context.metadata.frontmatter import (
 
 def test_normalize_text_strips_bom():
     assert normalize_text("﻿hello") == "hello"
+
+
+def test_frontmatter_source_file_contains_no_literal_bom_bytes():
+    # Wave 2 item 4 / M10: the UTF-8 BOM check in normalize_text() must be written as the
+    # six ASCII source characters backslash,u,f,e,f,f, never the literal U+FEFF glyph
+    # (which encodes as the three bytes EF BB BF in the file's own UTF-8 source) — a
+    # previous attempt at this fix left a comment claiming it was an escape while the byte
+    # sequence itself was still the literal character. This is a byte-level check, not a
+    # decoded-text one, so it cannot be fooled by any further round-trip mistake.
+    source_path = Path(__file__).resolve().parents[2] / "src" / "agent_context" / "metadata" / "frontmatter.py"
+    raw_bytes = source_path.read_bytes()
+    assert b"\xef\xbb\xbf" not in raw_bytes
 
 
 def test_normalize_text_converts_crlf_and_cr_to_lf():

@@ -113,6 +113,17 @@ def test_policy_invalid_enum_value_raises(tmp_path):
         load_config(config_dir, local_path)
 
 
+def test_unknown_top_level_kind_in_source_policies_raises(tmp_path):
+    # Wave 2 item 4 / F6 gap: a top-level block in source-policies.yaml keyed by a kind
+    # name NOT in KNOWN_KINDS (a typo, e.g. "bogus_kind") used to load silently into
+    # config.policies with no check at all — _parse_policies() only validated the FIELDS
+    # inside each block, never the kind name itself.
+    policy = _minimal_policy()
+    config_dir, local_path = _write_config(tmp_path, policies={"bogus_kind": policy})
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
 def test_default_authority_exceeding_ceiling_raises(tmp_path):
     policy = _minimal_policy(authority_ceiling="artifact", default_authority="approved")
     config_dir, local_path = _write_config(tmp_path, policies={"superpowers_docs": policy})

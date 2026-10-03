@@ -244,6 +244,11 @@ _KNOWN_STATUS_MAP_ENTRY_FIELDS = frozenset({"review_state", "lifecycle"})
 def _parse_policies(data: Mapping[str, Any]) -> dict[str, SourceKindPolicy]:
     policies: dict[str, SourceKindPolicy] = {}
     for source_kind, fields in data.items():
+        # Wave 2 item 4 / F6 gap: the kind NAME itself (the top-level key) was never
+        # checked against KNOWN_KINDS — only the fields inside each block were validated —
+        # so a typo'd kind block loaded silently into config.policies with no error.
+        if source_kind not in KNOWN_KINDS:
+            raise ConfigError(f"source-policies.yaml: unknown kind {source_kind!r}")
         if not isinstance(fields, Mapping):
             raise ConfigError(f"source-policies.yaml: {source_kind} must be a mapping")
         missing = [f for f in _REQUIRED_POLICY_FIELDS if f not in fields]
