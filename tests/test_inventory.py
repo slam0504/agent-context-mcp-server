@@ -81,6 +81,66 @@ def test_run_inventory_records_enumeration_error_for_missing_root(tmp_path):
     assert report.sources[0].file_count == 0
 
 
+def test_run_inventory_honors_required_false_for_a_missing_directory_root(tmp_path):
+    # F5: "required" was parsed since Task 4 but never honored by any kind. A directory
+    # root marked required=False that has not been created yet must be zero files, no
+    # enumeration_error — not the same whole-source failure a required root gets.
+    root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "missing", canonical=True, required=False)
+    config = _config(tmp_path, roots=[root])
+
+    report = run_inventory(config)
+
+    assert report.sources[0].enumeration_error is None
+    assert report.sources[0].file_count == 0
+
+
+def test_run_inventory_honors_required_true_for_a_missing_codex_raw_memories_file_root(tmp_path):
+    # F5: the single-file root kind (codex_raw_memories) used to report a missing root as
+    # a clean empty success unconditionally. With required=True (the default), it must now
+    # be an enumeration_error like every other required root.
+    policy = SourceKindPolicy(
+        source_kind="codex_raw_memories", authority_ceiling=Authority.UNKNOWN, default_authority=Authority.UNKNOWN,
+        default_scope=Scope.GLOBAL, default_policy=RetrievalPolicy.MANUAL_ONLY,
+        include_globs=("*",), exclude_globs=(), status_map={}, max_file_bytes=4_000_000, chunked=True,
+    )
+    root = SourceRoot(source_root_id="codex-raw", kind="codex_raw_memories", path=tmp_path / "raw_memories.md", canonical=False, required=True)
+    local = LocalConfig(
+        roots=(root,), scan_roots=(), discovered_sources=(), wake=WakeSettings(),
+        state_dir=tmp_path / "state", db_path=tmp_path / "state" / "index.db",
+    )
+    config = AppConfig(
+        policies={"codex_raw_memories": policy}, overrides=Overrides(documents={}, claude_slug_aliases={}, repo_identity_aliases={}),
+        local=local,
+    )
+
+    report = run_inventory(config)
+
+    assert report.sources[0].enumeration_error is not None
+    assert report.sources[0].file_count == 0
+
+
+def test_run_inventory_honors_required_false_for_a_missing_codex_raw_memories_file_root(tmp_path):
+    policy = SourceKindPolicy(
+        source_kind="codex_raw_memories", authority_ceiling=Authority.UNKNOWN, default_authority=Authority.UNKNOWN,
+        default_scope=Scope.GLOBAL, default_policy=RetrievalPolicy.MANUAL_ONLY,
+        include_globs=("*",), exclude_globs=(), status_map={}, max_file_bytes=4_000_000, chunked=True,
+    )
+    root = SourceRoot(source_root_id="codex-raw", kind="codex_raw_memories", path=tmp_path / "raw_memories.md", canonical=False, required=False)
+    local = LocalConfig(
+        roots=(root,), scan_roots=(), discovered_sources=(), wake=WakeSettings(),
+        state_dir=tmp_path / "state", db_path=tmp_path / "state" / "index.db",
+    )
+    config = AppConfig(
+        policies={"codex_raw_memories": policy}, overrides=Overrides(documents={}, claude_slug_aliases={}, repo_identity_aliases={}),
+        local=local,
+    )
+
+    report = run_inventory(config)
+
+    assert report.sources[0].enumeration_error is None
+    assert report.sources[0].file_count == 0
+
+
 def test_run_inventory_records_ingest_error_for_non_utf8_file(tmp_path, write_bytes_file):
     write_bytes_file(tmp_path / "approved" / "good.md", b"---\nname: a\n---\nBody.\n")
     write_bytes_file(tmp_path / "approved" / "bad.md", b"\xff\xfe not utf-8")
@@ -157,6 +217,63 @@ def test_run_inventory_dedupes_same_repo_found_via_overlapping_scan_roots(tmp_pa
     superpowers_sources = [s for s in report.sources if s.kind == "superpowers_docs"]
     assert len(superpowers_sources) == 1
     assert superpowers_sources[0].file_count == 1
+
+
+def test_run_inventory_marks_ambiguous_repo_with_enumeration_error_not_clean_empty(tmp_path, gitutil):
+    # F4: an ambiguous repo (no unique main checkout) must NOT look like a clean, complete
+    # enumeration that just happens to have zero files — Plan 2's "don't delete on
+    # enumeration_error" contract keys on exactly this field.
+    main_elsewhere = tmp_path / "main-elsewhere" / "repo-a"
+    gitutil.init_repo(main_elsewhere)
+    scanned_root = tmp_path / "scanned"
+    scanned_root.mkdir()
+    worktree = scanned_root / "repo-a-wt"
+    gitutil.add_worktree(main_elsewhere, worktree, "feature")
+    scan_root = ScanRoot(scan_root_id="pg", path=scanned_root, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    discovered = DiscoveredSource(kind="superpowers_docs", scan_root_id="pg")
+    config = _config(tmp_path, scan_roots=[scan_root], discovered_sources=[discovered])
+
+    report = run_inventory(config)
+
+    assert len(report.repos) == 1
+    assert report.repos[0].status == "ambiguous"
+    assert len(report.sources) == 1
+    assert report.sources[0].file_count == 0
+    assert report.sources[0].enumeration_error is not None
+    assert "ambiguous" in report.sources[0].enumeration_error
+
+
+def test_run_inventory_marks_ambiguous_remember_notes_repo_with_enumeration_error(tmp_path, gitutil):
+    # Ledger Task 9 minor: the same F4 contract, exercised through RememberNotesAdapter
+    # (not just SuperpowersDocsAdapter) to prove the fix is in run_inventory(), not adapter-
+    # specific.
+    remember_policy = SourceKindPolicy(
+        source_kind="remember_notes", authority_ceiling=Authority.ARTIFACT, default_authority=Authority.ARTIFACT,
+        default_scope=Scope.PROJECT, default_policy=RetrievalPolicy.MANUAL_ONLY,
+        include_globs=(".remember/now.md",), exclude_globs=(), status_map={},
+        max_file_bytes=1_000_000, chunked=False,
+    )
+    main_elsewhere = tmp_path / "main-elsewhere" / "repo-a"
+    gitutil.init_repo(main_elsewhere)
+    scanned_root = tmp_path / "scanned"
+    scanned_root.mkdir()
+    worktree = scanned_root / "repo-a-wt"
+    gitutil.add_worktree(main_elsewhere, worktree, "feature")
+    scan_root = ScanRoot(scan_root_id="pg", path=scanned_root, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    local = LocalConfig(
+        roots=(), scan_roots=(scan_root,), discovered_sources=(DiscoveredSource(kind="remember_notes", scan_root_id="pg"),),
+        wake=WakeSettings(), state_dir=tmp_path / "state", db_path=tmp_path / "state" / "index.db",
+    )
+    config = AppConfig(
+        policies={"remember_notes": remember_policy}, overrides=Overrides(documents={}, claude_slug_aliases={}, repo_identity_aliases={}),
+        local=local,
+    )
+
+    report = run_inventory(config)
+
+    assert len(report.sources) == 1
+    assert report.sources[0].enumeration_error is not None
+    assert "ambiguous" in report.sources[0].enumeration_error
 
 
 def test_run_inventory_reports_enumeration_error_for_missing_scan_root_path(tmp_path):

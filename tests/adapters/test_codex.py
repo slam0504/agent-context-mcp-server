@@ -110,10 +110,16 @@ def test_codex_raw_memories_enumerate_yields_single_file_when_root_is_a_file(tmp
     assert files[0].canonical_path == path
 
 
-def test_codex_raw_memories_enumerate_yields_nothing_when_root_is_not_a_file(tmp_path):
+def test_codex_raw_memories_enumerate_propagates_oserror_when_root_is_missing(tmp_path):
+    # F5: a missing root file used to report success (zero files, no error) unconditionally
+    # — spec 3.8 lists "root 不存在" as an enumeration error whose existing documents must
+    # not be treated as deleted. FileNotFoundError now propagates like any other adapter's
+    # missing-root case; inventory.py's required=False gate (if any) is applied one layer
+    # up, in _inventory_for_static_root, not inside this adapter.
     missing = tmp_path / "does-not-exist.md"
     ctx = _ctx("codex_raw_memories", missing, chunked=True, max_file_bytes=4_000_000)
-    assert list(CodexRawMemoriesAdapter().enumerate(ctx, missing)) == []
+    with pytest.raises(OSError):
+        list(CodexRawMemoriesAdapter().enumerate(ctx, missing))
 
 
 def test_codex_raw_memories_enumerate_propagates_oserror_from_root_stat(tmp_path, write_bytes_file, monkeypatch):

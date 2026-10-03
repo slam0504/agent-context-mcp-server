@@ -56,6 +56,14 @@ class SourceInventory:
     effective_policy_counts: Mapping[str, int]
     ownership_counts: Mapping[str, int]
     enumeration_error: str | None
+    """None means a clean, complete enumeration (file_count/parsed_file_count are trustworthy
+    and ANY file present at discovery time was seen). Non-None covers every way this source's
+    file list for this run cannot be trusted as complete or safe to reconcile against — a
+    static root's/discovered repo's walk raising OSError, a missing scan root, AND an
+    ambiguous discovered repo (status != "ok": no unique main checkout, so file_count=0 here
+    is "we don't know", not "really zero"). Plan 2's reconcile step must treat non-None here
+    exactly like "do not delete this source's existing documents" — never key that decision on
+    file_count alone."""
 
 
 @dataclass(frozen=True)
@@ -277,12 +285,24 @@ def _inventory_for_static_root(root: SourceRoot, policy: SourceKindPolicy, adapt
     ctx = AdapterContext(root=root, repo=None, policy=policy)
     enumeration_error: str | None = None
     files: Iterable[SourceFile] = ()
-    # No separate root.path.exists() pre-check: on Python 3.14 .exists() catches OSError
-    # internally and returns False, which would misreport a permission-denied root as
-    # "does not exist" rather than surfacing the real problem. adapter.enumerate() is
-    # called directly; its own OSError — including FileNotFoundError, e.g. from
-    # safe_walk()'s iterdir() when root.path is genuinely missing — becomes this source's
-    # enumeration_error with the real underlying error message either way.
+    # F5: root.required (parsed since Task 4, previously unused by any kind) is honored
+    # HERE, uniformly for every static-root kind — a directory root (safe_walk) and a
+    # single-file root (codex_raw_memories) both go through the exact same lstat() check,
+    # so "missing root" is detected the same way regardless of kind, before ever calling
+    # adapter.enumerate(). required=False + missing root = zero files, no error.
+    # required=True (the default) + missing root falls through to the same enumeration_error
+    # path as any other adapter.enumerate() OSError below. lstat() (not .exists(), which on
+    # Python 3.14 catches OSError internally and returns False) so a permission-denied root
+    # still surfaces as a real error instead of being misreported as "does not exist".
+    if not root.required:
+        try:
+            root.path.lstat()
+        except FileNotFoundError:
+            return _accumulate_inventory(
+                source_root_id=root.source_root_id, kind=root.kind, root_is_canonical=root.canonical, root_path=root.path,
+                files=(), ctx=ctx, adapter=adapter, project_resolver=project_resolver,
+                config=config, enumeration_error=None,
+            )
     try:
         files = list(adapter.enumerate(ctx, root.path))
     except OSError as exc:
@@ -308,6 +328,12 @@ def _inventory_for_discovered_repo(kind: str, repo: RepoRecord, policy: SourceKi
             files = list(adapter.enumerate(ctx, repo.main_checkout))
         except OSError as exc:
             enumeration_error = str(exc)
+    else:
+        # F4: an ambiguous repo (no unique main checkout) must not look like a clean,
+        # complete enumeration that just happens to have zero files — reuse
+        # enumeration_error (see its own docstring) so the Plan 2 "don't delete on
+        # enumeration_error" contract already covers this case for free.
+        enumeration_error = f"ambiguous repo: no unique main checkout ({repo.repo_identity})"
     return _accumulate_inventory(
         source_root_id=source_root_id, kind=kind, root_is_canonical=False,
         # files is only ever non-empty when main_checkout is not None (see the "ok" check

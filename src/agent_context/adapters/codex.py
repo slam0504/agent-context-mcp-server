@@ -83,13 +83,15 @@ class CodexRawMemoriesAdapter:
         # internally and returns False, so a PermissionError while stat'ing root_path would
         # silently yield zero files with no error instead of surfacing as an
         # enumeration_error. .stat() (follows symlinks, same as is_file()'s semantics) is
-        # called directly instead; FileNotFoundError means "nothing to enumerate" (the
-        # normal case when root_path isn't configured/created yet), any other OSError
-        # propagates to the caller as a whole-source enumeration failure.
-        try:
-            st = root_path.stat()
-        except FileNotFoundError:
-            return
+        # called directly instead.
+        #
+        # F5: FileNotFoundError is deliberately NOT caught here — spec 3.8 lists "root 不存在"
+        # as an enumeration error whose existing documents must not be treated as deleted,
+        # the same as every directory-root adapter's missing-root case. It propagates like
+        # any other OSError to the caller; the "required=False -> zero files" exception
+        # (SourceRoot.required) is applied one layer up, in inventory._inventory_for_static_root,
+        # not inside this adapter.
+        st = root_path.stat()
         if not stat.S_ISREG(st.st_mode):
             return
         yield SourceFile(
