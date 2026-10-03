@@ -54,6 +54,13 @@ def mark_identity_collisions(records: list[RepoRecord]) -> list[RepoRecord]:
     single scan root) and, cross-scan-root (wave 2), by run_inventory() over the globally
     deduped repo set spanning every scan root — the same rule applies at both scopes, so
     this is the single place it is ever computed.
+
+    Wave 4 W2: a git_error record is never reclassified — "git rejected this directory" is
+    its own non-success status, not an identity collision. It still COUNTS toward a
+    collision, so any non-error record sharing its identity is fail-closed to ambiguous.
+    Callers must pass records already deduped to one per canonical common_dir (run_inventory
+    does, via _merge_repo_observations_by_common_dir), or the same repo seen twice would be
+    counted as a collision with itself.
     """
     identity_counts: dict[str, int] = {}
     for record in records:
@@ -63,7 +70,7 @@ def mark_identity_collisions(records: list[RepoRecord]) -> list[RepoRecord]:
             repo_identity=record.repo_identity, common_dir=record.common_dir,
             main_checkout=None, status="ambiguous", scan_root_id=record.scan_root_id,
         )
-        if identity_counts[record.repo_identity] > 1
+        if identity_counts[record.repo_identity] > 1 and record.status != "git_error"
         else record
         for record in records
     ]
@@ -102,9 +109,16 @@ def discover_repos(scan_root: ScanRoot) -> list[RepoRecord]:
         # repo_identity is a hash of this path, never the raw path itself (same rule as the
         # no-remote "repo-local:" case), prefixed distinctly so it can never collide with a
         # real repo-local hash.
-        digest = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
+        #
+        # Wave 4 W2: common_dir (and so the identity hash) is the CANONICAL path, the same
+        # strict resolve git_info() applies to every non-error record — otherwise one
+        # corrupt directory reached through two spellings (e.g. a scan root configured via
+        # a symlink and another via the real path) became two "different" repos. An
+        # OSError here propagates, per this function's whole-source-failure contract.
+        canonical = path.resolve(strict=True)
+        digest = hashlib.sha256(str(canonical).encode("utf-8")).hexdigest()[:16]
         return RepoRecord(
-            repo_identity=f"git-error:{digest}", common_dir=path, main_checkout=None,
+            repo_identity=f"git-error:{digest}", common_dir=canonical, main_checkout=None,
             status="git_error", scan_root_id=scan_root.scan_root_id,
         )
 
@@ -159,15 +173,21 @@ def discover_repos(scan_root: ScanRoot) -> list[RepoRecord]:
     records: list[RepoRecord] = []
     for common_dir_key, infos in checkouts_by_common_dir.items():
         main_checkouts = [info for info in infos if info.is_main_checkout]
+        # Wave 4 self-audit: with extensions.worktreeConfig, checkouts sharing one
+        # common_dir can report different remotes. The identity used to be infos[0]'s,
+        # i.e. whichever checkout's directory name sorted first. Conflicting identities
+        # cannot be decided uniquely (spec 3.3): ambiguous, reporting the lowest identity
+        # so the choice depends only on the evidence, never on directory naming.
+        identities = {_repo_identity(info) for info in infos}
         main_checkout: Path | None
         status: Literal["ok", "ambiguous"]
-        if len(main_checkouts) == 1:
+        if len(main_checkouts) == 1 and len(identities) == 1:
             main_checkout, status = main_checkouts[0].toplevel, "ok"
         else:
             main_checkout, status = None, "ambiguous"
         records.append(
             RepoRecord(
-                repo_identity=_repo_identity(infos[0]), common_dir=Path(common_dir_key),
+                repo_identity=min(identities), common_dir=Path(common_dir_key),
                 main_checkout=main_checkout, status=status, scan_root_id=scan_root.scan_root_id,
             )
         )

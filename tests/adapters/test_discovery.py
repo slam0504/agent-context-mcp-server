@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_context.adapters.discovery import discover_repos
+from agent_context.adapters.discovery import RepoRecord, discover_repos, mark_identity_collisions
 from agent_context.config.models import Overrides, ScanRoot
 from agent_context.ownership.resolver import ProjectResolver
 
@@ -275,3 +275,41 @@ def test_discover_propagates_oserror_from_git_info_toplevel_realpath_lstat(tmp_p
     monkeypatch.setattr(os, "lstat", _flaky_lstat)
     with pytest.raises(OSError):
         discover_repos(_scan_root(link))
+
+
+def test_mark_identity_collisions_never_reclassifies_a_git_error_record():
+    # Wave 4 W2: a git_error record (git rejected the directory) must stay git_error -- it
+    # is never "ambiguous". It still counts toward the collision, so an ok record sharing
+    # its identity is fail-closed to ambiguous instead of being reported clean.
+    git_error = RepoRecord("shared-identity", Path("/r/corrupt"), None, "git_error", "pg")
+    ok = RepoRecord("shared-identity", Path("/r/ok/.git"), Path("/r/ok"), "ok", "pg")
+    unrelated = RepoRecord("github.com/acme/other", Path("/r/other/.git"), Path("/r/other"), "ok", "pg")
+
+    marked = mark_identity_collisions([git_error, ok, unrelated])
+
+    assert [r.status for r in marked] == ["git_error", "ambiguous", "ok"]
+    assert marked[0] == git_error
+
+
+def test_discover_marks_ambiguous_when_worktrees_of_one_common_dir_report_different_remotes(tmp_path, gitutil):
+    # Wave 4 self-audit (merge keyed on order): with extensions.worktreeConfig a worktree
+    # can carry its own remote.origin.url, so checkouts sharing one common_dir can report
+    # DIFFERENT normalized remotes. The record's identity used to be whichever checkout
+    # sorted first by directory name -- renaming a directory flipped the identity. Two
+    # identities for one common_dir cannot be decided uniquely: ambiguous, and the reported
+    # identity is chosen from the evidence (lowest), not from directory order.
+    for worktree_name in ("a-wt", "z-wt"):
+        container = tmp_path / worktree_name / "scan"
+        main = container / "main"
+        gitutil.init_repo(main)
+        gitutil.add_worktree(main, container / worktree_name, "feature")
+        gitutil.run_git(["config", "extensions.worktreeConfig", "true"], cwd=main)
+        gitutil.run_git(["config", "--worktree", "remote.origin.url", "https://github.com/acme/a.git"], cwd=main)
+        gitutil.run_git(["config", "--worktree", "remote.origin.url", "https://github.com/acme/b.git"], cwd=container / worktree_name)
+
+        records = discover_repos(_scan_root(container))
+
+        assert len(records) == 1, worktree_name
+        assert records[0].status == "ambiguous", worktree_name
+        assert records[0].main_checkout is None
+        assert records[0].repo_identity == "github.com/acme/a", worktree_name

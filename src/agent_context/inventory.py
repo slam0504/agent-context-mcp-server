@@ -380,21 +380,26 @@ def _inventory_for_discovered_repo(kind: str, repo: RepoRecord, policy: SourceKi
 
 
 def _merge_repo_observations_by_common_dir(records: Iterable[RepoRecord]) -> list[RepoRecord]:
-    """Wave 3 R2: the same physical repo (same canonical common_dir) can be OBSERVED
-    differently by different scan roots — one scan root might see the main checkout
-    (reporting "ok" with it), another might see only a worktree (reporting "ambiguous",
-    having found zero main checkouts within its own, narrower view). Wave 2's dedup PICKED
-    one of these records (by a deterministic but arbitrary sort), which meant renaming
-    scan_root_ids could flip the result between "ok" and "ambiguous" depending on which
-    record's scan_root_id happened to sort first.
+    """Merge every scan root's observations into exactly ONE record per canonical
+    common_dir, whatever their statuses, by EVIDENCE — never by which scan_root_id reported
+    what or in which order (wave 3 R2, made total in wave 4 W2).
 
-    This merges by EVIDENCE instead: for each common_dir, the union of every main_checkout
-    value observed across ALL scan roots decides the result — exactly one distinct
-    non-None value observed anywhere -> "ok" with it (regardless of how many OTHER
-    observations for that common_dir found none); zero or more than one distinct value ->
-    "ambiguous". repo_identity is intrinsic to the repo (not the scan root), so it is the
-    same across every record sharing a common_dir; scan_root_id on the merged record is
-    picked deterministically (lowest-sorted) since it is informational only here.
+    For each common_dir:
+    - any git_error observation -> one git_error record (git rejected that directory at
+      least once; never upgraded to ok, never turned into ambiguous). Its identity is the
+      lowest git_error identity observed — all git_error observations of one canonical
+      common_dir carry the same "git-error:<hash(common_dir)>" identity anyway.
+    - otherwise, exactly one distinct repo_identity AND exactly one distinct non-None
+      main_checkout observed anywhere -> "ok" with it (however many OTHER observations, e.g.
+      from a scan root that only saw a worktree, found none); anything else -> "ambiguous"
+      with main_checkout=None and the lowest identity observed.
+    scan_root_id on the merged record is the lowest observing scan_root_id. It is
+    informational only (no status, identity or row id depends on it), and taking the
+    minimum makes it independent of input order.
+
+    Wave 3 passed git_error observations through unmerged, so overlapping scan roots that
+    both saw one corrupt repo produced two records for one common_dir, which
+    mark_identity_collisions() then flipped to ambiguous.
     """
     groups: dict[Path, list[RepoRecord]] = {}
     for record in records:
@@ -402,25 +407,27 @@ def _merge_repo_observations_by_common_dir(records: Iterable[RepoRecord]) -> lis
 
     merged: list[RepoRecord] = []
     for common_dir in sorted(groups, key=str):
-        group = sorted(groups[common_dir], key=lambda r: r.scan_root_id)
-        representative = group[0]
-        if representative.status == "git_error":
-            # git_error records never legitimately share a common_dir with a real
-            # GitInfo-based observation (their common_dir is the raw candidate path, not
-            # `git rev-parse --show-toplevel`/`--git-common-dir` output) — pass through.
-            merged.extend(group)
+        group = groups[common_dir]
+        scan_root_id = min(r.scan_root_id for r in group)
+        git_error_identities = {r.repo_identity for r in group if r.status == "git_error"}
+        if git_error_identities:
+            merged.append(RepoRecord(
+                repo_identity=min(git_error_identities), common_dir=common_dir,
+                main_checkout=None, status="git_error", scan_root_id=scan_root_id,
+            ))
             continue
+        identities = {r.repo_identity for r in group}
         distinct_main_checkouts = {r.main_checkout for r in group if r.main_checkout is not None}
-        if len(distinct_main_checkouts) == 1:
+        if len(identities) == 1 and len(distinct_main_checkouts) == 1:
             (main_checkout,) = distinct_main_checkouts
             merged.append(RepoRecord(
-                repo_identity=representative.repo_identity, common_dir=common_dir,
-                main_checkout=main_checkout, status="ok", scan_root_id=representative.scan_root_id,
+                repo_identity=min(identities), common_dir=common_dir,
+                main_checkout=main_checkout, status="ok", scan_root_id=scan_root_id,
             ))
         else:
             merged.append(RepoRecord(
-                repo_identity=representative.repo_identity, common_dir=common_dir,
-                main_checkout=None, status="ambiguous", scan_root_id=representative.scan_root_id,
+                repo_identity=min(identities), common_dir=common_dir,
+                main_checkout=None, status="ambiguous", scan_root_id=scan_root_id,
             ))
     return merged
 

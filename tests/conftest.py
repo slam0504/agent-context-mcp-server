@@ -69,8 +69,9 @@ class GitTestHelpers:
     init_repo: Callable[[Path], None]
     add_worktree: Callable[[Path, Path, str], None]
     set_remote: Callable[[Path, str], None]
+    run_git: Callable[[list[str], Path], subprocess.CompletedProcess[str]]
 
 
 @pytest.fixture
 def gitutil() -> GitTestHelpers:
-    return GitTestHelpers(init_repo=init_git_repo, add_worktree=add_worktree, set_remote=set_remote)
+    return GitTestHelpers(init_repo=init_git_repo, add_worktree=add_worktree, set_remote=set_remote, run_git=run_git)

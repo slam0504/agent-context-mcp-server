@@ -381,6 +381,97 @@ def test_run_inventory_merges_main_and_worktree_observations_by_evidence_indepen
         assert matching_repos[0].main_checkout == main_checkout.resolve()
 
 
+def _report_without_timestamp(report):
+    return (report.sources, report.repos, report.slug_index_errors)
+
+
+def test_run_inventory_overlapping_scan_roots_see_one_corrupt_repo_as_exactly_one_git_error_row(tmp_path):
+    # Wave 4 W2 (regression from wave 3 R2): an outer scan root and an inner scan root that
+    # IS the corrupt repo (empty .git/ directory, which git rejects) both observe the same
+    # directory. The merge used to pass every git_error observation through unmerged, so
+    # two records shared one common_dir, and the identity-collision pass then flipped both
+    # to "ambiguous". One canonical common_dir must give exactly one row, still git_error,
+    # identical however the scan roots are named or listed.
+    corrupt = tmp_path / "corrupt"
+    (corrupt / ".git").mkdir(parents=True)
+
+    reports = []
+    for outer_id, inner_id in (("outer", "inner"), ("inner", "outer")):
+        outer = ScanRoot(scan_root_id=outer_id, path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+        inner = ScanRoot(scan_root_id=inner_id, path=corrupt, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+        for discovered in (
+            [DiscoveredSource(kind="superpowers_docs", scan_root_id=outer_id), DiscoveredSource(kind="superpowers_docs", scan_root_id=inner_id)],
+            [DiscoveredSource(kind="superpowers_docs", scan_root_id=inner_id), DiscoveredSource(kind="superpowers_docs", scan_root_id=outer_id)],
+        ):
+            report = run_inventory(_config(tmp_path, scan_roots=[outer, inner], discovered_sources=discovered))
+            assert len(report.repos) == 1, report.repos
+            assert report.repos[0].status == "git_error"
+            assert report.repos[0].common_dir == corrupt.resolve()
+            assert len(report.sources) == 1
+            assert "git rejected this directory" in report.sources[0].enumeration_error
+            _assert_unique_source_root_ids(report)
+            reports.append(_report_without_timestamp(report))
+    assert all(r == reports[0] for r in reports)
+
+
+def test_run_inventory_corrupt_repo_seen_through_a_symlinked_scan_root_spelling_is_one_row(tmp_path):
+    # Wave 4 W2, same class: a git_error record's common_dir used to be the RAW candidate
+    # path, so the same corrupt directory reached through two spellings (a scan root
+    # configured via a symlink, another via the real path) was two "different" repos --
+    # two rows, two identities. Its common_dir is now the canonical (resolved) path, the
+    # same canonicalization git_info() already applies to every non-error record.
+    workspace = tmp_path / "ws"
+    corrupt = workspace / "corrupt"
+    (corrupt / ".git").mkdir(parents=True)
+    link = tmp_path / "ws-link"
+    link.symlink_to(workspace, target_is_directory=True)
+    via_link = ScanRoot(scan_root_id="via-link", path=link, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    direct = ScanRoot(scan_root_id="direct", path=corrupt, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    discovered = [
+        DiscoveredSource(kind="superpowers_docs", scan_root_id="via-link"),
+        DiscoveredSource(kind="superpowers_docs", scan_root_id="direct"),
+    ]
+
+    report = run_inventory(_config(tmp_path, scan_roots=[via_link, direct], discovered_sources=discovered))
+
+    assert [(r.status, r.common_dir) for r in report.repos] == [("git_error", corrupt.resolve())]
+    assert len(report.sources) == 1
+    _assert_unique_repo_common_dirs(report)
+
+
+def test_merge_repo_observations_is_one_record_per_common_dir_for_every_status_mix():
+    # Wave 4 W2: the merge must be total -- one record per common_dir whatever statuses the
+    # observations carry -- and its result must not depend on scan_root_id naming or on
+    # input order. A git_error observation anywhere for a common_dir keeps it git_error
+    # (git rejected that directory at least once; never upgraded to ok, never reported as
+    # an identity collision). Conflicting identities for one common_dir are ambiguous.
+    from itertools import permutations
+
+    from agent_context.adapters.discovery import RepoRecord
+    from agent_context.inventory import _merge_repo_observations_by_common_dir
+
+    corrupt = Path("/r/corrupt")
+    shared = Path("/r/shared/.git")
+    observations = [
+        RepoRecord("git-error:aaaa", corrupt, None, "git_error", "x"),
+        RepoRecord("git-error:aaaa", corrupt, None, "git_error", "y"),
+        RepoRecord("git-error:bbbb", shared, None, "git_error", "x"),
+        RepoRecord("github.com/acme/a", shared, Path("/r/shared"), "ok", "y"),
+        RepoRecord("github.com/acme/a", Path("/r/two/.git"), Path("/r/two"), "ok", "x"),
+        RepoRecord("github.com/acme/b", Path("/r/two/.git"), None, "ambiguous", "y"),
+    ]
+
+    results = {tuple(_merge_repo_observations_by_common_dir(list(order))) for order in permutations(observations)}
+
+    assert len(results) == 1
+    (merged,) = results
+    by_dir = {r.common_dir: r for r in merged}
+    assert len(merged) == len(by_dir) == 3
+    assert (by_dir[corrupt].status, by_dir[corrupt].repo_identity, by_dir[corrupt].scan_root_id) == ("git_error", "git-error:aaaa", "x")
+    assert (by_dir[shared].status, by_dir[shared].main_checkout) == ("git_error", None)
+    assert (by_dir[Path("/r/two/.git")].status, by_dir[Path("/r/two/.git")].main_checkout) == ("ambiguous", None)
+
+
 def test_run_inventory_marks_ambiguous_repo_with_enumeration_error_not_clean_empty(tmp_path, gitutil):
     # F4: an ambiguous repo (no unique main checkout) must NOT look like a clean, complete
     # enumeration that just happens to have zero files — Plan 2's "don't delete on
