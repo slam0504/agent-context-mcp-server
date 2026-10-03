@@ -13,9 +13,10 @@ from typing import Any
 from agent_context.adapters import ADAPTERS
 from agent_context.adapters.base import AdapterContext, Adapter, IngestError, SourceFile, parse_or_error, read_snapshot
 from agent_context.adapters.discovery import (
+    RepoEvidence,
     RepoRecord,
-    discover_repos,
-    mark_identity_collisions,
+    classify_repo_evidence,
+    observe_repos,
     repo_source_root_id,
     scan_root_error_source_root_id,
 )
@@ -379,59 +380,6 @@ def _inventory_for_discovered_repo(kind: str, repo: RepoRecord, policy: SourceKi
     )
 
 
-def _merge_repo_observations_by_common_dir(records: Iterable[RepoRecord]) -> list[RepoRecord]:
-    """Merge every scan root's observations into exactly ONE record per canonical
-    common_dir, whatever their statuses, by EVIDENCE — never by which scan_root_id reported
-    what or in which order (wave 3 R2, made total in wave 4 W2).
-
-    For each common_dir:
-    - any git_error observation -> one git_error record (git rejected that directory at
-      least once; never upgraded to ok, never turned into ambiguous). Its identity is the
-      lowest git_error identity observed — all git_error observations of one canonical
-      common_dir carry the same "git-error:<hash(common_dir)>" identity anyway.
-    - otherwise, exactly one distinct repo_identity AND exactly one distinct non-None
-      main_checkout observed anywhere -> "ok" with it (however many OTHER observations, e.g.
-      from a scan root that only saw a worktree, found none); anything else -> "ambiguous"
-      with main_checkout=None and the lowest identity observed.
-    scan_root_id on the merged record is the lowest observing scan_root_id. It is
-    informational only (no status, identity or row id depends on it), and taking the
-    minimum makes it independent of input order.
-
-    Wave 3 passed git_error observations through unmerged, so overlapping scan roots that
-    both saw one corrupt repo produced two records for one common_dir, which
-    mark_identity_collisions() then flipped to ambiguous.
-    """
-    groups: dict[Path, list[RepoRecord]] = {}
-    for record in records:
-        groups.setdefault(record.common_dir, []).append(record)
-
-    merged: list[RepoRecord] = []
-    for common_dir in sorted(groups, key=str):
-        group = groups[common_dir]
-        scan_root_id = min(r.scan_root_id for r in group)
-        git_error_identities = {r.repo_identity for r in group if r.status == "git_error"}
-        if git_error_identities:
-            merged.append(RepoRecord(
-                repo_identity=min(git_error_identities), common_dir=common_dir,
-                main_checkout=None, status="git_error", scan_root_id=scan_root_id,
-            ))
-            continue
-        identities = {r.repo_identity for r in group}
-        distinct_main_checkouts = {r.main_checkout for r in group if r.main_checkout is not None}
-        if len(identities) == 1 and len(distinct_main_checkouts) == 1:
-            (main_checkout,) = distinct_main_checkouts
-            merged.append(RepoRecord(
-                repo_identity=min(identities), common_dir=common_dir,
-                main_checkout=main_checkout, status="ok", scan_root_id=scan_root_id,
-            ))
-        else:
-            merged.append(RepoRecord(
-                repo_identity=min(identities), common_dir=common_dir,
-                main_checkout=None, status="ambiguous", scan_root_id=scan_root_id,
-            ))
-    return merged
-
-
 def _check_unique_source_root_ids(sources: Iterable[SourceInventory]) -> None:
     seen: set[str] = set()
     duplicates: set[str] = set()
@@ -458,10 +406,10 @@ def run_inventory(config: AppConfig) -> InventoryReport:
 
     # Wave 2 item 1: discover every DISTINCT scan_root_id referenced by ANY
     # discovered_sources entry exactly once, up front — independent of how many
-    # kinds/entries reference it or in what order discovered_sources lists them. Per-
-    # scan-root results (repo_cache) are themselves order-independent: discover_repos()'s
-    # output for one scan_root_id never depends on any OTHER scan root.
-    repo_cache: dict[str, list[RepoRecord]] = {}
+    # kinds/entries reference it or in what order discovered_sources lists them. Each scan
+    # root contributes raw evidence only (observe_repos()); no per-scan-root conclusion is
+    # ever merged with another (wave 4 W2).
+    repo_cache: dict[str, list[RepoEvidence]] = {}
     repo_cache_errors: dict[str, str] = {}
     for scan_root_id in {d.scan_root_id for d in config.local.discovered_sources}:
         scan_root = scan_roots_by_id.get(scan_root_id)
@@ -470,20 +418,17 @@ def run_inventory(config: AppConfig) -> InventoryReport:
         # A missing/unreadable scan root must become an enumeration_error on every source
         # that depends on it, not crash run_inventory() for every other source.
         try:
-            repo_cache[scan_root_id] = discover_repos(scan_root)
+            repo_cache[scan_root_id] = observe_repos(scan_root)
         except OSError as exc:
             repo_cache_errors[scan_root_id] = str(exc)
 
-    # Global, order-independent repo view (wave 2 item 1): the union of every repo found
-    # via ANY scan root, deduped by canonical common_dir, with identity collisions
-    # re-resolved ACROSS that whole union — not just within one discover_repos() call —
-    # so two independent clones of the same remote are caught even when no single scan
-    # root ever sees both of them at once (e.g. each is the sole discovery under its own
-    # scan_root_id). This is also exactly what InventoryReport.repos reports.
-    all_found: list[RepoRecord] = []
-    for scan_root_id in sorted(repo_cache):
-        all_found.extend(repo_cache[scan_root_id])
-    global_repos = mark_identity_collisions(_merge_repo_observations_by_common_dir(all_found))
+    # Global, order-independent repo view (wave 2 item 1, wave 4 W2): the UNION of every
+    # scan root's raw evidence, classified once (classify_repo_evidence: one record per
+    # canonical common_dir, decided from all observations of it), with identity
+    # collisions resolved across that whole union — so two independent clones of the same
+    # remote are caught even when no single scan root ever sees both of them at once.
+    # This is also exactly what InventoryReport.repos reports.
+    global_repos = classify_repo_evidence(item for items in repo_cache.values() for item in items)
     global_repos_by_common_dir = {repo.common_dir: repo for repo in global_repos}
 
     discovered_by_kind: dict[str, list[DiscoveredSource]] = {}
@@ -504,8 +449,8 @@ def run_inventory(config: AppConfig) -> InventoryReport:
 
         relevant_common_dirs: set[Path] = set()
         for scan_root_id in kind_scan_root_ids:
-            for repo in repo_cache.get(scan_root_id, []):
-                relevant_common_dirs.add(repo.common_dir)
+            for item in repo_cache.get(scan_root_id, []):
+                relevant_common_dirs.add(item.common_dir)
 
         # Wave 2 item 1: InventoryReport.sources gets exactly ONE row per (kind,
         # repo_identity) — never one row per colliding common_dir. Multiple distinct

@@ -439,37 +439,72 @@ def test_run_inventory_corrupt_repo_seen_through_a_symlinked_scan_root_spelling_
     _assert_unique_repo_common_dirs(report)
 
 
-def test_merge_repo_observations_is_one_record_per_common_dir_for_every_status_mix():
-    # Wave 4 W2: the merge must be total -- one record per common_dir whatever statuses the
-    # observations carry -- and its result must not depend on scan_root_id naming or on
-    # input order. A git_error observation anywhere for a common_dir keeps it git_error
-    # (git rejected that directory at least once; never upgraded to ok, never reported as
-    # an identity collision). Conflicting identities for one common_dir are ambiguous.
+def test_run_inventory_extra_scan_root_seeing_a_subset_of_the_evidence_cannot_turn_ambiguous_into_ok(tmp_path, gitutil):
+    # Wave 4 W2 class: the merged state must be a function of the UNION of evidence. Scan
+    # root "x" sees the main checkout AND a worktree whose per-worktree remote differs
+    # (conflicting identities -> ambiguous). Scan root "y" sees only the main checkout --
+    # no new evidence -- yet merging x's already-classified record (identity collapsed to
+    # one string, main_checkout dropped) with y's "ok" record used to yield "ok".
+    container = tmp_path / "scan"
+    main = container / "main"
+    gitutil.init_repo(main)
+    gitutil.add_worktree(main, container / "wt", "feature")
+    gitutil.run_git(["config", "extensions.worktreeConfig", "true"], main)
+    gitutil.run_git(["config", "--worktree", "remote.origin.url", "https://github.com/acme/a.git"], main)
+    gitutil.run_git(["config", "--worktree", "remote.origin.url", "https://github.com/acme/b.git"], container / "wt")
+    x = ScanRoot(scan_root_id="x", path=container, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    y = ScanRoot(scan_root_id="y", path=main, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+
+    only_x = run_inventory(_config(tmp_path, scan_roots=[x], discovered_sources=[DiscoveredSource(kind="superpowers_docs", scan_root_id="x")]))
+    x_and_y = run_inventory(_config(
+        tmp_path, scan_roots=[x, y],
+        discovered_sources=[DiscoveredSource(kind="superpowers_docs", scan_root_id="x"), DiscoveredSource(kind="superpowers_docs", scan_root_id="y")],
+    ))
+
+    for report in (only_x, x_and_y):
+        assert [r.status for r in report.repos] == ["ambiguous"]
+        assert len(report.sources) == 1
+        assert "ambiguous" in report.sources[0].enumeration_error
+
+
+def test_classify_repo_evidence_is_one_record_per_common_dir_for_every_evidence_mix():
+    # Wave 4 W2: classification must be total -- one record per common_dir whatever the
+    # evidence -- and a function of the evidence SET only: no dependence on input order or
+    # on scan_root_id naming (beyond the informational lowest scan_root_id). A git
+    # rejection anywhere keeps that common_dir git_error (never ok, never ambiguous);
+    # conflicting identities or main checkouts are ambiguous.
+    import hashlib
     from itertools import permutations
 
-    from agent_context.adapters.discovery import RepoRecord
-    from agent_context.inventory import _merge_repo_observations_by_common_dir
+    from agent_context.adapters.discovery import RepoEvidence, classify_repo_evidence
+    from agent_context.ownership.git import GitInfo
 
     corrupt = Path("/r/corrupt")
     shared = Path("/r/shared/.git")
-    observations = [
-        RepoRecord("git-error:aaaa", corrupt, None, "git_error", "x"),
-        RepoRecord("git-error:aaaa", corrupt, None, "git_error", "y"),
-        RepoRecord("git-error:bbbb", shared, None, "git_error", "x"),
-        RepoRecord("github.com/acme/a", shared, Path("/r/shared"), "ok", "y"),
-        RepoRecord("github.com/acme/a", Path("/r/two/.git"), Path("/r/two"), "ok", "x"),
-        RepoRecord("github.com/acme/b", Path("/r/two/.git"), None, "ambiguous", "y"),
+    two = Path("/r/two/.git")
+    shared_main = GitInfo(toplevel=Path("/r/shared"), common_dir=shared, is_main_checkout=True, remote="https://github.com/acme/s.git")
+    two_main = GitInfo(toplevel=Path("/r/two"), common_dir=two, is_main_checkout=True, remote="https://github.com/acme/a.git")
+    two_worktree = GitInfo(toplevel=Path("/r/two-wt"), common_dir=two, is_main_checkout=False, remote="https://github.com/acme/b.git")
+    evidence = [
+        RepoEvidence("x", corrupt, None),
+        RepoEvidence("y", corrupt, None),
+        RepoEvidence("x", shared, None),
+        RepoEvidence("y", shared, shared_main),
+        RepoEvidence("x", two, two_main),
+        RepoEvidence("x", two, two_worktree),
+        RepoEvidence("y", two, two_main),
     ]
 
-    results = {tuple(_merge_repo_observations_by_common_dir(list(order))) for order in permutations(observations)}
+    results = {tuple(classify_repo_evidence(list(order))) for order in permutations(evidence)}
 
     assert len(results) == 1
-    (merged,) = results
-    by_dir = {r.common_dir: r for r in merged}
-    assert len(merged) == len(by_dir) == 3
-    assert (by_dir[corrupt].status, by_dir[corrupt].repo_identity, by_dir[corrupt].scan_root_id) == ("git_error", "git-error:aaaa", "x")
+    (records,) = results
+    by_dir = {r.common_dir: r for r in records}
+    assert len(records) == len(by_dir) == 3
+    expected_corrupt_identity = "git-error:" + hashlib.sha256(str(corrupt).encode("utf-8")).hexdigest()[:16]
+    assert (by_dir[corrupt].status, by_dir[corrupt].repo_identity, by_dir[corrupt].scan_root_id) == ("git_error", expected_corrupt_identity, "x")
     assert (by_dir[shared].status, by_dir[shared].main_checkout) == ("git_error", None)
-    assert (by_dir[Path("/r/two/.git")].status, by_dir[Path("/r/two/.git")].main_checkout) == ("ambiguous", None)
+    assert (by_dir[two].status, by_dir[two].main_checkout, by_dir[two].repo_identity) == ("ambiguous", None, "github.com/acme/a")
 
 
 def test_run_inventory_marks_ambiguous_repo_with_enumeration_error_not_clean_empty(tmp_path, gitutil):
