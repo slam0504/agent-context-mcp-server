@@ -642,3 +642,70 @@ def test_title_and_summary_handles_no_frontmatter_codex_style_input():
     title, summary = title_and_summary(fm)
     assert title == "Codex Heading"
     assert summary == "Codex body line."
+
+
+# --- Wave 4 W3: fd helpers refuse non-canonical path components ---
+
+def _checkout_with_outside_sibling(tmp_path, write_bytes_file):
+    workspace = tmp_path / "ws"
+    checkout = workspace / "repo"
+    write_bytes_file(checkout / "docs" / "a.md", b"inside")
+    write_bytes_file(workspace / "outside" / "secret.md", b"SECRET")
+    return checkout
+
+
+@pytest.mark.parametrize("bad_segments", [["..", "outside"], ["docs", "..", ".."], ["."], [""], ["docs/.."], ["do\x00cs"]])
+def test_open_dir_fd_chain_refuses_non_canonical_components_before_any_open(tmp_path, write_bytes_file, monkeypatch, bad_segments):
+    # The helper itself must reject "", ".", "..", "/" and NUL in a component BEFORE handing
+    # it to os.open(dir_fd=...) -- it must never traverse it, whatever its caller passed.
+    import errno
+    import os as os_module
+
+    from agent_context.adapters import base as base_module
+
+    checkout = _checkout_with_outside_sibling(tmp_path, write_bytes_file)
+    opened_relative = []
+    real_open = os_module.open
+
+    def _recording_open(path, *args, **kwargs):
+        if kwargs.get("dir_fd") is not None:
+            opened_relative.append(os_module.fspath(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os_module, "open", _recording_open)
+    with pytest.raises(OSError) as excinfo:
+        base_module._open_dir_fd_chain(checkout, bad_segments)
+    assert excinfo.value.errno == errno.EINVAL
+    assert not any(segment in ("", ".", "..") or "/" in segment or "\x00" in segment for segment in opened_relative)
+
+
+def test_enumerate_prefix_files_via_fd_never_lists_outside_the_checkout_for_a_dotdot_prefix(tmp_path, write_bytes_file):
+    # The W3 counterexample at the helper level: "../outside/*.md" (bypassing config
+    # validation) used to open "..", leave the checkout and list ws/outside/secret.md.
+    from agent_context.adapters.base import enumerate_prefix_files_via_fd
+
+    checkout = _checkout_with_outside_sibling(tmp_path, write_bytes_file)
+    listed = []
+    with pytest.raises(OSError):
+        for source_file in enumerate_prefix_files_via_fd(checkout, "../outside", "sid", ("../outside/*.md",), ()):
+            listed.append(source_file)
+    assert listed == []
+
+
+def test_read_snapshot_refuses_a_relative_path_with_a_dotdot_component(tmp_path, write_bytes_file):
+    # "docs/../a.md" stays inside the root (so the path-based containment check passes)
+    # but is not a canonical relative_path; the fd walk must refuse it rather than open
+    # ".." and read whatever it reaches.
+    root = tmp_path / "root"
+    write_bytes_file(root / "docs" / "x.md", b"x")
+    target = write_bytes_file(root / "a.md", b"A")
+    st = target.stat()
+    source_file = SourceFile(
+        source_root_id="sid", relative_path="docs/../a.md", source_path=root / "docs" / ".." / "a.md",
+        canonical_path=target, size=st.st_size, mtime_ns=st.st_mtime_ns,
+    )
+
+    result = read_snapshot(source_file, root, max_bytes=1000, chunked=False)
+
+    assert isinstance(result, IngestError)
+    assert result.error_kind == "read_error"

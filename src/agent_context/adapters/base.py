@@ -121,8 +121,8 @@ def literal_glob_prefix(pattern: str) -> str:
     walking the whole checkout including .git/, node_modules/, etc. The final segment is
     always excluded even when it has no wildcard (it is the filename, not a directory);
     scanning stops at the first directory segment that itself contains a wildcard
-    (including "**"), so patterns with no safe prefix bound to nothing (walk from the
-    checkout root, same as before this fix).
+    (including "**"). A pattern with no safe prefix returns "" (the checkout root), which
+    artifacts._enumerate_repo_files() refuses rather than walks (wave 4).
     """
     directory_segments = pattern.split("/")[:-1]
     prefix_segments: list[str] = []
@@ -131,6 +131,21 @@ def literal_glob_prefix(pattern: str) -> str:
             break
         prefix_segments.append(segment)
     return "/".join(prefix_segments)
+
+
+def _require_fd_component(name: str) -> None:
+    """Wave 4 W3: refuse any path component that is not a single, plain directory-entry
+    name BEFORE it reaches os.open(..., dir_fd=...). "" / "." / ".." / anything containing
+    "/" would make that open resolve somewhere other than one entry of the parent fd --
+    ".." in particular walks out of the checkout -- and NUL makes os.open() raise
+    ValueError, which would escape every caller's OSError handling. Raised as
+    OSError(EINVAL) so every caller treats it exactly like any other failure to open that
+    component: an enumeration failure (enumerate) or a read_error (read_snapshot), never a
+    traversal. Config load already rejects such globs (canonical relative POSIX patterns
+    only); this is the walker's own guarantee, independent of where segments came from.
+    """
+    if name in ("", ".", "..") or "/" in name or "\x00" in name:
+        raise OSError(errno.EINVAL, f"refusing non-canonical path component {name!r}")
 
 
 def _open_dir_fd_chain(base_dir: Path, segments: Sequence[str]) -> int | None:
@@ -158,6 +173,8 @@ def _open_dir_fd_chain(base_dir: Path, segments: Sequence[str]) -> int | None:
     "static" case to treat more gently, since checking and using a component are now the
     same operation regardless of whether the symlink was there from the start or raced in.
     """
+    for segment in segments:
+        _require_fd_component(segment)
     fd = os.open(base_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     for segment in segments:
         try:
@@ -412,6 +429,7 @@ def read_snapshot(f: SourceFile, root_path: Path, max_bytes: int, chunked: bool)
             flags |= os.O_NONBLOCK
 
         try:
+            _require_fd_component(final_name)
             fd = os.open(final_name, flags, dir_fd=parent_fd)
         except OSError as exc:
             # ELOOP from O_NOFOLLOW means the final component became a symlink in the

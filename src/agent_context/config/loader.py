@@ -114,13 +114,40 @@ def _require_int(value: Any, context: str, *, minimum: int | None = None, maximu
     return value
 
 
+def _canonical_relative_posix_problem(value: str) -> str | None:
+    """Why `value` is not a canonical relative POSIX path/pattern, or None if it is.
+    Canonical: not absolute, every "/"-separated segment non-empty (no "a//b", no leading or
+    trailing "/", not ""), no "." or ".." segment, no NUL. This is exactly the form
+    enumeration itself produces for a relative_path, so a canonical config value can match
+    it, and no segment can ever make the fd-based walker leave the directory it walks
+    (wave 4 W3: "../outside/*.md" used to load and then enumerate the checkout's sibling)."""
+    if "\x00" in value:
+        return "must not contain NUL"
+    if value.startswith("/"):
+        return "must be relative, not absolute"
+    segments = value.split("/")
+    if "" in segments:
+        return "must not contain an empty segment (empty value, '//', leading or trailing '/')"
+    if "." in segments or ".." in segments:
+        return "must not contain a '.' or '..' segment"
+    return None
+
+
 def _validate_relative_path(relative_path: Any, context: str) -> None:
     if not isinstance(relative_path, str):
         raise ConfigError(f"{context}: relative_path must be a string, got {relative_path!r}")
-    if relative_path.startswith("/"):
-        raise ConfigError(f"{context}: relative_path must not be absolute: {relative_path!r}")
-    if ".." in relative_path.split("/"):
-        raise ConfigError(f"{context}: relative_path must not contain '..': {relative_path!r}")
+    problem = _canonical_relative_posix_problem(relative_path)
+    if problem is not None:
+        raise ConfigError(f"{context}: relative_path {relative_path!r} {problem}")
+
+
+def _require_canonical_glob_list(value: Any, context: str) -> tuple[str, ...]:
+    patterns = _require_string_list(value, context)
+    for pattern in patterns:
+        problem = _canonical_relative_posix_problem(pattern)
+        if problem is not None:
+            raise ConfigError(f"{context}: glob {pattern!r} {problem}")
+    return patterns
 
 
 def _require_absolute_path(value: Any, context: str) -> Path:
@@ -285,10 +312,10 @@ def _parse_policies(data: Mapping[str, Any]) -> dict[str, SourceKindPolicy]:
             default_policy=_require_enum(
                 _required_field(fields, "default_policy", f"{source_kind}.default_policy"), RetrievalPolicy, f"{source_kind}.default_policy"
             ),
-            include_globs=_require_string_list(
+            include_globs=_require_canonical_glob_list(
                 _required_field(fields, "include_globs", f"{source_kind}.include_globs"), f"{source_kind}.include_globs"
             ),
-            exclude_globs=_require_string_list(
+            exclude_globs=_require_canonical_glob_list(
                 _required_field(fields, "exclude_globs", f"{source_kind}.exclude_globs"), f"{source_kind}.exclude_globs"
             ),
             status_map=status_map,
@@ -483,6 +510,9 @@ def _parse_local_config(data: Mapping[str, Any], policies: Mapping[str, SourceKi
         # literal directory prefix would force the bounded repo walk (adapters/artifacts.py)
         # to fall back to walking the whole checkout, including .git/ — fail loudly here
         # instead of silently falling back to that at run time.
+        if not policies[kind].include_globs:
+            # Wave 4: an empty whitelist passed the prefix check below vacuously.
+            raise ConfigError(f"{context}.kind: {kind!r} policy include_globs is empty; discovered sources need at least one")
         prefix_less = [g for g in policies[kind].include_globs if not _has_non_empty_literal_prefix(g)]
         if prefix_less:
             raise ConfigError(

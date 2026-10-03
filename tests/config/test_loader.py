@@ -485,6 +485,92 @@ def test_discovered_sources_kind_policy_with_prefix_less_include_glob_raises(tmp
         load_config(config_dir, local_path)
 
 
+def _discovered_superpowers_local(tmp_path):
+    return _minimal_local(
+        tmp_path,
+        scan_roots=[{"scan_root_id": "pg", "path": str(tmp_path), "max_depth": 5, "exclude_dirs": [], "follow_symlinks": False}],
+        discovered_sources=[{"kind": "superpowers_docs", "scan_root_id": "pg"}],
+    )
+
+
+def _artifact_policy(**overrides):
+    return _minimal_policy(
+        authority_ceiling="artifact", default_authority="artifact", default_scope="project",
+        default_policy="manual-only", **overrides,
+    )
+
+
+@pytest.mark.parametrize(
+    "glob_field, pattern",
+    [
+        ("include_globs", "../outside/*.md"),
+        ("include_globs", "./docs/*.md"),
+        ("include_globs", "docs//x/*.md"),
+        ("include_globs", "docs/superpowers/../../outside/*.md"),
+        ("include_globs", "docs/./plans/*.md"),
+        ("include_globs", "/abs/docs/*.md"),
+        ("include_globs", "docs/plans/"),
+        ("include_globs", ""),
+        ("include_globs", "docs/pla\x00ns/*.md"),
+        ("exclude_globs", "../outside/*.md"),
+        ("exclude_globs", "docs//x.md"),
+    ],
+)
+def test_non_canonical_glob_in_a_discovered_kind_policy_raises_located_error(tmp_path, glob_field, pattern):
+    # Wave 4 W3: _has_non_empty_literal_prefix() only checked that the FIRST segment was
+    # not a wildcard, so "../outside/*.md" loaded and the fd walker then opened ".." and
+    # enumerated the checkout's sibling directory. Every include/exclude glob must be a
+    # canonical relative POSIX pattern: no absolute path, no empty segment, no "." or ".."
+    # segment, no NUL.
+    fields = {"include_globs": ["docs/superpowers/plans/*.md"], "exclude_globs": []}
+    fields[glob_field] = [pattern] if glob_field == "exclude_globs" else ["docs/superpowers/plans/*.md", pattern]
+    config_dir, local_path = _write_config(
+        tmp_path, policies={"superpowers_docs": _artifact_policy(**fields)}, local=_discovered_superpowers_local(tmp_path),
+    )
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(config_dir, local_path)
+    assert "superpowers_docs" in str(excinfo.value)
+    assert glob_field in str(excinfo.value)
+
+
+def test_non_canonical_glob_in_a_static_kind_policy_raises(tmp_path):
+    # Same rule for every source kind, not only the discovered ones.
+    config_dir, local_path = _write_config(tmp_path, policies={"claude_auto_memory": _minimal_policy(include_globs=["../*.md"])})
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(config_dir, local_path)
+    assert "claude_auto_memory.include_globs" in str(excinfo.value)
+
+
+def test_discovered_sources_kind_policy_with_no_include_globs_raises(tmp_path):
+    # Wave 4 self-audit (same class as W3): an EMPTY include_globs list passed the
+    # prefix-less check vacuously, and the bounded walk then fell back to the "" prefix --
+    # the whole checkout, .git/ included -- with no include filter at all.
+    config_dir, local_path = _write_config(
+        tmp_path, policies={"superpowers_docs": _artifact_policy(include_globs=[])}, local=_discovered_superpowers_local(tmp_path),
+    )
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(config_dir, local_path)
+    assert "superpowers_docs" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("relative_path", ["./a.md", "a//b.md", "a/./b.md", "a.md/", ""])
+def test_documents_override_with_non_canonical_relative_path_raises(tmp_path, relative_path):
+    # Wave 4 self-audit (same class as W3): an override keyed by a non-canonical
+    # relative_path ("./a.md") loaded fine but could never match the canonical
+    # relative_path enumeration produces ("a.md"), so the override silently did nothing.
+    local = _minimal_local(
+        tmp_path,
+        roots=[{"source_root_id": "auto-mem", "kind": "claude_auto_memory", "path": str(tmp_path / "m"), "canonical": False, "required": False}],
+    )
+    overrides = {
+        "documents": {"auto-mem": {relative_path: {"retrieval_policy": "excluded"}}},
+        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+    }
+    config_dir, local_path = _write_config(tmp_path, overrides=overrides, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
 def test_discovered_sources_unknown_kind_raises(tmp_path):
     # Must fail at load time, not three calls later with a bare KeyError out of
     # run_inventory()'s ADAPTERS[kind]/config.policies[kind] lookups.

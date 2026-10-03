@@ -336,3 +336,42 @@ def test_superpowers_docs_enumerate_overlapping_prefixes_do_not_duplicate_files(
     ctx = _ctx(policy, _repo_record(tmp_path))
     files = sorted(f.relative_path for f in SuperpowersDocsAdapter().enumerate(ctx, tmp_path))
     assert files == ["docs/superpowers/plans/a.md", "docs/superpowers/plans/archive/old.md"]
+
+
+# --- Wave 4 W3: a walk never leaves its literal prefix, never falls back to the whole checkout ---
+
+def test_superpowers_docs_enumerate_with_a_dotdot_glob_never_lists_a_sibling_outside_the_checkout(tmp_path, write_bytes_file):
+    # The W3 counterexample end to end (policy built directly, bypassing config
+    # validation): the fd walker used to open ".." and list ws/outside/secret.md.
+    checkout = tmp_path / "ws" / "repo"
+    write_bytes_file(checkout / "docs" / "superpowers" / "plans" / "a.md", b"a")
+    write_bytes_file(tmp_path / "ws" / "outside" / "secret.md", b"SECRET")
+    ctx = _ctx(_policy("superpowers_docs", include_globs=("../outside/*.md",)), _repo_record(checkout))
+    listed = []
+    with pytest.raises(OSError):
+        for source_file in SuperpowersDocsAdapter().enumerate(ctx, checkout):
+            listed.append(source_file)
+    assert listed == []
+
+
+def test_superpowers_docs_enumerate_refuses_a_prefix_less_glob_instead_of_walking_the_whole_checkout(tmp_path, write_bytes_file):
+    # A prefix-less glob has literal prefix "" -- the checkout root. The walk used to start
+    # there, so "*/HEAD" listed .git/HEAD. Config load already rejects such a glob for a
+    # discovered kind; the adapter must not rely on that alone.
+    write_bytes_file(tmp_path / ".git" / "HEAD", b"ref: refs/heads/main\n")
+    ctx = _ctx(_policy("superpowers_docs", include_globs=("*/HEAD",)), _repo_record(tmp_path))
+    listed = []
+    with pytest.raises(OSError):
+        for source_file in SuperpowersDocsAdapter().enumerate(ctx, tmp_path):
+            listed.append(source_file)
+    assert listed == []
+
+
+def test_superpowers_docs_enumerate_with_no_include_globs_lists_nothing(tmp_path, write_bytes_file):
+    # An empty whitelist selects nothing (spec 3.3: only whitelisted relative paths). It
+    # used to fall back to the "" prefix with no include filter at all: every file in the
+    # checkout, .git/ included.
+    write_bytes_file(tmp_path / ".git" / "HEAD", b"ref: refs/heads/main\n")
+    write_bytes_file(tmp_path / "docs" / "superpowers" / "plans" / "a.md", b"a")
+    ctx = _ctx(_policy("superpowers_docs", include_globs=()), _repo_record(tmp_path))
+    assert list(SuperpowersDocsAdapter().enumerate(ctx, tmp_path)) == []

@@ -1,6 +1,7 @@
 """superpowers_docs and remember_notes: discovered per-repo artifact adapters (spec 3.5)."""
 from __future__ import annotations
 
+import errno
 import re
 from collections.abc import Iterator
 from pathlib import Path
@@ -62,7 +63,15 @@ def _enumerate_repo_files(ctx: AdapterContext, root_path: Path, source_root_id: 
     # unreadable checkout root must raise (whole-source failure), never be absorbed into
     # the "missing prefix directory" skip below just because the checkout itself vanished.
     root_path.lstat()
-    prefixes = sorted({literal_glob_prefix(pattern) for pattern in ctx.policy.include_globs}) or [""]
+    # Wave 4 W3: the walk is bounded to the include globs' literal prefixes and NOTHING
+    # else. No include globs means an empty whitelist -- zero files -- never a fallback to
+    # the "" prefix (the whole checkout, .git/ included, with no include filter at all);
+    # and a glob with no literal prefix is refused here as an enumeration failure, not
+    # walked from the checkout root. Config load rejects both for discovered kinds; this
+    # keeps the adapter safe for a policy that did not come through the loader.
+    prefixes = sorted({literal_glob_prefix(pattern) for pattern in ctx.policy.include_globs})
+    if "" in prefixes:
+        raise OSError(errno.EINVAL, "include glob without a literal directory prefix; refusing to walk the whole checkout")
     # Wave 2 item 2: overlapping literal prefixes (one a subdirectory of another) must not
     # yield the same repo-relative file twice.
     seen_relative_paths: set[str] = set()
