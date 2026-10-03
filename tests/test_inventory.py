@@ -244,6 +244,105 @@ def test_run_inventory_dedupes_same_repo_found_via_overlapping_scan_roots(tmp_pa
     assert superpowers_sources[0].file_count == 1
 
 
+# --- Wave 2 item 1: global (cross-scan-root) repo identity / source id uniqueness ---
+
+def _assert_unique_source_root_ids(report):
+    ids = [s.source_root_id for s in report.sources]
+    assert len(ids) == len(set(ids)), f"duplicate source_root_id(s): {ids}"
+
+
+def _assert_unique_repo_common_dirs(report):
+    dirs = [r.common_dir for r in report.repos]
+    assert len(dirs) == len(set(dirs)), f"duplicate common_dir(s): {dirs}"
+
+
+def test_run_inventory_two_clones_in_one_scan_root_collapse_to_one_ambiguous_source(tmp_path, gitutil):
+    # Wave 2 item 1: two independent clones of the same remote under ONE scan root are two
+    # distinct common_dir groups, each correctly marked ambiguous by discover_repos()'s own
+    # within-call pass — but run_inventory() used to build ONE SourceInventory row PER
+    # common_dir, giving two rows with the IDENTICAL source_root_id
+    # "superpowers_docs:<identity>". Exactly one row must exist per (kind, repo_identity).
+    clone_a = tmp_path / "clone-a"
+    clone_b = tmp_path / "clone-b"
+    gitutil.init_repo(clone_a)
+    gitutil.set_remote(clone_a, "https://github.com/acme/repo.git")
+    gitutil.init_repo(clone_b)
+    gitutil.set_remote(clone_b, "https://github.com/acme/repo.git")
+    scan_root = ScanRoot(scan_root_id="pg", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    config = _config(tmp_path, scan_roots=[scan_root], discovered_sources=[DiscoveredSource(kind="superpowers_docs", scan_root_id="pg")])
+
+    report = run_inventory(config)
+
+    superpowers_sources = [s for s in report.sources if s.kind == "superpowers_docs"]
+    assert len(superpowers_sources) == 1
+    assert superpowers_sources[0].enumeration_error is not None
+    _assert_unique_source_root_ids(report)
+    assert len(report.repos) == 2
+    _assert_unique_repo_common_dirs(report)
+    assert all(r.status == "ambiguous" for r in report.repos)
+
+
+def test_run_inventory_two_clones_across_two_scan_roots_collapse_to_one_ambiguous_source(tmp_path, gitutil):
+    # Wave 2 item 1: the same collision as above, but the two clones are each the SOLE
+    # discovery under their OWN scan root — discover_repos() never sees both at once, so
+    # neither individual call can detect the collision. It can only be detected globally,
+    # across the union of every scan root's results.
+    clone_a = tmp_path / "clone-a"
+    clone_b = tmp_path / "clone-b"
+    gitutil.init_repo(clone_a)
+    gitutil.set_remote(clone_a, "https://github.com/acme/repo.git")
+    gitutil.init_repo(clone_b)
+    gitutil.set_remote(clone_b, "https://github.com/acme/repo.git")
+    scan_root_a = ScanRoot(scan_root_id="a", path=clone_a, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    scan_root_b = ScanRoot(scan_root_id="b", path=clone_b, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    discovered = [
+        DiscoveredSource(kind="superpowers_docs", scan_root_id="a"),
+        DiscoveredSource(kind="superpowers_docs", scan_root_id="b"),
+    ]
+    config = _config(tmp_path, scan_roots=[scan_root_a, scan_root_b], discovered_sources=discovered)
+
+    report = run_inventory(config)
+
+    superpowers_sources = [s for s in report.sources if s.kind == "superpowers_docs"]
+    assert len(superpowers_sources) == 1
+    assert superpowers_sources[0].enumeration_error is not None
+    _assert_unique_source_root_ids(report)
+    assert len(report.repos) == 2
+    _assert_unique_repo_common_dirs(report)
+    assert all(r.status == "ambiguous" for r in report.repos)
+
+
+def test_run_inventory_overlapping_scan_roots_colliding_clone_is_order_independent(tmp_path, gitutil):
+    # Wave 2 item 1: scan_root "outer" sees BOTH clones at once (detects the collision
+    # itself, within discover_repos()); scan_root "inner" is scoped directly at clone_b, so
+    # it reports clone_b "ok" (it cannot see clone_a to detect any collision). Whichever
+    # discovered_sources entry used to be listed FIRST decided which status won the
+    # per-common_dir dedup for clone_b — the final result must be identical (one ambiguous
+    # source row, both common_dirs listed once each) regardless of that order.
+    clone_a = tmp_path / "clone-a"
+    clone_b = tmp_path / "clone-b"
+    gitutil.init_repo(clone_a)
+    gitutil.set_remote(clone_a, "https://github.com/acme/repo.git")
+    gitutil.init_repo(clone_b)
+    gitutil.set_remote(clone_b, "https://github.com/acme/repo.git")
+    outer_scan_root = ScanRoot(scan_root_id="outer", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    inner_scan_root = ScanRoot(scan_root_id="inner", path=clone_b, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+
+    orderings = [
+        [DiscoveredSource(kind="superpowers_docs", scan_root_id="inner"), DiscoveredSource(kind="superpowers_docs", scan_root_id="outer")],
+        [DiscoveredSource(kind="superpowers_docs", scan_root_id="outer"), DiscoveredSource(kind="superpowers_docs", scan_root_id="inner")],
+    ]
+    for discovered in orderings:
+        config = _config(tmp_path, scan_roots=[outer_scan_root, inner_scan_root], discovered_sources=discovered)
+        report = run_inventory(config)
+        superpowers_sources = [s for s in report.sources if s.kind == "superpowers_docs"]
+        assert len(superpowers_sources) == 1
+        assert superpowers_sources[0].enumeration_error is not None
+        assert "ambiguous" in superpowers_sources[0].enumeration_error
+        _assert_unique_source_root_ids(report)
+        _assert_unique_repo_common_dirs(report)
+
+
 def test_run_inventory_marks_ambiguous_repo_with_enumeration_error_not_clean_empty(tmp_path, gitutil):
     # F4: an ambiguous repo (no unique main checkout) must NOT look like a clean, complete
     # enumeration that just happens to have zero files — Plan 2's "don't delete on

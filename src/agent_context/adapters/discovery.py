@@ -20,6 +20,30 @@ class RepoRecord:
     scan_root_id: str
 
 
+def mark_identity_collisions(records: list[RepoRecord]) -> list[RepoRecord]:
+    """F3: mark every record ambiguous whose repo_identity is shared by another DISTINCT
+    common_dir among `records` (spec 3.3 「無法唯一判定時標成 ambiguous，不自行選擇」) — e.g.
+    two independent clones of the same remote. Neither is uniquely "the" checkout for that
+    identity, so both get main_checkout=None, status="ambiguous" here; repo_identity and
+    scan_root_id are preserved. Used both within one discover_repos() call (records from a
+    single scan root) and, cross-scan-root (wave 2), by run_inventory() over the globally
+    deduped repo set spanning every scan root — the same rule applies at both scopes, so
+    this is the single place it is ever computed.
+    """
+    identity_counts: dict[str, int] = {}
+    for record in records:
+        identity_counts[record.repo_identity] = identity_counts.get(record.repo_identity, 0) + 1
+    return [
+        RepoRecord(
+            repo_identity=record.repo_identity, common_dir=record.common_dir,
+            main_checkout=None, status="ambiguous", scan_root_id=record.scan_root_id,
+        )
+        if identity_counts[record.repo_identity] > 1
+        else record
+        for record in records
+    ]
+
+
 def _repo_identity(info: GitInfo) -> str:
     # Must match repo_project_id()'s own rule exactly (spec: no-remote identity is never
     # a raw absolute path): normalized remote when there is one, else "repo-local:" plus a
@@ -123,22 +147,4 @@ def discover_repos(scan_root: ScanRoot) -> list[RepoRecord]:
             )
         )
     records.extend(git_error_records)
-
-    # F3 (spec 3.3 「無法唯一判定時標成 ambiguous，不自行選擇」): two or more DISTINCT
-    # common_dir groups sharing the same repo_identity (e.g. two independent clones of the
-    # same remote) would otherwise both come out "ok" and later generate the identical
-    # source_root_id ("<kind>:<repo_identity>") — a silent collision, not a real "only one
-    # candidate" case. Neither group is uniquely "the" checkout for that identity, so all of
-    # them are marked ambiguous here, cross-group, after the per-group pass above.
-    identity_counts: dict[str, int] = {}
-    for record in records:
-        identity_counts[record.repo_identity] = identity_counts.get(record.repo_identity, 0) + 1
-    return [
-        RepoRecord(
-            repo_identity=record.repo_identity, common_dir=record.common_dir,
-            main_checkout=None, status="ambiguous", scan_root_id=record.scan_root_id,
-        )
-        if identity_counts[record.repo_identity] > 1
-        else record
-        for record in records
-    ]
+    return mark_identity_collisions(records)
