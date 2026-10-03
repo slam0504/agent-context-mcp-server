@@ -355,21 +355,50 @@ def _inventory_for_discovered_repo(kind: str, repo: RepoRecord, policy: SourceKi
     )
 
 
-def _dedupe_repos_by_common_dir(records: Iterable[RepoRecord]) -> list[RepoRecord]:
-    """Wave 2 item 1: the same physical repo (same canonical common_dir) is one repo even
-    when multiple scan roots found it. Sorting FIRST (by common_dir, then scan_root_id)
-    before taking the first-seen record per common_dir makes the pick deterministic
-    regardless of discovered_sources/scan_roots list order — the only field that can
-    legitimately differ between duplicate records of the same common_dir is scan_root_id
-    (common_dir/main_checkout/status/repo_identity are properties of the actual git state
-    on disk, not of which scan root happened to find it), and that field does not affect
-    source_root_id or enumeration_error, so which duplicate "wins" has no observable effect
-    once mark_identity_collisions() re-resolves status globally afterward anyway.
+def _merge_repo_observations_by_common_dir(records: Iterable[RepoRecord]) -> list[RepoRecord]:
+    """Wave 3 R2: the same physical repo (same canonical common_dir) can be OBSERVED
+    differently by different scan roots — one scan root might see the main checkout
+    (reporting "ok" with it), another might see only a worktree (reporting "ambiguous",
+    having found zero main checkouts within its own, narrower view). Wave 2's dedup PICKED
+    one of these records (by a deterministic but arbitrary sort), which meant renaming
+    scan_root_ids could flip the result between "ok" and "ambiguous" depending on which
+    record's scan_root_id happened to sort first.
+
+    This merges by EVIDENCE instead: for each common_dir, the union of every main_checkout
+    value observed across ALL scan roots decides the result — exactly one distinct
+    non-None value observed anywhere -> "ok" with it (regardless of how many OTHER
+    observations for that common_dir found none); zero or more than one distinct value ->
+    "ambiguous". repo_identity is intrinsic to the repo (not the scan root), so it is the
+    same across every record sharing a common_dir; scan_root_id on the merged record is
+    picked deterministically (lowest-sorted) since it is informational only here.
     """
-    by_common_dir: dict[Path, RepoRecord] = {}
-    for record in sorted(records, key=lambda r: (str(r.common_dir), r.scan_root_id)):
-        by_common_dir.setdefault(record.common_dir, record)
-    return list(by_common_dir.values())
+    groups: dict[Path, list[RepoRecord]] = {}
+    for record in records:
+        groups.setdefault(record.common_dir, []).append(record)
+
+    merged: list[RepoRecord] = []
+    for common_dir in sorted(groups, key=str):
+        group = sorted(groups[common_dir], key=lambda r: r.scan_root_id)
+        representative = group[0]
+        if representative.status == "git_error":
+            # git_error records never legitimately share a common_dir with a real
+            # GitInfo-based observation (their common_dir is the raw candidate path, not
+            # `git rev-parse --show-toplevel`/`--git-common-dir` output) — pass through.
+            merged.extend(group)
+            continue
+        distinct_main_checkouts = {r.main_checkout for r in group if r.main_checkout is not None}
+        if len(distinct_main_checkouts) == 1:
+            (main_checkout,) = distinct_main_checkouts
+            merged.append(RepoRecord(
+                repo_identity=representative.repo_identity, common_dir=common_dir,
+                main_checkout=main_checkout, status="ok", scan_root_id=representative.scan_root_id,
+            ))
+        else:
+            merged.append(RepoRecord(
+                repo_identity=representative.repo_identity, common_dir=common_dir,
+                main_checkout=None, status="ambiguous", scan_root_id=representative.scan_root_id,
+            ))
+    return merged
 
 
 def run_inventory(config: AppConfig) -> InventoryReport:
@@ -412,7 +441,7 @@ def run_inventory(config: AppConfig) -> InventoryReport:
     all_found: list[RepoRecord] = []
     for scan_root_id in sorted(repo_cache):
         all_found.extend(repo_cache[scan_root_id])
-    global_repos = mark_identity_collisions(_dedupe_repos_by_common_dir(all_found))
+    global_repos = mark_identity_collisions(_merge_repo_observations_by_common_dir(all_found))
     global_repos_by_common_dir = {repo.common_dir: repo for repo in global_repos}
 
     discovered_by_kind: dict[str, list[DiscoveredSource]] = {}

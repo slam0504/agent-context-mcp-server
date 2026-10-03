@@ -343,6 +343,42 @@ def test_run_inventory_overlapping_scan_roots_colliding_clone_is_order_independe
         _assert_unique_repo_common_dirs(report)
 
 
+def test_run_inventory_merges_main_and_worktree_observations_by_evidence_independent_of_scan_root_naming(tmp_path, gitutil):
+    # Wave 3 R2: the same repo observed from a scan root that sees the MAIN checkout (that
+    # scan root alone reports "ok") and from a scan root that sees only a WORKTREE (that
+    # scan root alone reports "ambiguous", since it finds zero main checkouts) used to be
+    # resolved by picking whichever record sorted first by scan_root_id — a coincidence of
+    # alphabetical naming, not evidence. Renaming the scan roots so the "ambiguous" one
+    # sorts first flips the result. The correct, naming-independent answer is: a main
+    # checkout WAS observed somewhere for this common_dir, so the repo is "ok" with it,
+    # regardless of which scan_root_id reported what.
+    main_checkout = tmp_path / "elsewhere" / "repo-a"
+    gitutil.init_repo(main_checkout)
+    worktree_container = tmp_path / "scanned"
+    worktree_container.mkdir()
+    worktree = worktree_container / "repo-a-wt"
+    gitutil.add_worktree(main_checkout, worktree, "feature")
+
+    for main_id, worktree_id in (("a-main", "z-worktree"), ("z-main", "a-worktree")):
+        main_scan_root = ScanRoot(scan_root_id=main_id, path=tmp_path / "elsewhere", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+        worktree_scan_root = ScanRoot(scan_root_id=worktree_id, path=worktree_container, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+        discovered = [
+            DiscoveredSource(kind="superpowers_docs", scan_root_id=main_id),
+            DiscoveredSource(kind="superpowers_docs", scan_root_id=worktree_id),
+        ]
+        config = _config(tmp_path, scan_roots=[main_scan_root, worktree_scan_root], discovered_sources=discovered)
+
+        report = run_inventory(config)
+
+        superpowers_sources = [s for s in report.sources if s.kind == "superpowers_docs"]
+        assert len(superpowers_sources) == 1, f"naming {main_id}/{worktree_id}: {superpowers_sources}"
+        assert superpowers_sources[0].enumeration_error is None, f"naming {main_id}/{worktree_id}: expected ok, got {superpowers_sources[0].enumeration_error}"
+        matching_repos = [r for r in report.repos if r.common_dir == (main_checkout / ".git").resolve()]
+        assert len(matching_repos) == 1
+        assert matching_repos[0].status == "ok"
+        assert matching_repos[0].main_checkout == main_checkout.resolve()
+
+
 def test_run_inventory_marks_ambiguous_repo_with_enumeration_error_not_clean_empty(tmp_path, gitutil):
     # F4: an ambiguous repo (no unique main checkout) must NOT look like a clean, complete
     # enumeration that just happens to have zero files — Plan 2's "don't delete on
