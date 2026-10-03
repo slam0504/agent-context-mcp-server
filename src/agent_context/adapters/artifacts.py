@@ -5,7 +5,7 @@ import re
 from collections.abc import Iterator
 from pathlib import Path
 
-from agent_context.adapters.base import AdapterContext, ParsedDocument, SourceFile, SourceSnapshot, safe_walk
+from agent_context.adapters.base import AdapterContext, ParsedDocument, SourceFile, SourceSnapshot, enumerate_source_files, title_and_summary
 from agent_context.adapters.chunker import chunk_markdown
 from agent_context.metadata.frontmatter import Frontmatter, split_frontmatter
 from agent_context.metadata.resolver import MetadataCandidates
@@ -20,37 +20,6 @@ from agent_context.ownership.resolver import OwnershipHint
 
 _FILENAME_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
 _HEADING_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
-
-
-def _title_and_summary(fm: Frontmatter) -> tuple[str | None, str | None]:
-    heading_lines = atx_headings(fm.body, fm.body_start_line)
-    title = None
-    name = fm.data.get("name")
-    if isinstance(name, str) and name.strip():
-        title = name.strip()
-    else:
-        for _, text in heading_lines:
-            if text.strip():
-                title = text.strip()
-                break
-
-    summary = None
-    description = fm.data.get("description")
-    if isinstance(description, str) and description.strip():
-        summary = description.strip().splitlines()[0][:200]
-    else:
-        # The first non-empty BODY line, skipping heading lines themselves — otherwise a
-        # document with no frontmatter description would get its own "# Title" as summary.
-        heading_line_numbers = {line_no for line_no, _ in heading_lines}
-        for offset, line in enumerate(fm.body.splitlines()):
-            line_no = fm.body_start_line + offset
-            if line_no in heading_line_numbers:
-                continue
-            if line.strip():
-                summary = line.strip()[:200]
-                break
-
-    return title, summary
 
 
 def _doc_timestamp_from_filename(relative_path: str) -> tuple[str | None, str | None]:
@@ -75,13 +44,7 @@ def _doc_timestamp_with_heading_fallback(fm: Frontmatter, relative_path: str) ->
 def _enumerate_repo_files(ctx: AdapterContext, root_path: Path, source_root_id: str) -> Iterator[SourceFile]:
     if ctx.repo is None or ctx.repo.status != "ok" or ctx.repo.main_checkout is None:
         return
-    for path in safe_walk(root_path, ctx.policy.include_globs, ctx.policy.exclude_globs):
-        stat = path.stat()
-        relative = path.relative_to(root_path).as_posix()
-        yield SourceFile(
-            source_root_id=source_root_id, relative_path=relative,
-            canonical_path=path, size=stat.st_size, mtime_ns=stat.st_mtime_ns,
-        )
+    yield from enumerate_source_files(root_path, source_root_id, ctx.policy.include_globs, ctx.policy.exclude_globs)
 
 
 class SuperpowersDocsAdapter:
@@ -95,7 +58,7 @@ class SuperpowersDocsAdapter:
     def parse(self, snap: SourceSnapshot, ctx: AdapterContext) -> ParsedDocument:
         assert ctx.repo is not None
         fm = split_frontmatter(snap.data.decode("utf-8"))
-        title, summary = _title_and_summary(fm)
+        title, summary = title_and_summary(fm)
         doc_timestamp, doc_timestamp_source = _doc_timestamp_from_filename(snap.file.relative_path)
 
         signals: list[DerivedSignal] = []
@@ -125,7 +88,7 @@ class RememberNotesAdapter:
     def parse(self, snap: SourceSnapshot, ctx: AdapterContext) -> ParsedDocument:
         assert ctx.repo is not None
         fm = split_frontmatter(snap.data.decode("utf-8"))
-        title, summary = _title_and_summary(fm)
+        title, summary = title_and_summary(fm)
         doc_timestamp, doc_timestamp_source = _doc_timestamp_with_heading_fallback(fm, snap.file.relative_path)
 
         signals: list[DerivedSignal] = []

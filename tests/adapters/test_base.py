@@ -9,13 +9,15 @@ from agent_context.adapters.base import (
     SourceFile,
     SourceSnapshot,
     decode_utf8,
+    enumerate_source_files,
     parse_or_error,
     read_snapshot,
     safe_walk,
+    title_and_summary,
 )
 from agent_context.config.models import SourceKindPolicy
 from agent_context.metadata.enums import Authority, RetrievalPolicy, Scope
-from agent_context.metadata.frontmatter import split_frontmatter
+from agent_context.metadata.frontmatter import Frontmatter, split_frontmatter
 from agent_context.metadata.resolver import MetadataCandidates
 
 
@@ -38,7 +40,7 @@ def _source_file(path: Path, source_root_id: str = "root") -> SourceFile:
     stat = path.stat()
     return SourceFile(
         source_root_id=source_root_id, relative_path=path.name,
-        canonical_path=path, size=stat.st_size, mtime_ns=stat.st_mtime_ns,
+        source_path=path, canonical_path=path, size=stat.st_size, mtime_ns=stat.st_mtime_ns,
     )
 
 
@@ -260,7 +262,53 @@ def test_read_snapshot_rejects_path_replaced_by_symlink_before_read(tmp_path, wr
     path.symlink_to(outside)
     result = read_snapshot(source_file, root, max_bytes=1000, chunked=False)
     assert isinstance(result, IngestError)
-    assert result.error_kind == "parse_exception"
+    assert result.error_kind == "path_changed"
+
+
+def test_read_snapshot_rejects_symlink_swap_in_the_window_between_lstat_and_open(tmp_path, write_bytes_file, monkeypatch):
+    # F7: the earlier test above swaps the symlink in BEFORE calling read_snapshot() at
+    # all, which the pre-open lstat() check alone already catches. This test instead
+    # performs the swap exactly inside the window between that pre-open lstat() and the
+    # os.open() call itself — the residual TOCTOU a path-based check-then-open can never
+    # close, which is why read_snapshot() must open via a single fd (O_NOFOLLOW) and
+    # re-verify identity via fstat() against the earlier lstat(), not just check-then-open
+    # by path. If this swap were followed, the returned bytes would be "secret content".
+    import os
+
+    root = tmp_path / "root"
+    outside = write_bytes_file(tmp_path / "outside.md", b"secret content")
+    path = write_bytes_file(root / "doc.md", b"original content")
+    source_file = _source_file(path)
+
+    real_open = os.open
+
+    def _swap_then_open(p, *args, **kwargs):
+        if os.fspath(p) == str(path):
+            path.unlink()
+            path.symlink_to(outside)
+        return real_open(p, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _swap_then_open)
+    result = read_snapshot(source_file, root, max_bytes=1000, chunked=False)
+    assert isinstance(result, IngestError)
+    assert result.error_kind == "path_changed"
+
+
+def test_read_snapshot_rejects_fifo_without_blocking(tmp_path, write_bytes_file):
+    # F7: a FIFO at the path must become an IngestError, not a blocking read(). A FIFO
+    # opened O_RDONLY without O_NONBLOCK would block forever waiting for a writer — this
+    # test's own completion (under pytest's default timeout-free run) is itself the proof
+    # that read_snapshot() never blocks here.
+    import os
+
+    root = tmp_path / "root"
+    root.mkdir()
+    fifo_path = root / "pipe.md"
+    os.mkfifo(fifo_path)
+    source_file = _source_file(fifo_path)
+    result = read_snapshot(source_file, root, max_bytes=1000, chunked=False)
+    assert isinstance(result, IngestError)
+    assert result.error_kind == "path_changed"
 
 
 def test_read_snapshot_returns_ingest_error_when_symlink_check_lstat_denied(tmp_path, write_bytes_file, monkeypatch):
@@ -285,7 +333,7 @@ def test_read_snapshot_returns_ingest_error_when_symlink_check_lstat_denied(tmp_
     monkeypatch.setattr(os, "lstat", _flaky_lstat)
     result = read_snapshot(source_file, tmp_path, max_bytes=1000, chunked=False)
     assert isinstance(result, IngestError)
-    assert result.error_kind == "parse_exception"
+    assert result.error_kind == "read_error"
 
 
 def test_read_snapshot_returns_ingest_error_when_realpath_lstat_denied(tmp_path, write_bytes_file, monkeypatch):
@@ -324,7 +372,7 @@ def test_read_snapshot_returns_ingest_error_when_realpath_lstat_denied(tmp_path,
     monkeypatch.setattr(os, "lstat", _flaky_lstat)
     result = read_snapshot(source_file, link, max_bytes=1000, chunked=False)
     assert isinstance(result, IngestError)
-    assert result.error_kind == "parse_exception"
+    assert result.error_kind == "path_changed"
 
 
 # --- decode_utf8 ---
@@ -388,3 +436,65 @@ def test_parse_or_error_catches_parse_exceptions(tmp_path, write_bytes_file):
     assert isinstance(result, IngestError)
     assert result.error_kind == "parse_exception"
     assert "boom" in result.message
+
+
+# --- enumerate_source_files (F9 source_path/canonical_path split, M4 consolidation) ---
+
+def test_enumerate_source_files_splits_source_path_and_canonical_path_for_symlinked_root(tmp_path, write_bytes_file):
+    real_dir = tmp_path / "real"
+    write_bytes_file(real_dir / "doc.md", b"content")
+    link = tmp_path / "link"
+    link.symlink_to(real_dir)
+    files = list(enumerate_source_files(link, "root", include_globs=["*.md"], exclude_globs=[]))
+    assert len(files) == 1
+    f = files[0]
+    # source_path is the path enumeration actually walked (through the symlinked root);
+    # canonical_path is the strict-resolved form. They must differ here, and read_snapshot
+    # must be the one that opens source_path (not canonical_path).
+    assert f.source_path == link / "doc.md"
+    assert f.canonical_path == (real_dir / "doc.md").resolve(strict=True)
+    assert f.source_path != f.canonical_path
+
+
+def test_enumerate_source_files_uses_lstat_not_following_symlinks_for_size(tmp_path, write_bytes_file):
+    # M4: the shared helper stats with lstat(), not stat() — safe_walk() already filters
+    # symlinked files out, so this is mostly a consistency guarantee, exercised here via a
+    # plain file to confirm size/mtime are populated from the real entry.
+    path = write_bytes_file(tmp_path / "doc.md", b"hello")
+    files = list(enumerate_source_files(tmp_path, "root", include_globs=["*.md"], exclude_globs=[]))
+    assert len(files) == 1
+    assert files[0].size == path.lstat().st_size
+
+
+# --- title_and_summary (F10 consolidation) ---
+
+def _fm(data=None, body="", body_start_line=1):
+    return Frontmatter(present=True, data=data or {}, raw_lines=(), start_line=0, body=body, body_start_line=body_start_line, issues=())
+
+
+def test_title_and_summary_uses_name_and_description_when_present():
+    fm = _fm(data={"name": "Explicit Title", "description": "Explicit summary.\nSecond line."}, body="# Heading\n\nBody text.\n")
+    title, summary = title_and_summary(fm)
+    assert title == "Explicit Title"
+    assert summary == "Explicit summary."
+
+
+def test_title_and_summary_falls_back_to_first_atx_heading():
+    fm = _fm(body="# Fallback Heading\n\nBody text.\n")
+    title, _ = title_and_summary(fm)
+    assert title == "Fallback Heading"
+
+
+def test_title_and_summary_skips_heading_lines_for_summary_fallback():
+    fm = _fm(body="# Heading\n\nFirst real body line.\n")
+    _, summary = title_and_summary(fm)
+    assert summary == "First real body line."
+
+
+def test_title_and_summary_handles_no_frontmatter_codex_style_input():
+    # Codex adapters build Frontmatter(data={}) with no name/description at all — title and
+    # summary must come entirely from the body (first heading, first non-heading line).
+    fm = Frontmatter(present=False, data={}, raw_lines=(), start_line=0, body="## Codex Heading\n\nCodex body line.\n", body_start_line=1, issues=())
+    title, summary = title_and_summary(fm)
+    assert title == "Codex Heading"
+    assert summary == "Codex body line."

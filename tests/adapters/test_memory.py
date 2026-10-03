@@ -26,7 +26,7 @@ def _parse_file(adapter, ctx, path: Path, root_path: Path) -> ParsedDocument:
     relative = path.relative_to(root_path).as_posix()
     source_file = SourceFile(
         source_root_id=ctx.root.source_root_id, relative_path=relative,
-        canonical_path=path, size=stat.st_size, mtime_ns=stat.st_mtime_ns,
+        source_path=path, canonical_path=path, size=stat.st_size, mtime_ns=stat.st_mtime_ns,
     )
     snap = read_snapshot(source_file, root_path, max_bytes=ctx.policy.max_file_bytes, chunked=ctx.policy.chunked)
     return adapter.parse(snap, ctx)

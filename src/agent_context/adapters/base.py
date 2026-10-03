@@ -1,8 +1,10 @@
 """Adapter protocol, snapshot I/O and symlink/escape-safe directory walking (spec 3.1, 3.3, 3.8)."""
 from __future__ import annotations
 
+import errno
 import fnmatch
 import hashlib
+import os
 import stat
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -11,8 +13,9 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 from agent_context.adapters.chunker import Chunk
 from agent_context.config.models import SourceKindPolicy, SourceRoot
+from agent_context.metadata.frontmatter import Frontmatter
 from agent_context.metadata.resolver import MetadataCandidates
-from agent_context.metadata.signals import DerivedSignal
+from agent_context.metadata.signals import DerivedSignal, atx_headings
 from agent_context.ownership.resolver import OwnershipHint
 
 if TYPE_CHECKING:
@@ -23,6 +26,12 @@ if TYPE_CHECKING:
 class SourceFile:
     source_root_id: str
     relative_path: str
+    # source_path: the path enumeration actually found and the one read_snapshot() opens
+    # (through os.open(..., O_NOFOLLOW)) at read time — the live, authoritative path.
+    # canonical_path: the strict-resolved form taken once at enumerate() time, diagnostic
+    # only (spec 5.1). It is NOT re-verified at read time; read_snapshot() re-checks
+    # source_path itself instead of trusting this snapshot to still be accurate.
+    source_path: Path
     canonical_path: Path
     size: int
     mtime_ns: int
@@ -39,7 +48,7 @@ class SourceSnapshot:
 class IngestError:
     source_root_id: str
     relative_path: str
-    error_kind: Literal["utf8_decode", "too_large", "parse_exception"]
+    error_kind: Literal["utf8_decode", "too_large", "parse_exception", "read_error", "path_changed"]
     message: str
 
 
@@ -131,60 +140,131 @@ def safe_walk(
     yield from _walk(root_path, 0)
 
 
+def enumerate_source_files(
+    root_path: Path, source_root_id: str, include_globs: Sequence[str], exclude_globs: Sequence[str],
+    max_depth: int | None = None,
+) -> Iterator[SourceFile]:
+    """Shared "walk -> stat -> SourceFile" loop (M4), replacing the three near-identical
+    copies that used to live in adapters/artifacts.py, adapters/codex.py and
+    adapters/memory.py. Uses lstat() (not stat(), which follows symlinks) for size/mtime —
+    safe_walk() already guarantees every yielded entry is a non-symlink regular file, so
+    this is a consistency guarantee rather than a behavior change. canonical_path is
+    resolved once here (diagnostic only, spec 5.1); source_path is the raw walked path that
+    read_snapshot() actually opens later (F9/F7 — the two must not be conflated).
+    """
+    for path in safe_walk(root_path, include_globs, exclude_globs, max_depth=max_depth):
+        st = path.lstat()
+        relative = path.relative_to(root_path).as_posix()
+        yield SourceFile(
+            source_root_id=source_root_id, relative_path=relative,
+            source_path=path, canonical_path=path.resolve(strict=True),
+            size=st.st_size, mtime_ns=st.st_mtime_ns,
+        )
+
+
+def title_and_summary(fm: Frontmatter) -> tuple[str | None, str | None]:
+    """Consolidated title/summary derivation (F10), replacing the three previously
+    independent copies in adapters/memory.py, adapters/artifacts.py and
+    adapters/codex.py's `_title_and_summary_from_body`. Codex's adapters always build
+    `Frontmatter(data={})`, so the name/description branches below are inert for them —
+    behaviorally identical to the old codex-specific function.
+
+    title: `name` if it is a non-blank str, else the first non-blank ATX heading.
+    summary: the first line of a non-blank str `description` truncated to 200 chars, else
+    the first non-blank, non-heading body line truncated to 200 chars.
+    """
+    heading_lines = atx_headings(fm.body, fm.body_start_line)
+    title = None
+    name = fm.data.get("name")
+    if isinstance(name, str) and name.strip():
+        title = name.strip()
+    else:
+        for _, text in heading_lines:
+            if text.strip():
+                title = text.strip()
+                break
+
+    summary = None
+    description = fm.data.get("description")
+    if isinstance(description, str) and description.strip():
+        summary = description.strip().splitlines()[0][:200]
+    else:
+        # The first non-empty BODY line, skipping heading lines themselves — otherwise a
+        # document with no frontmatter description would get its own "# Title" as summary.
+        heading_line_numbers = {line_no for line_no, _ in heading_lines}
+        for offset, line in enumerate(fm.body.splitlines()):
+            line_no = fm.body_start_line + offset
+            if line_no in heading_line_numbers:
+                continue
+            if line.strip():
+                summary = line.strip()[:200]
+                break
+
+    return title, summary
+
+
+def _ingest_error(f: SourceFile, kind: Literal["read_error", "path_changed", "too_large"], message: str) -> IngestError:
+    return IngestError(source_root_id=f.source_root_id, relative_path=f.relative_path, error_kind=kind, message=message)
+
+
 def read_snapshot(f: SourceFile, root_path: Path, max_bytes: int, chunked: bool) -> SourceSnapshot | IngestError:
-    # TOCTOU: f.size is from a stat() taken at enumerate() time and may be stale by the
-    # time we actually read — a file can grow, or the path can be replaced by a symlink,
-    # in between. Re-verify both at read time instead of trusting the earlier stat.
-    #
-    # f.canonical_path.is_symlink() is deliberately NOT used: on Python 3.14 it catches
-    # OSError internally and returns False, so a PermissionError while stat'ing the path
-    # would silently be treated as "not a symlink" and the (unverifiable) path would then
-    # be read anyway. An explicit lstat() + stat.S_ISLNK lets any OSError become an
-    # IngestError instead of a read of a path whose symlink status is actually unknown.
+    # TOCTOU: f.size (and f.canonical_path) reflect enumerate()-time state and may be stale
+    # by the time we actually read — a file can grow, or source_path can be replaced by a
+    # symlink/FIFO/other non-regular file, in between. This function re-verifies identity
+    # at read time against source_path itself (never trusting canonical_path, which is
+    # diagnostic-only per SourceFile's docstring) and reads from a single fd opened with
+    # O_NOFOLLOW, closing the lstat-vs-open race instead of doing a path-based check-then-
+    # open (which still leaves a window between the check and a path-based open()).
+    path = f.source_path
     try:
-        st = f.canonical_path.lstat()
+        pre_lstat = path.lstat()
     except OSError as exc:
-        return IngestError(
-            source_root_id=f.source_root_id, relative_path=f.relative_path,
-            error_kind="parse_exception", message=f"failed to stat path before read: {exc}",
-        )
-    if stat.S_ISLNK(st.st_mode):
-        return IngestError(
-            source_root_id=f.source_root_id, relative_path=f.relative_path,
-            error_kind="parse_exception", message="path became a symlink before read",
-        )
+        return _ingest_error(f, "read_error", f"failed to stat path before read: {exc}")
+    if not stat.S_ISREG(pre_lstat.st_mode):
+        return _ingest_error(f, "path_changed", "path is no longer a regular file (possibly a symlink)")
+
     try:
-        # strict=True on both calls: the non-strict default would silently swallow a
-        # PermissionError from an intermediate path component and return a best-effort
-        # (possibly wrong) resolved path, defeating the whole point of this inside-root
-        # check — see canonical_path()'s docstring for the same underlying pathlib behavior.
-        resolved = f.canonical_path.resolve(strict=True)
+        # strict=True: the non-strict default would silently swallow a PermissionError from
+        # an intermediate path component and return a best-effort (possibly wrong) resolved
+        # path, defeating the whole point of this inside-root check.
+        resolved = path.resolve(strict=True)
         resolved.relative_to(root_path.resolve(strict=True))
     except (OSError, ValueError) as exc:
-        return IngestError(
-            source_root_id=f.source_root_id, relative_path=f.relative_path,
-            error_kind="parse_exception", message=f"path no longer resolves inside root: {exc}",
-        )
+        return _ingest_error(f, "path_changed", f"path no longer resolves inside root: {exc}")
+
+    flags = os.O_RDONLY | os.O_CLOEXEC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        # Prevents open() from blocking forever if source_path has become a FIFO with no
+        # writer between the lstat() above and this call — the S_ISREG re-check on the
+        # fstat() below then rejects it without ever attempting a read.
+        flags |= os.O_NONBLOCK
 
     try:
-        if chunked:
-            data = f.canonical_path.read_bytes()
-        else:
-            # Read at most max_bytes+1: enough to prove the file is oversized (or not)
-            # without loading an unbounded amount of data for a file that keeps growing.
-            with f.canonical_path.open("rb") as handle:
-                data = handle.read(max_bytes + 1)
+        fd = os.open(path, flags)
     except OSError as exc:
-        return IngestError(
-            source_root_id=f.source_root_id, relative_path=f.relative_path,
-            error_kind="parse_exception", message=f"failed to read file: {exc}",
-        )
+        # ELOOP from O_NOFOLLOW means the final path component became a symlink in the
+        # window between the lstat() above and this open() — the same "path_changed" kind
+        # as every other path-identity-changed case, not a generic I/O failure.
+        kind = "path_changed" if exc.errno == errno.ELOOP else "read_error"
+        return _ingest_error(f, kind, f"failed to open file: {exc}")
+
+    try:
+        post_stat = os.fstat(fd)
+        if not stat.S_ISREG(post_stat.st_mode) or (post_stat.st_dev, post_stat.st_ino) != (pre_lstat.st_dev, pre_lstat.st_ino):
+            return _ingest_error(f, "path_changed", "path identity changed between check and open")
+        with os.fdopen(fd, "rb", closefd=True) as handle:
+            fd = -1  # ownership transferred to `handle`; the finally block must not close it again
+            data = handle.read() if chunked else handle.read(max_bytes + 1)
+    except OSError as exc:
+        return _ingest_error(f, "read_error", f"failed to read file: {exc}")
+    finally:
+        if fd != -1:
+            os.close(fd)
 
     if not chunked and len(data) > max_bytes:
-        return IngestError(
-            source_root_id=f.source_root_id, relative_path=f.relative_path,
-            error_kind="too_large", message=f"file exceeds max_file_bytes={max_bytes}",
-        )
+        return _ingest_error(f, "too_large", f"file exceeds max_file_bytes={max_bytes}")
 
     content_hash = hashlib.sha256(data).hexdigest()
     return SourceSnapshot(file=f, data=data, content_hash=content_hash)
