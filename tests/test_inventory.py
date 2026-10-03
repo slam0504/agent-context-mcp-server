@@ -136,6 +136,29 @@ def test_run_inventory_discovers_repo_scoped_superpowers_docs(tmp_path, gitutil,
     assert report.repos[0].status == "ok"
 
 
+def test_run_inventory_dedupes_same_repo_found_via_overlapping_scan_roots(tmp_path, gitutil, write_bytes_file):
+    # F3: the SAME physical repo (same canonical common_dir) reachable via two overlapping
+    # scan_roots (e.g. one scanning the parent directory, one scanning the repo directly)
+    # is ONE repo, not a collision — it must produce exactly one SourceInventory row for
+    # this kind, not two with the identical generated source_root_id.
+    repo = tmp_path / "repo-a"
+    gitutil.init_repo(repo)
+    write_bytes_file(repo / "docs" / "superpowers" / "plans" / "2026-10-01-a.md", b"# Plan A\n")
+    outer_scan_root = ScanRoot(scan_root_id="outer", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    inner_scan_root = ScanRoot(scan_root_id="inner", path=repo, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    discovered = [
+        DiscoveredSource(kind="superpowers_docs", scan_root_id="outer"),
+        DiscoveredSource(kind="superpowers_docs", scan_root_id="inner"),
+    ]
+    config = _config(tmp_path, scan_roots=[outer_scan_root, inner_scan_root], discovered_sources=discovered)
+
+    report = run_inventory(config)
+
+    superpowers_sources = [s for s in report.sources if s.kind == "superpowers_docs"]
+    assert len(superpowers_sources) == 1
+    assert superpowers_sources[0].file_count == 1
+
+
 def test_run_inventory_reports_enumeration_error_for_missing_scan_root_path(tmp_path):
     # The scan_root_id reference itself is valid (config validation already rejects a
     # dangling discovered_sources.scan_root_id at load time); this is the scan root's PATH

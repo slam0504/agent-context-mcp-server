@@ -13,7 +13,7 @@ from typing import Any
 from agent_context.adapters import ADAPTERS
 from agent_context.adapters.base import AdapterContext, Adapter, IngestError, SourceFile, parse_or_error, read_snapshot
 from agent_context.adapters.discovery import RepoRecord, discover_repos
-from agent_context.config.models import AppConfig, SourceKindPolicy, SourceRoot, StatusMapping
+from agent_context.config.models import AppConfig, DiscoveredSource, SourceKindPolicy, SourceRoot, StatusMapping
 from agent_context.metadata.enums import Lifecycle, classify_enum_value
 from agent_context.metadata.frontmatter import QualityIssue
 from agent_context.metadata.resolver import PolicyResolver, ResolveInput
@@ -335,29 +335,43 @@ def run_inventory(config: AppConfig) -> InventoryReport:
     all_repos: list[RepoRecord] = []
     scan_roots_by_id = {sr.scan_root_id: sr for sr in config.local.scan_roots}
 
+    # F3: group by kind first so repos discovered via DIFFERENT scan_root_ids for the SAME
+    # kind can be deduped by canonical common_dir below — the same physical repo reachable
+    # through two overlapping scan roots (e.g. one scanning a parent directory, one scanning
+    # the repo directly) is one repo, not two sources with the identical generated
+    # source_root_id ("<kind>:<repo_identity>").
+    discovered_by_kind: dict[str, list[DiscoveredSource]] = {}
     for discovered in config.local.discovered_sources:
-        scan_root = scan_roots_by_id.get(discovered.scan_root_id)
-        if scan_root is None:
-            continue
-        if discovered.scan_root_id not in repo_cache and discovered.scan_root_id not in repo_cache_errors:
-            # A missing/unreadable scan root must become an enumeration_error on every
-            # source that depends on it, not crash run_inventory() for every other source
-            # (and not silently report zero sources for this one, either).
-            try:
-                found = discover_repos(scan_root)
-                repo_cache[discovered.scan_root_id] = found
-                all_repos.extend(found)
-            except OSError as exc:
-                repo_cache_errors[discovered.scan_root_id] = str(exc)
+        discovered_by_kind.setdefault(discovered.kind, []).append(discovered)
 
-        policy = config.policies[discovered.kind]
-        adapter = ADAPTERS[discovered.kind]
-        if discovered.scan_root_id in repo_cache_errors:
-            source_root_id = f"{discovered.kind}:{discovered.scan_root_id}"
-            sources.append(_empty_source_inventory(source_root_id, discovered.kind, repo_cache_errors[discovered.scan_root_id]))
-            continue
-        for repo in repo_cache[discovered.scan_root_id]:
-            sources.append(_inventory_for_discovered_repo(discovered.kind, repo, policy, adapter, project_resolver, config))
+    for kind, discovered_list in discovered_by_kind.items():
+        policy = config.policies[kind]
+        adapter = ADAPTERS[kind]
+        repos_by_common_dir: dict[Path, RepoRecord] = {}
+        for discovered in discovered_list:
+            scan_root = scan_roots_by_id.get(discovered.scan_root_id)
+            if scan_root is None:
+                continue
+            if discovered.scan_root_id not in repo_cache and discovered.scan_root_id not in repo_cache_errors:
+                # A missing/unreadable scan root must become an enumeration_error on every
+                # source that depends on it, not crash run_inventory() for every other
+                # source (and not silently report zero sources for this one, either).
+                try:
+                    found = discover_repos(scan_root)
+                    repo_cache[discovered.scan_root_id] = found
+                    all_repos.extend(found)
+                except OSError as exc:
+                    repo_cache_errors[discovered.scan_root_id] = str(exc)
+
+            if discovered.scan_root_id in repo_cache_errors:
+                source_root_id = f"{kind}:{discovered.scan_root_id}"
+                sources.append(_empty_source_inventory(source_root_id, kind, repo_cache_errors[discovered.scan_root_id]))
+                continue
+            for repo in repo_cache[discovered.scan_root_id]:
+                repos_by_common_dir.setdefault(repo.common_dir, repo)
+
+        for repo in repos_by_common_dir.values():
+            sources.append(_inventory_for_discovered_repo(kind, repo, policy, adapter, project_resolver, config))
 
     return InventoryReport(
         generated_at=generated_at, sources=tuple(sources), repos=tuple(all_repos),

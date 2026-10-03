@@ -102,4 +102,22 @@ def discover_repos(scan_root: ScanRoot) -> list[RepoRecord]:
                 main_checkout=main_checkout, status=status, scan_root_id=scan_root.scan_root_id,
             )
         )
-    return records
+
+    # F3 (spec 3.3 「無法唯一判定時標成 ambiguous，不自行選擇」): two or more DISTINCT
+    # common_dir groups sharing the same repo_identity (e.g. two independent clones of the
+    # same remote) would otherwise both come out "ok" and later generate the identical
+    # source_root_id ("<kind>:<repo_identity>") — a silent collision, not a real "only one
+    # candidate" case. Neither group is uniquely "the" checkout for that identity, so all of
+    # them are marked ambiguous here, cross-group, after the per-group pass above.
+    identity_counts: dict[str, int] = {}
+    for record in records:
+        identity_counts[record.repo_identity] = identity_counts.get(record.repo_identity, 0) + 1
+    return [
+        RepoRecord(
+            repo_identity=record.repo_identity, common_dir=record.common_dir,
+            main_checkout=None, status="ambiguous", scan_root_id=record.scan_root_id,
+        )
+        if identity_counts[record.repo_identity] > 1
+        else record
+        for record in records
+    ]

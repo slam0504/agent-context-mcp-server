@@ -349,6 +349,12 @@ def _parse_local_config(data: Mapping[str, Any], policies: Mapping[str, SourceKi
         )
         if source_root_id in seen_source_root_ids:
             raise ConfigError(f"{context}.source_root_id: duplicate source_root_id {source_root_id!r}")
+        if ":" in source_root_id:
+            # F3: generated discovered-repo source_root_ids are always "<kind>:<identity>"
+            # (inventory.py: f"{kind}:{repo.repo_identity}") — a static id containing ":"
+            # could collide with one of those, so it is rejected outright here rather than
+            # risking a silent collision later at inventory time.
+            raise ConfigError(f"{context}.source_root_id: must not contain ':' (reserved for generated ids), got {source_root_id!r}")
         seen_source_root_ids.add(source_root_id)
         roots.append(
             SourceRoot(
@@ -393,6 +399,7 @@ def _parse_local_config(data: Mapping[str, Any], policies: Mapping[str, SourceKi
         )
 
     discovered_sources: list[DiscoveredSource] = []
+    seen_discovered_source_keys: set[tuple[str, str]] = set()
     for i, entry in enumerate(_optional_list(data.get("discovered_sources"), f"{source_name}: discovered_sources")):
         context = f"{source_name}: discovered_sources[{i}]"
         entry = _require_mapping(entry, context)
@@ -406,6 +413,13 @@ def _parse_local_config(data: Mapping[str, Any], policies: Mapping[str, SourceKi
         )
         if scan_root_id not in seen_scan_root_ids:
             raise ConfigError(f"{context}.scan_root_id: unknown scan_root_id {scan_root_id!r}")
+        # F3: a duplicate (kind, scan_root_id) pair is a config mistake (the exact same
+        # entry twice), not a legitimate "scan it from two angles" case — that's two
+        # DISTINCT scan_root_ids, which run_inventory() already dedupes by common_dir.
+        discovered_key = (kind, scan_root_id)
+        if discovered_key in seen_discovered_source_keys:
+            raise ConfigError(f"{context}: duplicate discovered_sources entry for kind {kind!r}, scan_root_id {scan_root_id!r}")
+        seen_discovered_source_keys.add(discovered_key)
         discovered_sources.append(DiscoveredSource(kind=kind, scan_root_id=scan_root_id))
 
     wake_raw = _optional_mapping(data.get("wake"), f"{source_name}: wake")

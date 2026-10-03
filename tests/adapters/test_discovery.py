@@ -107,6 +107,45 @@ def test_discover_no_remote_repo_identity_matches_repo_project_id_for_path(tmp_p
     assert str(repo.resolve()) not in discovery_result.project_id
 
 
+def test_discover_marks_both_clones_ambiguous_when_repo_identity_collides(tmp_path, gitutil):
+    # F3 (spec 3.3 「無法唯一判定時標成 ambiguous，不自行選擇」): two independent clones of
+    # the SAME remote are two distinct common_dir groups (each has its own .git), so each
+    # group's own single-checkout rule would call it "ok" — but both would then generate
+    # the identical source_root_id "<kind>:<repo_identity>", silently colliding. Neither
+    # clone is "the" main checkout; both must come out ambiguous.
+    clone_a = tmp_path / "clone-a"
+    clone_b = tmp_path / "clone-b"
+    gitutil.init_repo(clone_a)
+    gitutil.set_remote(clone_a, "https://github.com/acme/repo.git")
+    gitutil.init_repo(clone_b)
+    gitutil.set_remote(clone_b, "https://github.com/acme/repo.git")
+
+    records = discover_repos(_scan_root(tmp_path))
+
+    assert len(records) == 2
+    assert {r.common_dir for r in records} == {(clone_a / ".git").resolve(), (clone_b / ".git").resolve()}
+    assert all(r.status == "ambiguous" for r in records)
+    assert all(r.main_checkout is None for r in records)
+    assert all(r.repo_identity == "github.com/acme/repo" for r in records)
+
+
+def test_discover_does_not_mark_unrelated_repos_ambiguous(tmp_path, gitutil):
+    # Sanity check alongside the collision test above: two UNRELATED repos (different
+    # remotes) under the same scan root must each stay "ok" — the ambiguous-on-collision
+    # rule must key strictly on repo_identity, not fire for every multi-repo scan.
+    repo_a = tmp_path / "repo-a"
+    repo_b = tmp_path / "repo-b"
+    gitutil.init_repo(repo_a)
+    gitutil.set_remote(repo_a, "https://github.com/acme/repo-a.git")
+    gitutil.init_repo(repo_b)
+    gitutil.set_remote(repo_b, "https://github.com/acme/repo-b.git")
+
+    records = discover_repos(_scan_root(tmp_path))
+
+    assert len(records) == 2
+    assert all(r.status == "ok" for r in records)
+
+
 def test_discover_detects_when_scan_root_itself_is_a_repo(tmp_path, gitutil):
     gitutil.init_repo(tmp_path)
     records = discover_repos(_scan_root(tmp_path))

@@ -377,6 +377,38 @@ def test_discovered_sources_unknown_scan_root_id_raises(tmp_path):
         load_config(config_dir, local_path)
 
 
+def test_duplicate_discovered_source_same_kind_and_scan_root_id_raises(tmp_path):
+    # F3: a duplicate (kind, scan_root_id) pair in discovered_sources[] would otherwise
+    # just discover and inventory the same repos twice under the identical entry — a
+    # config mistake, not a legitimate "scan it from two angles" case (that's two distinct
+    # scan_root_ids, which dedupe by common_dir at inventory time instead).
+    policy = _minimal_policy(authority_ceiling="artifact", default_authority="artifact", default_scope="project", default_policy="manual-only")
+    local = _minimal_local(
+        tmp_path,
+        scan_roots=[{"scan_root_id": "pg", "path": str(tmp_path), "max_depth": 5, "exclude_dirs": [], "follow_symlinks": False}],
+        discovered_sources=[
+            {"kind": "superpowers_docs", "scan_root_id": "pg"},
+            {"kind": "superpowers_docs", "scan_root_id": "pg"},
+        ],
+    )
+    config_dir, local_path = _write_config(tmp_path, policies={"superpowers_docs": policy}, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_static_source_root_id_containing_colon_raises(tmp_path):
+    # F3: generated discovered-repo source_root_ids are always "<kind>:<identity>" — a
+    # static roots[].source_root_id containing ":" could collide with one of those, so it
+    # is rejected outright rather than risking a silent collision later.
+    local = _minimal_local(
+        tmp_path,
+        roots=[{"source_root_id": "approved_memory:weird", "kind": "claude_auto_memory", "path": str(tmp_path / "a"), "canonical": False, "required": True}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
 def test_override_relative_path_absolute_raises(tmp_path):
     local = _minimal_local(
         tmp_path,
