@@ -1,8 +1,11 @@
 """Claude Code project slug derivation (spec 2.1, 3.4). Forward-only, exact matching."""
 from __future__ import annotations
 
+import fcntl
+import os
 import re
 import stat
+import unicodedata
 from pathlib import Path
 
 _SLUG_INVALID_RE = re.compile(r"[^A-Za-z0-9-]")
@@ -33,8 +36,98 @@ def canonical_path(p: Path, *, strict: bool = False) -> Path:
     callers (ProjectResolver's public methods) into a fail-closed "unknown"/global-only
     result, instead of indexing or attributing a path whose true identity was never
     actually confirmed.
+
+    Wave 8 (Y1): after resolve(), every existing component is replaced by the name its
+    directory actually stores (_on_disk_spelling). On a case- or normalization-insensitive
+    filesystem (macOS APFS by default) resolve() keeps the caller's spelling, so `Repo` and
+    `repo` -- one directory -- used to give two "real paths", two slugs, two dir:/repo-local
+    hashes. Every identity built from a path (slugs, the slug index, dir:<hash>,
+    session_context ancestors, git toplevel/common-dir, git-error hashes) goes through this
+    function, so the same filesystem object always yields the same identity, whatever
+    spelling it was reached by.
     """
-    return p.resolve(strict=strict)
+    return _on_disk_spelling(p.resolve(strict=strict), strict=strict)
+
+
+_F_GETPATH = getattr(fcntl, "F_GETPATH", None)  # macOS: the kernel's own path for an open fd
+_MAXPATHLEN = 1024
+
+
+def _kernel_spelling(directory: Path, st: os.stat_result) -> Path | None:
+    """macOS fast path: the path the kernel records for an open directory fd -- symlinks
+    resolved and every component in its stored spelling -- accepted only if it names the
+    same (st_dev, st_ino) and is already symlink-free. One open() per call instead of one
+    listdir() per component (a temp directory can hold tens of thousands of entries).
+    None means "fall back to listing"."""
+    if _F_GETPATH is None:
+        return None
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        raw = fcntl.fcntl(fd, _F_GETPATH, bytes(_MAXPATHLEN))
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    kernel = Path(os.fsdecode(raw.split(b"\0", 1)[0]))
+    try:
+        kst = os.lstat(kernel)
+    except OSError:
+        return None
+    if (kst.st_dev, kst.st_ino) != (st.st_dev, st.st_ino) or os.path.realpath(kernel) != str(kernel):
+        return None
+    return kernel
+
+
+def _on_disk_spelling(path: Path, *, strict: bool) -> Path:
+    """`path` (already resolved, so no symlink components) with each existing component in
+    the spelling its directory actually stores for that (st_dev, st_ino). A directory gets
+    its kernel path on macOS (_kernel_spelling) when that is available and verifiable;
+    otherwise -- other platforms, an unopenable directory, or a non-directory last
+    component -- the parent is respelled first and the last component is matched against
+    the parent's listing. The given name is kept when it is listed exactly, so on a
+    case-sensitive filesystem nothing changes; a directory has exactly one entry in its
+    parent (no directory hard links), so the respelling is unique. From the first
+    component that does not exist onward the given spelling is kept (only reachable with
+    strict=False). A parent that cannot be listed (search-only permission) keeps the given
+    spelling of the child: existence was confirmed by resolve(), only its spelling cannot
+    be checked -- scans never produce such a variant, since they list directories to find
+    their children."""
+    if path.parent == path:
+        return path
+    try:
+        st = os.lstat(path)
+    except OSError:
+        if strict:
+            raise
+        return _on_disk_spelling(path.parent, strict=False) / path.name
+    if stat.S_ISDIR(st.st_mode):
+        kernel = _kernel_spelling(path, st)
+        if kernel is not None:
+            return kernel
+    parent = _on_disk_spelling(path.parent, strict=strict)
+    try:
+        names = os.listdir(parent)
+    except PermissionError:
+        return parent / path.name
+    except OSError:
+        if strict:
+            raise
+        return parent / path.name
+    if path.name in names:
+        return parent / path.name
+    folded = unicodedata.normalize("NFC", path.name).casefold()
+    likely = sorted(n for n in names if unicodedata.normalize("NFC", n).casefold() == folded)
+    for listed in likely + sorted(set(names) - set(likely)):
+        try:
+            candidate = os.lstat(parent / listed)
+        except OSError:
+            continue
+        if (candidate.st_dev, candidate.st_ino) == (st.st_dev, st.st_ino):
+            return parent / listed
+    return parent / path.name
 
 
 def claude_slug(path: Path) -> str:

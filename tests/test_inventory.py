@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -1268,3 +1269,99 @@ def test_source_root_ids_use_fixed_tags_and_there_is_one_row_per_repo(tmp_path, 
     assert sum(bool(re.fullmatch(r"superpowers_docs:repo:git-error:[0-9a-f]{16}", i)) for i in ids) == 1
     assert "superpowers_docs:scan-root-error:gone" in ids
     assert sorted(r.status for r in report.repos) == ["git_error", "ok", "ok"]
+
+
+# --- Wave 8 Y1: path spelling must not change identity ---
+
+def _second_spelling(tmp_path, real_dir):
+    """Another path to the same directory. On a case-insensitive filesystem (macOS APFS by
+    default) that is the swapped-case spelling; on a case-sensitive one, where a case
+    variant is simply a different (missing) directory, a symlink alias stands in, so the
+    same contract -- same filesystem identity, same identity -- is still exercised."""
+    variant = real_dir.with_name(real_dir.name.swapcase())
+    if variant.exists() and os.path.samefile(variant, real_dir):
+        return variant
+    link = tmp_path / "spelling-alias"
+    link.symlink_to(real_dir, target_is_directory=True)
+    return link
+
+
+def test_same_repo_entered_through_two_spellings_yields_one_identity_and_one_source(tmp_path, gitutil):
+    from agent_context.adapters.discovery import discover_repos
+    from agent_context.ownership.git import git_info
+    from agent_context.ownership.identity import identity_for_git_info
+
+    repo = tmp_path / "scan" / "Repo"
+    gitutil.init_repo(repo)
+    other = _second_spelling(tmp_path, repo)
+
+    first, second = git_info(repo), git_info(other)
+    assert (first.toplevel, first.common_dir, first.is_main_checkout) == (second.toplevel, second.common_dir, second.is_main_checkout)
+    assert first.is_main_checkout is True
+    assert identity_for_git_info(first) == identity_for_git_info(second)
+
+    roots = [
+        ScanRoot(scan_root_id="as-created", path=repo, max_depth=1, exclude_dirs=(), follow_symlinks=False),
+        ScanRoot(scan_root_id="other-spelling", path=other, max_depth=1, exclude_dirs=(), follow_symlinks=False),
+    ]
+    assert discover_repos(roots[0]) == [r.__class__(**{**r.__dict__, "scan_root_id": "as-created"}) for r in discover_repos(roots[1])]
+    report = run_inventory(_config(
+        tmp_path, scan_roots=roots,
+        discovered_sources=[DiscoveredSource(kind="superpowers_docs", scan_root_id=r.scan_root_id) for r in roots],
+    ))
+    assert [r.status for r in report.repos] == ["ok"]
+    assert len(report.sources) == 1 and report.sources[0].enumeration_error is None
+
+
+def test_non_git_directory_and_slugs_do_not_depend_on_path_spelling(tmp_path):
+    from agent_context.ownership.resolver import ProjectResolver, directory_project_id
+    from agent_context.ownership.slug import ancestor_slugs, canonical_path
+
+    plain = tmp_path / "Plain"
+    plain.mkdir()
+    other = _second_spelling(tmp_path, plain)
+
+    assert canonical_path(other, strict=True) == canonical_path(plain, strict=True)
+    assert directory_project_id(other) == directory_project_id(plain)
+    assert ancestor_slugs(other) == ancestor_slugs(plain)
+    resolver = ProjectResolver(Overrides(documents={}, claude_slug_aliases={}))
+    assert resolver.session_context(other).project_ids == resolver.session_context(plain).project_ids
+
+
+def test_moved_project_memories_old_slug_resolves_current_slug_conflicts_and_is_manual_only(tmp_path, gitutil, write_bytes_file):
+    # Spec 3.4 (wave 8 Y2) end to end, with the slug index run_inventory() builds itself:
+    # a memory under the OLD slug (path gone) resolves through its alias and keeps the
+    # kind's auto-hint; a memory under the CURRENT slug forward-matches the existing repo
+    # (repo-local:<hash>) while its alias says "asurada" -> conflict -> manual-only.
+    from agent_context.ownership.slug import claude_slug
+
+    playground = tmp_path / "playground"
+    current = playground / "project" / "asurada"
+    gitutil.init_repo(current)
+    old_slug = claude_slug(playground.resolve() / "asurada")
+    current_slug = claude_slug(current.resolve())
+    memories = tmp_path / "claude-projects"
+    write_bytes_file(memories / old_slug / "memory" / "old.md", b"---\nname: old\n---\nBody.\n")
+    write_bytes_file(memories / current_slug / "memory" / "now.md", b"---\nname: now\n---\nBody.\n")
+    policy = SourceKindPolicy(
+        source_kind="claude_auto_memory", authority_ceiling=Authority.AUTO_MEMORY, default_authority=Authority.AUTO_MEMORY,
+        default_scope=Scope.PROJECT, default_policy=RetrievalPolicy.AUTO_HINT,
+        include_globs=("*/memory/*.md",), exclude_globs=("*/memory/MEMORY.md",), status_map={},
+        max_file_bytes=1_000_000, chunked=False,
+    )
+    local = LocalConfig(
+        roots=(SourceRoot(source_root_id="claude-auto-memory", kind="claude_auto_memory", path=memories),),
+        scan_roots=(ScanRoot(scan_root_id="pg", path=playground, max_depth=3, exclude_dirs=(), follow_symlinks=False),),
+        discovered_sources=(), wake=WakeSettings(), state_dir=tmp_path / "state", db_path=tmp_path / "state" / "index.db",
+    )
+    config = AppConfig(
+        policies={"claude_auto_memory": policy},
+        overrides=Overrides(documents={}, claude_slug_aliases={old_slug: "asurada", current_slug: "asurada"}),
+        local=local,
+    )
+
+    report = run_inventory(config)
+
+    (source,) = report.sources
+    assert source.ownership_counts == {"resolved": 1, "conflict": 1}
+    assert source.effective_policy_counts == {"auto-hint": 1, "manual-only": 1}

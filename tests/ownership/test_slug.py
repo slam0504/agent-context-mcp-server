@@ -1,6 +1,8 @@
 from pathlib import Path
 
-from agent_context.ownership.slug import ancestor_slugs, claude_slug
+import pytest
+
+from agent_context.ownership.slug import ancestor_slugs, canonical_path, claude_slug
 
 
 def test_claude_slug_replaces_slashes_and_underscores():
@@ -286,3 +288,38 @@ def test_build_slug_index_groups_distinct_dirs_sharing_the_same_slug(tmp_path):
     shared_slug = claude_slug((tmp_path / "a_b").resolve())
     assert shared_slug == claude_slug((tmp_path / "a-b").resolve())
     assert set(index.dirs_by_slug[shared_slug]) == {(tmp_path / "a_b").resolve(), (tmp_path / "a-b").resolve()}
+
+
+# --- Wave 8 Y1: canonical_path returns the on-disk spelling ---
+
+@pytest.mark.parametrize("kernel_fast_path", [True, False])
+def test_canonical_path_respells_a_case_variant_to_the_stored_name(tmp_path, monkeypatch, kernel_fast_path):
+    # Both strategies are exercised: the macOS kernel-path fast path, and the portable
+    # listing fallback (used on other platforms, for unopenable directories and for files).
+    import os
+
+    from agent_context.ownership import slug as slug_module
+
+    if not kernel_fast_path:
+        monkeypatch.setattr(slug_module, "_F_GETPATH", None)
+    stored = tmp_path / "Outer" / "Inner"
+    stored.mkdir(parents=True)
+    note = stored / "Note.md"
+    note.write_text("x", encoding="utf-8")
+    variant = tmp_path / "oUTER" / "iNNER"
+    if not (variant.exists() and os.path.samefile(variant, stored)):
+        pytest.skip("case-sensitive filesystem: covered by the symlink-alias variant in tests/test_inventory.py")
+
+    assert canonical_path(variant, strict=True) == stored
+    assert canonical_path(variant / "nOTE.md", strict=True) == note
+    assert canonical_path(variant / "missing" / "deeper") == stored / "missing" / "deeper"
+    assert claude_slug(canonical_path(variant, strict=True)) == claude_slug(stored)
+
+
+def test_canonical_path_keeps_an_exact_spelling_and_resolves_symlinks(tmp_path):
+    real = tmp_path / "Real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    assert canonical_path(real, strict=True) == real
+    assert canonical_path(link, strict=True) == real

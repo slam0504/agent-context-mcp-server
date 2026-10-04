@@ -10,6 +10,7 @@ from typing import Literal
 from agent_context.config.models import ScanRoot
 from agent_context.ownership.git import GitInfo, git_info
 from agent_context.ownership.identity import RepoIdentityCollisionError, git_error_identity, identity_for_git_info
+from agent_context.ownership.slug import canonical_path
 
 
 @dataclass(frozen=True)
@@ -86,11 +87,12 @@ def observe_repos(scan_root: ScanRoot) -> list[RepoEvidence]:
         # safe.directory/dubious ownership, a corrupt repo, ...). Silently dropping it
         # would make it indistinguishable from "nothing here", and in Plan 2 a
         # disappearance from discovery must not be treated as a deletion. Wave 4 W2: keyed
-        # by the CANONICAL path, the same strict resolve git_info() applies to every other
-        # common_dir — otherwise one corrupt directory reached through two spellings (a scan
-        # root configured via a symlink, another via the real path) became two "different"
-        # repos. An OSError here propagates, per the whole-source-failure contract.
-        evidence.append(RepoEvidence(scan_root.scan_root_id, path.resolve(strict=True), None))
+        # by canonical_path(), the same canonicalizer git_info() applies to every other
+        # common_dir — otherwise one corrupt directory reached through two spellings (a
+        # symlink vs the real path, or a different letter case on a case-insensitive
+        # filesystem) became two "different" repos. An OSError here propagates, per the
+        # whole-source-failure contract.
+        evidence.append(RepoEvidence(scan_root.scan_root_id, canonical_path(path, strict=True), None))
 
     def _has_git_marker(path: Path) -> bool:
         # .stat() (follows symlinks, matching the old .exists()'s semantics) rather than

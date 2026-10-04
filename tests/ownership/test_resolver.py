@@ -520,17 +520,23 @@ def test_session_context_alias_lookup_does_not_perform_a_further_filesystem_reso
     slug = claude_slug(canonical)
     resolver = ProjectResolver(_overrides(claude_slug_aliases={slug: "alias-project"}))
 
-    real_lstat = os.lstat
+    # Counted at the canonicalization boundary (canonical_path), not per os.lstat: since
+    # wave 8 one canonicalization itself stats a path more than once (resolve, then the
+    # on-disk spelling check), so raw lstat counts no longer measure "how many times was
+    # this path resolved".
+    from agent_context.ownership import resolver as resolver_module
+
+    real_canonical_path = resolver_module.canonical_path
     hits = {"count": 0}
 
-    def _counting_lstat(path, *args, **kwargs):
-        if os.fspath(path) == str(canonical):
+    def _counting_canonical_path(path, *args, **kwargs):
+        if os.fspath(path) in (str(canonical), str(cwd_raw)):
             hits["count"] += 1
             if hits["count"] >= 3:
                 raise PermissionError("simulated permission error on the 3rd touch")
-        return real_lstat(path, *args, **kwargs)
+        return real_canonical_path(path, *args, **kwargs)
 
-    monkeypatch.setattr(os, "lstat", _counting_lstat)
+    monkeypatch.setattr(resolver_module, "canonical_path", _counting_canonical_path)
     context = resolver.session_context(cwd_raw)
 
     assert hits["count"] <= 2
@@ -610,28 +616,37 @@ def test_project_id_is_identical_from_git_info_and_from_the_discovered_repo_iden
 
 # --- Wave 7 (spec v3.3) ---
 
-def test_slug_alias_target_and_repo_local_id_stay_two_separate_project_scopes(tmp_path, gitutil):
-    # C3 limitation: a claude_project_slug alias never rewrites a repo's project_id. The
-    # session sees both ids, but they are two scopes, not one merged project.
-    repo = tmp_path / "playground" / "asurada"
-    gitutil.init_repo(repo)
-    slug = claude_slug(repo.resolve())
-    resolver = ProjectResolver(Overrides(documents={}, claude_slug_aliases={slug: "asurada"}))
+def test_old_and_current_slug_aliases_with_the_production_slug_index(tmp_path, gitutil):
+    # Spec 3.4 (v3.3, wave 8 Y2). The project moved from playground/asurada (old path, no
+    # longer on disk) to playground/project/asurada (current path, a Git repo); both slugs
+    # are aliased to "asurada". The slug index is the REAL one run_inventory() builds from
+    # the scan roots -- a resolver without an index only ever sees the alias claim and so
+    # hides the conflict below.
+    from agent_context.config.models import ScanRoot
+    from agent_context.ownership.slug import build_slug_index
 
-    repo_id = resolver.for_path(repo).project_id
-    memory_id = resolver.for_claude_slug(slug).project_id
-    context = resolver.session_context(repo)
+    playground = tmp_path / "playground"
+    current = playground / "project" / "asurada"
+    gitutil.init_repo(current)
+    old_slug = claude_slug(playground.resolve() / "asurada")
+    current_slug = claude_slug(current.resolve())
+    assert old_slug != current_slug
+    index = build_slug_index([ScanRoot(scan_root_id="pg", path=playground, max_depth=3, exclude_dirs=(), follow_symlinks=False)])
+    resolver = ProjectResolver(_overrides(claude_slug_aliases={old_slug: "asurada", current_slug: "asurada"}), slug_index=index)
+    repo_id = resolver.for_path(current).project_id
 
+    old = resolver.for_claude_slug(old_slug)
+    assert (old.status, old.project_id) == ("resolved", "asurada")
+
+    now = resolver.for_claude_slug(current_slug)
+    assert (now.status, now.project_id) == ("conflict", None)
+    assert {(c.rule, c.project_id) for c in now.claims} == {("claude_slug_alias", "asurada"), ("claude_slug_forward_match", repo_id)}
+
+    context = resolver.session_context(current)
+    assert context.trusted is True
     assert repo_id.startswith("repo-local:")
-    assert memory_id == "asurada"
     assert {repo_id, "asurada"} <= context.project_ids
-    documents = {"repo-doc": repo_id, "memory-doc": memory_id}
-
-    def query(project_id):
-        return sorted(doc for doc, owner in documents.items() if owner == project_id)
-
-    assert query("asurada") == ["memory-doc"]
-    assert query(repo_id) == ["repo-doc"]
+    assert repo_id != "asurada"
 
 
 def test_claude_slug_alias_change_changes_the_ownership_resolver_fingerprint():
