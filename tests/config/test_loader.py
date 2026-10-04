@@ -639,6 +639,53 @@ def test_claude_project_slug_aliases_bare_string_raises(tmp_path):
         load_config(config_dir, local_path)
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "repo-local:bad",
+        "repo-local:ABCDEF0123456789",
+        "git-error:0123456789abcdef",
+        "dir:",
+    ],
+    ids=["empty", "repo-local-bad-hex", "repo-local-uppercase-hex", "git-error-tag", "dir-empty-payload"],
+)
+def test_claude_project_slug_alias_value_rejects_invalid_forms(tmp_path, value):
+    overrides = {"documents": {}, "project_aliases": {"claude_project_slug": {"some-slug": value}}}
+    config_dir, local_path = _write_config(tmp_path, overrides=overrides)
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(config_dir, local_path)
+    assert "project_aliases.claude_project_slug[some-slug]" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["repo-local:0123456789abcdef", "dir:0123456789abcdef", "asurada"],
+    ids=["canonical-repo-local", "canonical-dir", "custom-untagged-name"],
+)
+def test_claude_project_slug_alias_value_accepts_valid_forms(tmp_path, value):
+    overrides = {"documents": {}, "project_aliases": {"claude_project_slug": {"some-slug": value}}}
+    config_dir, local_path = _write_config(tmp_path, overrides=overrides)
+    config = load_config(config_dir, local_path)
+    assert config.overrides.claude_slug_aliases["some-slug"] == value
+
+
+def test_documents_override_rejects_generated_discovered_source_root_id(tmp_path):
+    # B: a documents override must name a STATIC root declared in roots[] -- a generated
+    # "{kind}:repo:{identity}" id (discovery.repo_source_root_id()'s format) is never one of
+    # those, so this must hit the existing "unknown source_root_id" ConfigError.
+    overrides = {
+        "documents": {
+            "superpowers_docs:repo:repo-local:0123456789abcdef": {"a.md": {"authority": "approved"}}
+        },
+        "project_aliases": {"claude_project_slug": {}},
+    }
+    config_dir, local_path = _write_config(tmp_path, overrides=overrides)
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(config_dir, local_path)
+    assert "unknown source_root_id" in str(excinfo.value)
+
+
 @pytest.mark.parametrize("value", [{}, {"repo-local:0123456789abcdef": "acme"}, "not-a-mapping"])
 def test_project_aliases_repo_identity_namespace_no_longer_exists(tmp_path, value):
     # Spec v3.3: repo identity is local and never aliased, so project_aliases accepts only
