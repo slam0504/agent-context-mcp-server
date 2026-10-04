@@ -1,0 +1,128 @@
+approved_memory:
+  authority_ceiling: approved
+  default_authority: approved
+  default_scope: global
+  default_policy: auto-body
+  include_globs:
+    - "*.md"
+  exclude_globs: []
+  max_file_bytes: 1048576
+  chunked: false
+  status_map:
+    approved:
+      review_state: approved
+      lifecycle: null
+    review:
+      review_state: review
+      lifecycle: null
+    rejected:
+      review_state: rejected
+      lifecycle: null
+    active:
+      review_state: null
+      lifecycle: active
+    superseded:
+      review_state: null
+      lifecycle: superseded
+    deprecated:
+      review_state: null
+      lifecycle: superseded
+
+review_memory:
+  authority_ceiling: unknown
+  default_authority: unknown
+  default_scope: global
+  default_policy: manual-only
+  include_globs:
+    - "*.md"
+  exclude_globs: []
+  max_file_bytes: 1048576
+  chunked: false
+  status_map:
+    approved:
+      review_state: approved
+      lifecycle: null
+    review:
+      review_state: review
+      lifecycle: null
+    rejected:
+      review_state: rejected
+      lifecycle: null
+
+claude_auto_memory:
+  authority_ceiling: auto-memory
+  default_authority: auto-memory
+  default_scope: project
+  default_policy: auto-hint
+  include_globs:
+    - "*/memory/*.md"
+  exclude_globs:
+    - "*/memory/MEMORY.md"
+  max_file_bytes: 1048576
+  chunked: false
+  status_map:
+    approved:
+      review_state: approved
+      lifecycle: null
+    active:
+      review_state: null
+      lifecycle: active
+    superseded:
+      review_state: null
+      lifecycle: superseded
+    deprecated:
+      review_state: null
+      lifecycle: superseded
+
+superpowers_docs:
+  authority_ceiling: artifact
+  default_authority: artifact
+  default_scope: project
+  default_policy: manual-only
+  include_globs:
+    - "docs/superpowers/plans/*.md"
+    - "docs/superpowers/specs/*.md"
+  exclude_globs: []
+  max_file_bytes: 1048576
+  chunked: false
+  status_map: {}
+
+remember_notes:
+  authority_ceiling: artifact
+  default_authority: artifact
+  default_scope: project
+  default_policy: manual-only
+  include_globs:
+    - ".remember/now.md"
+    - ".remember/recent.md"
+    - ".remember/archive*.md"
+    - ".remember/today-*.md"
+    - ".remember/core-memories.md"
+  exclude_globs: []
+  max_file_bytes: 1048576
+  chunked: false
+  status_map: {}
+
+codex_rollout_summaries:
+  authority_ceiling: artifact
+  default_authority: artifact
+  default_scope: project
+  default_policy: manual-only
+  include_globs:
+    - "*.md"
+  exclude_globs: []
+  max_file_bytes: 1048576
+  chunked: false
+  status_map: {}
+
+codex_raw_memories:
+  authority_ceiling: unknown
+  default_authority: unknown
+  default_scope: global
+  default_policy: manual-only
+  include_globs:
+    - "*"
+  exclude_globs: []
+  max_file_bytes: 4194304
+  chunked: true
+  status_map: {}
