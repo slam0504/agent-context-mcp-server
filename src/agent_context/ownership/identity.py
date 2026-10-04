@@ -31,7 +31,32 @@ from agent_context.ownership.git import GitInfo
 
 LOCAL_TAG: Literal["repo-local"] = "repo-local"
 GIT_ERROR_TAG: Literal["git-error"] = "git-error"
+# "dir:<16 lowercase hex>" (ownership/resolver.py's directory_project_id()) is the third
+# reserved tag: a non-git directory's fallback identity. It is not a *repo* identity (no
+# ParsedRepoIdentity/parse_repo_identity support for it -- those stay repo-local/git-error
+# only), but it shares the exact same tag:<16 lowercase hex> shape, so config-time callers
+# that must recognize any reserved tag (config/loader.py's alias value validation) use
+# reserved_tag_of()/_HASH_RE below rather than duplicating this format rule.
+DIR_TAG: Literal["dir"] = "dir"
+RESERVED_PROJECT_ID_TAGS = frozenset({LOCAL_TAG, GIT_ERROR_TAG, DIR_TAG})
 _HASH_RE = re.compile(r"[0-9a-f]{16}")
+
+
+def reserved_tag_of(value: str) -> str | None:
+    """The reserved tag `value` uses (one of RESERVED_PROJECT_ID_TAGS), or None if `value`
+    is an untagged custom id. Centralizes tag recognition so callers outside this module
+    (e.g. config/loader.py's project_aliases value validation) never hardcode the tag set."""
+    tag, sep, _ = value.partition(":")
+    if sep and tag in RESERVED_PROJECT_ID_TAGS:
+        return tag
+    return None
+
+
+def is_canonical_hash_payload(payload: str) -> bool:
+    """Whether `payload` is the canonical 16-lowercase-hex form every reserved tag's
+    payload must take. Shares _HASH_RE with parse_repo_identity() so the hash format rule
+    lives in exactly one place."""
+    return bool(_HASH_RE.fullmatch(payload))
 
 
 class InvalidRepoIdentity(ValueError):

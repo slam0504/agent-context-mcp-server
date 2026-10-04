@@ -21,6 +21,7 @@ from agent_context.config.models import (
     WakeSettings,
 )
 from agent_context.metadata.enums import AUTHORITY_TRUST, Authority, Lifecycle, RetrievalPolicy, Scope
+from agent_context.ownership.identity import GIT_ERROR_TAG, is_canonical_hash_payload, reserved_tag_of
 
 
 class ConfigError(Exception):
@@ -384,10 +385,36 @@ def _parse_overrides(data: Mapping[str, Any]) -> Overrides:
     claude_slug_aliases = _optional_string_mapping(
         aliases_raw.get("claude_project_slug"), "metadata-overrides.yaml: project_aliases.claude_project_slug"
     )
+    for slug, alias_value in claude_slug_aliases.items():
+        _validate_claude_slug_alias_value(
+            alias_value, f"metadata-overrides.yaml: project_aliases.claude_project_slug[{slug}]"
+        )
     return Overrides(
         documents=documents,
         claude_slug_aliases=dict(claude_slug_aliases),
     )
+
+
+def _validate_claude_slug_alias_value(value: str, context: str) -> None:
+    # codex-reviewer decision (mailroom msg 925, spec 3.4 point 5): an alias value must be a
+    # non-empty string; a custom (untagged) project id like "asurada" is always allowed, but
+    # a value that USES a reserved project-id tag (ownership/identity.reserved_tag_of) must
+    # be exactly that tag's canonical form -- "repo-local:<16 lowercase hex>" or
+    # "dir:<16 lowercase hex>" -- or it is a typo that would otherwise silently create a
+    # bogus project id. "git-error:" is always rejected here even when its hash is
+    # well-formed: a git-error identity names a directory git rejected, not a repo, and
+    # ownership/identity.py's own docstring says it is never aliased.
+    if not value:
+        raise ConfigError(f"{context}: must be a non-empty string, got {value!r}")
+    tag = reserved_tag_of(value)
+    if tag is None:
+        return
+    _, _, payload = value.partition(":")
+    if tag == GIT_ERROR_TAG or not is_canonical_hash_payload(payload):
+        raise ConfigError(
+            f"{context}: reserved tag {tag!r} value must be canonical "
+            f"'repo-local:<16 lowercase hex>' or 'dir:<16 lowercase hex>', got {value!r}"
+        )
 
 
 def _validate_overrides(overrides: Overrides, policies: Mapping[str, SourceKindPolicy], roots: Sequence[SourceRoot]) -> None:
