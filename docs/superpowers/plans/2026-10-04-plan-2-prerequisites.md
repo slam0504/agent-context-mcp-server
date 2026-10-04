@@ -1,6 +1,6 @@
 # Plan 2 前置事項
 
-- 日期：2026-10-04（依 spec v3.3 更新）
+- 日期：2026-10-04（依 spec v3.4 更新）
 - 來源：Plan 1（`feat/plan1-core-metadata`）最終複審（codex-reviewer）與 Plan 1 執行紀錄中標記為 Plan 2 處理的項目
 - 用途：撰寫 Plan 2 實作計畫前必須先處理或先決定的事項；每項都附驗收條件
 
@@ -76,18 +76,17 @@
 
 ### 已決定的契約
 
-1. `index --paths`（spec 6.2，PostToolUse 路徑）的 outer 300ms deadline 不被取代：逾時一律 `deferred`、不執行 incremental transaction；Plan 2 驗收必須包含對這個逾時行為本身的驗證，不只驗證「夠快」的情況。
-2. `index --paths` 的效能驗收門檻：分「有內容變更」與「無內容變更」兩種情境，各跑至少 100 次，量 p95；目標 p95 ≤ 250ms——這是在 300ms 的 outer deadline 之內留的餘裕，不是取代或放寬那個 300ms 上限。
-3. `reconcile` 的效能驗收方法：分「無變更」、「小變更」、「首次建置」三種情境先量出 baseline，再依 baseline 訂回歸預算（regression budget）；不先訂死一個數字。
-4. 任何快取（若最終採用）只能是 invocation-local（同一次呼叫內有效，呼叫結束即丟棄），不得是持久化（跨程序／跨執行）快取；且必須保留 canonical identity 的正確性、fail-closed 行為（spec 3.3：無法驗證就不產生受信任身分）與路徑改變偵測這三項不變式，並補上等價性（快取結果與未快取結果一致）與失效（路徑或內容改變後快取正確失效）的測試。
+1. `index --paths` 的效能量測方法：分「有內容變更」與「無內容變更」兩種情境，各跑至少 100 次，記錄 p50／p95（spec 8.6）。spec 目前**沒有**為 `index --paths` 訂定時間門檻或 deadline；300 ms 預算只屬於 spec 7.6 的 `UserPromptSubmit` 注入流程。若要替 `index --paths` 訂門檻（例如 p95 ≤ 250 ms 或逾時即 `deferred`），必須先取得 owner 明確決定，並同步更新 spec 6.2 與修訂紀錄。
+2. `reconcile` 的效能驗收方法：分「無變更」、「小變更」、「首次建置」三種情境先量出 baseline，再依 baseline 訂回歸預算（regression budget）；不先訂死一個數字。
+3. 任何快取（若最終採用）只能是 invocation-local（同一次呼叫內有效，呼叫結束即丟棄），不得是持久化（跨程序／跨執行）快取；且必須保留 canonical identity 的正確性、fail-closed 行為（spec 3.3：無法驗證就不產生受信任身分）與路徑改變偵測這三項不變式，並補上等價性（快取結果與未快取結果一致）與失效（路徑或內容改變後快取正確失效）的測試。
 
 ### 待量測假設
 
-- 上述第 2 點「`index --paths` p95 ≤ 250ms」的實際數字——尚未依 100 次以上的規模執行，是 Plan 2 待完成項目。
-- 上述第 3 點「`reconcile` 三種情境的 baseline」——尚未量測，目前完全沒有數字。
+- 上述第 1 點 `index --paths` 有／無變更各 100 次以上的 p50／p95——尚未量測，是 Plan 2 待完成項目；是否需要門檻待 owner 決定。
+- 上述第 2 點「`reconcile` 三種情境的 baseline」——尚未量測，目前完全沒有數字。
 - 2026-10-04 的單次 cProfile 量測顯示 `canonical_path`／`git_info`／`build_slug_index` 累計耗時較高，但那是混合了「首次建置、131 個 source」的整體情境，還不能確認這幾個函式是否就是 `index --paths` 或 `reconcile`（各自、分情境）實際的瓶頸；要等上面兩項基準建立後才能判斷。
 
 ### 量測未達門檻後才採用的最佳化
 
 - 只有在「待量測假設」的基準建立、且 `index --paths` 或 `reconcile` 實際未達門檻／超出回歸預算，**並經 profiling 確認**瓶頸是重複的 `git_info`／`canonical_path` 呼叫時，才能為那個路徑實作 invocation-local 快取；不得在量測之前預先加入。
-- 實作時必須滿足「已決定的契約」第 4 點的三項不變式與測試要求，不能為了效能放寬 canonical identity 或 fail-closed 的保證。
+- 實作時必須滿足「已決定的契約」第 3 點的三項不變式與測試要求，不能為了效能放寬 canonical identity 或 fail-closed 的保證。
