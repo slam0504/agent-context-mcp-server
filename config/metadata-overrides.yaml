@@ -1,13 +1,16 @@
 documents: {}
 
 project_aliases:
-  # These aliases only map Claude auto-memory slugs to the project id "asurada"; they never
-  # rewrite a Git repo's project id (always "repo-local:<hash of its git-common-dir>").
-  # - An OLD slug whose directory no longer exists resolves through its alias to "asurada".
-  # - A session in the current path has both "asurada" (if the current slug is aliased) and
-  #   the repo's "repo-local:<hash>" in scope, as two separate project ids.
-  # - If a memory slug still forward-matches an existing repo and its alias target differs,
-  #   ownership is a conflict and the memory is manual-only (spec 3.4).
+  # Claude auto-memory slug aliases. Slugs and repo-local ids are machine-specific
+  # (they encode this machine's absolute paths), so these entries only apply here.
+  # Use them ONLY for OLD slugs whose directory no longer exists (moved projects):
+  # point the old slug at the current repo's project id ("repo-local:<hash of its
+  # git-common-dir>", printed by `agent-context inventory`), so old memories join the
+  # current project. Do NOT alias a slug that still forward-matches an existing
+  # directory to a different id: alias and forward match then disagree, ownership is
+  # a conflict and those memories become manual-only (spec 3.4).
   claude_project_slug:
-    "-Users-eason-tseng-playground-asurada": asurada
-    "-Users-eason-tseng-playground-project-asurada": asurada
+    # asurada moved from playground/asurada to playground/project/asurada.
+    "-Users-eason-tseng-playground-asurada": "repo-local:9c6db004dac04c9f"
+    # game-management-platform moved from playground/ to playground/project/.
+    "-Users-eason-tseng-playground-game-management-platform": "repo-local:182be06604baf27c"

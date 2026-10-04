@@ -64,11 +64,14 @@ def test_shipped_source_policies_defines_all_seven_kinds():
     }
 
 
-def test_shipped_metadata_overrides_has_asurada_alias_example():
+def test_shipped_metadata_overrides_aliases_only_old_moved_slugs():
     data = yaml.safe_load((CONFIG_DIR / "metadata-overrides.yaml").read_text(encoding="utf-8"))
     aliases = data["project_aliases"]["claude_project_slug"]
-    assert aliases["-Users-eason-tseng-playground-asurada"] == "asurada"
-    assert aliases["-Users-eason-tseng-playground-project-asurada"] == "asurada"
+    # Old slugs of moved projects point at the current repo's repo-local id.
+    assert aliases["-Users-eason-tseng-playground-asurada"].startswith("repo-local:")
+    assert aliases["-Users-eason-tseng-playground-game-management-platform"].startswith("repo-local:")
+    # A slug that still forward-matches an existing repo must not be aliased (it would conflict).
+    assert "-Users-eason-tseng-playground-project-asurada" not in aliases
 
 
 def test_shipped_config_loads_with_a_minimal_local_config(tmp_path):
