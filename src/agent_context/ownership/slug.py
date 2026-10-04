@@ -1,6 +1,7 @@
 """Claude Code project slug derivation (spec 2.1, 3.4). Forward-only, exact matching."""
 from __future__ import annotations
 
+import errno
 import fcntl
 import os
 import re
@@ -44,13 +45,30 @@ def canonical_path(p: Path, *, strict: bool = False) -> Path:
     hashes. Every identity built from a path (slugs, the slug index, dir:<hash>,
     session_context ancestors, git toplevel/common-dir, git-error hashes) goes through this
     function, so the same filesystem object always yields the same identity, whatever
-    spelling it was reached by.
+    spelling it was reached by. With strict=True a spelling that cannot be proven raises
+    UnverifiableSpellingError (wave 9 Z1); only strict=False (ancestor_slugs) is best
+    effort.
     """
     return _on_disk_spelling(p.resolve(strict=strict), strict=strict)
 
 
 _F_GETPATH = getattr(fcntl, "F_GETPATH", None)  # macOS: the kernel's own path for an open fd
 _MAXPATHLEN = 1024
+
+
+class UnverifiableSpellingError(PermissionError):
+    """Strict canonicalization could not prove the stored spelling of a path component (no
+    kernel path, and the parent directory cannot be listed). A PermissionError subclass, so
+    every identity boundary that already fails closed on OSError (for_path, for_claude_slug,
+    session_context, the slug index, discovery) treats it the same way: no trusted identity
+    is produced from an unverified spelling (wave 9 Z1)."""
+
+
+# Open a directory for F_GETPATH: O_SEARCH needs only search (x) permission, so it also
+# works on a search-only (mode 0100) directory where O_RDONLY is denied.
+_DIRECTORY_OPEN_FLAGS = tuple(
+    flags for flags in (getattr(os, "O_SEARCH", None), os.O_RDONLY | os.O_NONBLOCK) if flags is not None
+)
 
 
 def _kernel_spelling(directory: Path, st: os.stat_result) -> Path | None:
@@ -61,40 +79,44 @@ def _kernel_spelling(directory: Path, st: os.stat_result) -> Path | None:
     None means "fall back to listing"."""
     if _F_GETPATH is None:
         return None
-    try:
-        fd = os.open(directory, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
-    except OSError:
-        return None
-    try:
-        raw = fcntl.fcntl(fd, _F_GETPATH, bytes(_MAXPATHLEN))
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
-    kernel = Path(os.fsdecode(raw.split(b"\0", 1)[0]))
-    try:
-        kst = os.lstat(kernel)
-    except OSError:
-        return None
-    if (kst.st_dev, kst.st_ino) != (st.st_dev, st.st_ino) or os.path.realpath(kernel) != str(kernel):
-        return None
-    return kernel
+    for flags in _DIRECTORY_OPEN_FLAGS:
+        try:
+            fd = os.open(directory, flags | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            raw = fcntl.fcntl(fd, _F_GETPATH, bytes(_MAXPATHLEN))
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+        kernel = Path(os.fsdecode(raw.split(b"\0", 1)[0]))
+        try:
+            kst = os.lstat(kernel)
+        except OSError:
+            return None
+        if (kst.st_dev, kst.st_ino) != (st.st_dev, st.st_ino) or os.path.realpath(kernel) != str(kernel):
+            return None
+        return kernel
+    return None
 
 
 def _on_disk_spelling(path: Path, *, strict: bool) -> Path:
     """`path` (already resolved, so no symlink components) with each existing component in
     the spelling its directory actually stores for that (st_dev, st_ino). A directory gets
-    its kernel path on macOS (_kernel_spelling) when that is available and verifiable;
-    otherwise -- other platforms, an unopenable directory, or a non-directory last
-    component -- the parent is respelled first and the last component is matched against
-    the parent's listing. The given name is kept when it is listed exactly, so on a
-    case-sensitive filesystem nothing changes; a directory has exactly one entry in its
-    parent (no directory hard links), so the respelling is unique. From the first
-    component that does not exist onward the given spelling is kept (only reachable with
-    strict=False). A parent that cannot be listed (search-only permission) keeps the given
-    spelling of the child: existence was confirmed by resolve(), only its spelling cannot
-    be checked -- scans never produce such a variant, since they list directories to find
-    their children."""
+    its kernel path on macOS (_kernel_spelling, opened with O_SEARCH so search-only
+    directories work too) when that is available and verifiable; otherwise -- other
+    platforms, an unopenable directory, or a non-directory last component -- the parent is
+    respelled first and the last component is matched against the parent's listing. The
+    given name is kept when it is listed exactly, so on a case-sensitive filesystem
+    nothing changes; a directory has exactly one entry in its parent (no directory hard
+    links), so the respelling is unique.
+
+    strict=True (every identity-bearing caller) never returns a spelling it could not
+    prove: a missing component re-raises its OSError, and a parent that cannot be listed
+    or that lists no entry for this (st_dev, st_ino) raises UnverifiableSpellingError.
+    strict=False (ancestor_slugs, which only derives slug strings) is best effort: from
+    the first component it cannot verify onward it keeps the given spelling."""
     if path.parent == path:
         return path
     try:
@@ -110,11 +132,11 @@ def _on_disk_spelling(path: Path, *, strict: bool) -> Path:
     parent = _on_disk_spelling(path.parent, strict=strict)
     try:
         names = os.listdir(parent)
-    except PermissionError:
-        return parent / path.name
-    except OSError:
+    except OSError as exc:
         if strict:
-            raise
+            raise UnverifiableSpellingError(
+                exc.errno, f"cannot verify the stored spelling of {path.name!r}: {exc.strerror}", str(parent)
+            ) from exc
         return parent / path.name
     if path.name in names:
         return parent / path.name
@@ -127,6 +149,10 @@ def _on_disk_spelling(path: Path, *, strict: bool) -> Path:
             continue
         if (candidate.st_dev, candidate.st_ino) == (st.st_dev, st.st_ino):
             return parent / listed
+    if strict:
+        raise UnverifiableSpellingError(
+            errno.ENOENT, f"no entry in the parent listing matches {path.name!r}", str(parent)
+        )
     return parent / path.name
 
 

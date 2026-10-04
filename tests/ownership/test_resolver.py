@@ -660,3 +660,77 @@ def test_claude_slug_alias_change_changes_the_ownership_resolver_fingerprint():
     assert fingerprint({"-b": "other", "-a": "asurada"}) == first
     assert len({none, first, fingerprint({"-a": "asurada"}), fingerprint({"-a": "asurada", "-b": "changed"})}) == 4
     assert ProjectResolver(Overrides(documents={}, claude_slug_aliases={"-a": "asurada", "-b": "other"})).fingerprint == first
+
+
+# --- Wave 9 Z1: an unverifiable spelling never becomes a trusted identity ---
+
+def _search_only_case_variant(tmp_path):
+    """Outer/Plain plus a second path to it: the swapped-case spelling on a
+    case-insensitive filesystem, a symlinked parent on a case-sensitive one."""
+    outer = tmp_path / "Outer"
+    plain = outer / "Plain"
+    plain.mkdir(parents=True)
+    variant = tmp_path / "oUTER" / "pLAIN"
+    if not variant.exists():
+        (tmp_path / "outer-alias").symlink_to(outer, target_is_directory=True)
+        variant = tmp_path / "outer-alias" / "Plain"
+    return outer, plain, variant
+
+
+def test_search_only_directories_never_yield_two_different_trusted_identities(tmp_path):
+    outer, plain, variant = _search_only_case_variant(tmp_path)
+    resolver = ProjectResolver(_overrides())
+    outer.chmod(0o100)
+    plain.chmod(0o100)
+    try:
+        stored = resolver.session_context(plain)
+        other = resolver.session_context(variant)
+        stored_path = resolver.for_path(plain)
+        other_path = resolver.for_path(variant)
+    finally:
+        plain.chmod(0o755)
+        outer.chmod(0o755)
+
+    import os
+
+    from agent_context.ownership import slug as slug_module
+
+    if slug_module._F_GETPATH is not None and hasattr(os, "O_SEARCH"):
+        # macOS: O_SEARCH + F_GETPATH proves the stored spelling even without read access.
+        assert stored.trusted and other.trusted
+        assert stored_path.status == other_path.status == "resolved"
+    if stored.trusted and other.trusted:
+        assert stored.project_ids == other.project_ids
+    if stored_path.status == other_path.status == "resolved":
+        assert stored_path.project_id == other_path.project_id
+
+
+def test_strict_canonicalization_fails_closed_when_the_spelling_cannot_be_proven(tmp_path, monkeypatch):
+    # Kernel fast path disabled and the parent not listable: the stored spelling cannot be
+    # proven, so strict canonicalization raises (never returns the caller's spelling) and
+    # every identity boundary fails closed.
+    import pytest as _pytest
+
+    from agent_context.ownership import slug as slug_module
+    from agent_context.ownership.slug import ancestor_slugs, canonical_path
+
+    outer, plain, variant = _search_only_case_variant(tmp_path)
+    resolver = ProjectResolver(_overrides())
+    monkeypatch.setattr(slug_module, "_F_GETPATH", None)
+    outer.chmod(0o100)
+    plain.chmod(0o100)
+    try:
+        for path in (plain, variant):
+            with _pytest.raises(OSError):
+                canonical_path(path, strict=True)
+            with _pytest.raises(OSError):
+                directory_project_id(path)
+            context = resolver.session_context(path)
+            assert (context.trusted, context.project_ids) == (False, frozenset())
+            result = resolver.for_path(path)
+            assert result.status == "unknown"
+            assert [c.rule for c in result.claims] == ["resolution_error"]
+            assert ancestor_slugs(path)  # best-effort string derivation still works
+    finally:
+        plain.chmod(0o755)
+        outer.chmod(0o755)
