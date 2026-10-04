@@ -1,6 +1,6 @@
 # Plan 2 前置事項
 
-- 日期：2026-10-04
+- 日期：2026-10-04（依 spec v3.3 更新）
 - 來源：Plan 1（`feat/plan1-core-metadata`）最終複審（codex-reviewer）與 Plan 1 執行紀錄中標記為 Plan 2 處理的項目
 - 用途：撰寫 Plan 2 實作計畫前必須先處理或先決定的事項；每項都附驗收條件
 
@@ -19,13 +19,13 @@
 - 測試：主要 checkout 只被 `z-main` 看到、worktree 只被 `a-worktree` 看到時，結果的 `scan_root_id` 為 `z-main`。
 - 同一組 evidence 調換輸入順序或互換 scan root 名稱時，選出的 scan root 仍然一致，而且一定是觀察到主要 checkout 的那一個。
 
-## 2. alias 值與系統產生的 project_id 相同時的處理（待產品決定）
+## 2. `claude_project_slug` alias 值與系統產生的 project_id 相同時的處理（待產品決定）
 
-**現況**：`project_aliases` 的值由使用者自訂，沒有 tag。值剛好等於系統產生的 `project_id`（例如 `repo:github.com/acme/repo` 或 `repo-local:<hash>`）時，會刻意或意外地把兩個專案合併成同一個 `project_id`。
+**現況**：spec v3.3 起 `project_aliases` 只有 `claude_project_slug`，repo 不設定 alias。slug alias 的值由使用者自訂，沒有 tag。值剛好等於系統產生的 `project_id`（`repo-local:<hash>` 或 `dir:<hash>`）時，會刻意或意外地讓 auto memory 歸入某個 repo 或目錄的範圍，打破 spec 3.4「slug alias 不改寫 repo `project_id`、兩個範圍互相獨立」的前提。
 
 **待決定**：要禁止（設定驗證直接失敗）、只發出警告，還是維持現狀並寫進文件。
 
-**在決定之前**：不得改變 alias 的語意。
+**在決定之前**：不得改變 `claude_project_slug` alias 的語意。
 
 **驗收條件**：
 

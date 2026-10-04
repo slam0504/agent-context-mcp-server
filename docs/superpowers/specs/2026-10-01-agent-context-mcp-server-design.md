@@ -1,6 +1,6 @@
 # agent-context-mcp-server 設計規格
 
-- 版本：v3.2（2026-10-04）
+- 版本：v3.3（2026-10-04）
 - 狀態：待使用者審閱（v1、v2 審閱未通過，修改內容見第 11 章）
 - 適用範圍：單機、本機使用；Claude Code 與 Codex 兩個 host
 
@@ -239,7 +239,7 @@ parse(SourceSnapshot, adapter_context)  -> ParsedDocument
 - `source-policies.yaml`：每種 `source_kind` 的 trust ceiling、預設值、白名單相對路徑 glob、status 對照表。
 - `metadata-overrides.yaml`：分成兩個獨立 namespace：
   - `documents:`：逐檔 metadata override，以 `(source_root_id, relative_path)` 指定文件。
-  - `project_aliases:`：project 身分對應（見 3.4）。內容變多時再拆成 `project-identities.yaml`。
+  - `project_aliases:`：Claude 專案 slug 到 `project_id` 的對應（`claude_project_slug`，見 3.4）；repo 不設定 alias。內容變多時再拆成 `project-identities.yaml`。
 
 只放本機：
 
@@ -252,12 +252,12 @@ superpowers 文件與 `.remember/` 需要找出各個 repo，規則如下：
 - 掃描範圍只能來自 `sources.local.yaml` 明確列出的 root。
 - 每個 root 設定 `max_depth`、排除目錄清單與 `follow_symlinks: false`。
 - 發現 `.git` 目錄或 worktree 的 `.git` 檔案後，再以 Git 指令確認，不靠目錄名稱猜測。
-- 以 canonical `git-common-dir` 分組，預設只保留主要 checkout；無法唯一判定時標成 `ambiguous`，不自行選擇。
-- repo identity 是封閉的 tagged union：第一個 `:` 之前的 tag 只能是下列三種之一，三種格式彼此不會重疊，remote URL 的內容無法偽造其他 tag：
-  - `remote:<正規化後的 remote>`：origin remote 正規化後的 host 與路徑，例如 `remote:github.com/acme/repo`。
-  - `repo-local:<16 位小寫十六進位>`：沒有可用的 remote 時，取 canonical `git-common-dir` 的 SHA-256 前 16 碼，不使用原始絕對路徑。
-  - `git-error:<16 位小寫十六進位>`：有 `.git` 但 Git 拒絕的目錄，取其 canonical 路徑的 SHA-256 前 16 碼；只用於 discovery 紀錄，不對應任何 `project_id`。
-- 同一個 common dir 觀察到的所有 identity 都保留為候選 identity。任一候選 identity 對應到兩個以上的 common dir 時，相關的 repo 全部標成 `ambiguous`（`git-error` 維持原狀態）；每個候選 identity 都要有非成功的盤點結果，避免 reconciliation 把沒出現的 identity 誤判為已刪除。
+- Git 只用來區分 worktree 與主要 checkout：以 canonical `git-common-dir` 分組，每組必須剛好有一個主要 checkout 才是 `ok`；只看到 worktree（主要 checkout 不在掃描範圍內）或無法唯一判定時標成 `ambiguous`，不自行選擇。同一個 common dir 被多個 scan root 觀察到時只算一個 repo。
+- repo identity 只有本機身分 `repo-local:<16 位小寫十六進位>`：取 canonical `git-common-dir` 的 SHA-256 前 16 碼，不使用原始絕對路徑。系統索引的是已在本機磁碟上的檔案，**不讀取、也不使用** git remote 或 commit 作為身分。同一個 repo 的主要 checkout 與所有 worktree 共用同一個 common dir，因此共用同一個 identity；彼此獨立的 clone 各有自己的 common dir，是不同的 repo，都可以是 `ok`，不會因為來源相同而標成 `ambiguous`。
+- identity 只在 canonical common dir 不變時穩定；搬移 repo 會得到新的 identity 與新的 source，舊的 source 只能在一次完整且沒有錯誤的 discovery 之後才移除。
+- 有 `.git` 但 Git 指令失敗的目錄標成 `git_error`，identity 為 `git-error:<canonical 路徑的 SHA-256 前 16 碼>`。它不會成為成功的 `project_id`、不設定 alias，也不與 `repo-local` 合併。reconciliation 不得因為 `git_error` 刪除先前已索引的資料；只有在 Git 恢復正常、而且完成一次完整且沒有錯誤的 discovery 之後，才以新的結果取代。
+- 兩個不同的 canonical 位置算出相同的 hash 時，discovery 直接失敗並列出兩個位置，不合併。
+- discovered source 的 `source_root_id` 使用固定的 tag 段落：`{kind}:repo:repo-local:<hash>`、`{kind}:repo:git-error:<hash>`、`{kind}:scan-root-error:<scan_root_id>`；每個 repo 剛好對應一個 source，所有 `source_root_id` 在一次盤點中必須唯一。
 - reconciliation 保存 discovery manifest，記錄 `first_seen`、`last_seen`、repo identity、common dir 與主要 checkout。
 - 新 repo 會自動納入，但仍只索引 source policy 白名單中的相對路徑。
 - 探索只在 reconciliation 與 `doctor` 執行，**不得**出現在 search 或 `UserPromptSubmit` 路徑。
@@ -272,24 +272,29 @@ project_aliases:
   claude_project_slug:
     "-Users-eason-tseng-playground-asurada": asurada
     "-Users-eason-tseng-playground-project-asurada": asurada
-  repo_identity:
-    "remote:github.com/acme/asurada": asurada
 ```
 
-alias 必須一對一；同一個 slug 指向多個 project 時，設定驗證直接失敗。
+alias 必須一對一；同一個 slug 指向多個 project 時，設定驗證直接失敗。`project_aliases` 只有 `claude_project_slug`，repo 不設定 alias。
 
-`project_aliases.repo_identity` 的 key 必須是完整的 `remote:<正規化後的 remote>` identity（見 3.3）；只有 remote identity 可以設定 alias，其他格式在設定驗證時直接失敗。
+`project_id` 規則：
 
-repo 的 `project_id` 對應規則：
+- 位於 Git repo：`repo-local:<hash>`，與 3.3 的 repo identity 相同。
+- 不在 Git repo 的目錄：`dir:<canonical 路徑的 SHA-256 前 16 碼>`。
+- `git-error:` identity、格式錯誤或未知的 identity：無法解析，標為 `unknown`。
+- 不論從 cwd、文件路徑、discovery 的 repo identity、Claude slug 的正向對應或 session context 進入，同一個 repo 都得到相同的 `project_id`。
 
-- `remote:<X>`：有設定 alias 時使用 alias，否則為 `repo:<X>`。
-- `repo-local:<hash>`：`project_id` 就是這個 identity 本身。
-- 沒有 tag、未知的 tag、格式錯誤，或 `git-error:` identity：無法解析，標為 `unknown`，不當作 remote 猜測。
-- 不論從 Git 資訊（cwd 或文件路徑）或從 discovery 的 repo identity 進入，同一個 repo 都必須得到相同的 `project_id`。
+`claude_project_slug` alias 的判定規則：
+
+- slug 沒有對應的目錄，但有 alias：歸入 alias 的 target。
+- alias 的 target 與唯一的正向比對結果相同：resolved。
+- alias 的 target 與正向比對結果不同：conflict。
+- 有多個正向比對結果：conflict。
+
+限制：slug alias 只決定 auto memory 的歸屬，**不會**改寫 repo 的 `project_id`。例如 asurada repo 裡的文件屬於 `repo-local:<hash>`，alias 到 `asurada` 的 auto memory 屬於 `asurada`；在 asurada 目錄開啟的 session 會同時包含這兩個 `project_id`，但它們是兩個獨立的範圍，不合併成同一個專案：查詢 `asurada` 不會包含 repo 文件，查詢 `repo-local:<hash>` 也不會包含這些 auto memory。
 
 目前 session 的歸屬流程：
 
-1. 解析目前 cwd 的穩定 `project_id`；位於 Git repo 時，優先使用正規化後的 repo identity 與 `git-common-dir`。
+1. 解析目前 cwd 的穩定 `project_id`：位於 Git repo 時為 `repo-local:<hash>`（canonical `git-common-dir`），否則為 `dir:<hash>`。
 2. 從 cwd 往上逐層正向產生 Claude slug。只做正向精確比對，不做反向還原、模糊比對或 suffix matching。
 3. auto memory 的 slug 若精確命中其中一個祖先 slug，歸入目前專案。
 4. 否則查明確的 slug alias，target `project_id` 相同才歸入目前專案。
@@ -326,7 +331,7 @@ repo 的 `project_id` 對應規則：
 2. chunker 版本與設定
 3. 該 source kind 的 policy hash
 4. 該文件相關 override 的 hash
-5. project alias／ownership resolver 版本
+5. ownership resolver 指紋：resolver 版本加上 `claude_project_slug` alias 集合；alias 改變時指紋跟著改變，受影響文件的歸屬必須重新解析
 6. schema parser 版本
 
 任一部分改變，都要重新解析受影響的文件；否則修改 alias、policy 或 chunk 大小時，hash 沒變的文件會保留舊結果，破壞等價性。
@@ -395,6 +400,8 @@ flowchart LR
 | `project_id` | 3.4 解析出的穩定專案身分 | 歸屬與 scope 過濾 |
 | `content_group_id` | 完整內容的 hash | 歸併內容完全相同的文件 |
 
+discovered repo 的 `source_root_id` 與 `project_id` 含有 canonical `git-common-dir` 的 hash，只在 common dir 不變時穩定：搬移 repo 或換機器會形成新的 source 與 `project_id`（對 `document_id` 而言是一次刪除加一次新增），舊的 source 只能在一次完整且沒有錯誤的 discovery 之後才移除（見 3.3）。
+
 另存 canonical path，並驗證仍位於允許的 root 內；canonical path 只作為診斷資訊。
 
 內容 hash 相同的文件不從資料庫合併刪除，保留全部 provenance。
@@ -405,7 +412,7 @@ flowchart LR
 |---|---|
 | `meta` | `schema_version`、`index_generation`、`last_clean_generation`、`created_at`、`last_reconcile_started_at`、`last_reconcile_completed_at`、`last_reconcile_status` |
 | `source_roots` | `source_root_id`、`kind`、`last_enum_status`、`last_enum_at` |
-| `repos`（discovery manifest） | `repo_identity`、`common_dir`、`main_checkout`、`status`（`ok`／`ambiguous`）、`first_seen`、`last_seen` |
+| `repos`（discovery manifest） | `repo_identity`（`repo-local:<hash>` 或 `git-error:<hash>`）、`common_dir`、`main_checkout`、`status`（`ok`／`ambiguous`／`git_error`）、`first_seen`、`last_seen` |
 | `documents` | PK `(source_root_id, relative_path)`；`canonical_path`、`source_kind`、`size`、`mtime_ns`、`content_hash`、`ingest_fingerprint`、`content_group_id`、`project_id`、`ownership_status`（`resolved`／`unknown`／`conflict`）、`ownership_evidence`、`authority`、`lifecycle`、`scope`、`configured_retrieval_policy`、`effective_retrieval_policy`、`metadata_basis`、`memory_type`、`doc_timestamp`、`doc_timestamp_source`、`title`、`summary` |
 | `policy_adjustments` | `source_root_id`、`relative_path`、`rule_id`、`reason`、`evidence`、`before`、`after` |
 | `derived_signals` | `source_root_id`、`relative_path`、`signal`、`value`、`rule_version`、`evidence`、`effect` |
@@ -477,7 +484,7 @@ flowchart LR
 - 機器專屬欄位：絕對 canonical path、common dir、checkout 絕對路徑、`size`、`mtime_ns`。
 - 每次執行都會不同的欄位：`index_generation`、`last_clean_generation`、`chunk_pk`。
 
-Golden test 使用正規化後的 logical identity。等價性測試比較全量重建與增量更新後的 dump 是否完全一致。
+Golden test 使用正規化後的 logical identity。`repo_identity` 與 discovered source 的 `source_root_id` 含有 canonical common dir 的 hash，屬於機器相關的值：同一台機器上的等價性測試不受影響；跨機器的 golden test 先把這個 hash 換成 logical identity（掃描 root id 加主要 checkout 的相對路徑）再比較。等價性測試比較全量重建與增量更新後的 dump 是否完全一致。
 
 ### 5.7 `index_generation` 與 snapshot 語意
 
@@ -1044,8 +1051,13 @@ eval/
 
 ## 11. 修訂紀錄
 
+- v3.3（2026-10-04）：依使用者決定簡化 repo identity（codex-reviewer 契約審閱）。系統索引的是已在本機磁碟上的檔案，git remote 與 commit 不作為身分；Git 只用來區分 worktree 與主要 checkout。
+  - 移除 v3.2 的 remote 身分機制：`normalize_remote`、`remote:` tag、`candidate_identities` 與 `project_aliases.repo_identity`（`repo_identity_aliases`）都已刪除。
+  - 3.2、3.3、3.4：repo identity 只有 `repo-local:<hash>`；獨立 clone 是不同的 repo，不再因為來源相同而標成 `ambiguous`；`git_error` 的身分、刪除限制與 hash 碰撞時直接失敗；`project_aliases` 只有 `claude_project_slug`，並寫明 slug alias 不改寫 repo `project_id` 的限制。
+  - 3.7：ownership resolver 指紋納入 `claude_project_slug` alias 集合。
+  - 5.1、5.2、5.6：identity 穩定性、manifest 的 `status` 值與機器相關 hash 的 golden test 處理方式。
 - v3.2（2026-10-04）：依 Plan 1 實作複審意見（codex-reviewer）修正。
-  - 3.3、3.4：repo identity 改為 `remote:`／`repo-local:`／`git-error:` 三種 tag 的封閉 union；同一個 common dir 的所有候選 identity 都參與衝突判定；`project_aliases.repo_identity` 的 key 改用完整的 `remote:` identity；明定 `project_id` 對應規則，無法解析時標為 `unknown`。
+  - （本項已在 v3.3 移除）3.3、3.4：repo identity 改為 `remote:`／`repo-local:`／`git-error:` 三種 tag 的封閉 union；同一個 common dir 的所有候選 identity 都參與衝突判定；`project_aliases.repo_identity` 的 key 改用完整的 `remote:` identity；明定 `project_id` 對應規則，無法解析時標為 `unknown`。
 - v3.1（2026-10-01）：依 v3 複審意見（codex-reviewer）修正。
   - 6.2：DB 不存在或 schema 不相容時，`index --paths` 只留下 marker 與 request，依 `full_sync` 退避與 wake token 啟動 worker 後回報 `deferred`，不執行 incremental transaction、不記錄 incremental failure。
   - 6.4：`guard_wait_ms` 只適用 launcher 的啟動嘗試；持有 token 的 worker 必須重試清理直到完成或確認已被取代；token 以暫存檔加 rename 寫入，不完整的 token 視為失效；新增 `spawn_timeout_seconds`（5 秒）與 `safety_margin_seconds`（30 秒），預設值滿足 `stale_seconds` 下限。
