@@ -15,12 +15,8 @@ from agent_context.ownership.resolver import (
 from agent_context.ownership.slug import SlugDirectoryIndex, claude_slug
 
 
-def _overrides(claude_slug_aliases=None, repo_identity_aliases=None):
-    return Overrides(
-        documents={},
-        claude_slug_aliases=claude_slug_aliases or {},
-        repo_identity_aliases=repo_identity_aliases or {},
-    )
+def _overrides(claude_slug_aliases=None):
+    return Overrides(documents={}, claude_slug_aliases=claude_slug_aliases or {})
 
 
 def test_for_claude_slug_resolves_to_the_single_matching_directory(tmp_path):
@@ -33,7 +29,7 @@ def test_for_claude_slug_resolves_to_the_single_matching_directory(tmp_path):
     result = resolver.for_claude_slug(slug)
 
     assert result.status == "resolved"
-    assert result.project_id == directory_project_id(project_dir.resolve(), _overrides())
+    assert result.project_id == directory_project_id(project_dir.resolve())
 
 
 def test_for_claude_slug_orphan_slug_with_no_matching_directory_is_unknown():
@@ -74,7 +70,7 @@ def test_for_claude_slug_alias_and_single_matching_dir_agree_is_resolved(tmp_pat
     project_dir = tmp_path / "asurada"
     project_dir.mkdir()
     slug = claude_slug(project_dir.resolve())
-    expected_id = directory_project_id(project_dir.resolve(), _overrides())
+    expected_id = directory_project_id(project_dir.resolve())
     # The alias intentionally points at the SAME project_id the forward match would produce.
     overrides = _overrides(claude_slug_aliases={slug: expected_id})
     index = SlugDirectoryIndex(dirs_by_slug={slug: (project_dir.resolve(),)})
@@ -110,7 +106,7 @@ def test_for_claude_slug_alias_with_multiple_dirs_is_conflict_regardless(tmp_pat
     shared_slug = claude_slug(dir_a.resolve())
     # Even though the alias happens to match ONE of the two directories' project id, the
     # other directory's forward-match evidence still disagrees, so this must stay a conflict.
-    alias_target = directory_project_id(dir_a.resolve(), _overrides())
+    alias_target = directory_project_id(dir_a.resolve())
     overrides = _overrides(claude_slug_aliases={shared_slug: alias_target})
     index = SlugDirectoryIndex(dirs_by_slug={shared_slug: (dir_a.resolve(), dir_b.resolve())})
     resolver = ProjectResolver(overrides, slug_index=index)
@@ -130,7 +126,7 @@ def test_for_path_resolves_a_non_git_directory_to_the_same_id_as_directory_proje
     resolver = ProjectResolver(_overrides())
     result = resolver.for_path(tmp_path)
     assert result.status == "resolved"
-    assert result.project_id == directory_project_id(tmp_path.resolve(), _overrides())
+    assert result.project_id == directory_project_id(tmp_path.resolve())
 
 
 def test_for_path_unknown_when_path_does_not_exist(tmp_path):
@@ -158,7 +154,7 @@ def test_for_path_on_non_git_ancestor_matches_session_context_for_a_descendant_c
     assert ancestor_result.project_id in session.project_ids
 
 
-def test_for_path_resolves_hashed_repo_local_id_without_remote(tmp_path, gitutil):
+def test_for_path_resolves_hashed_repo_local_id(tmp_path, gitutil):
     repo = tmp_path / "repo"
     gitutil.init_repo(repo)
     resolver = ProjectResolver(_overrides())
@@ -169,29 +165,11 @@ def test_for_path_resolves_hashed_repo_local_id_without_remote(tmp_path, gitutil
     assert "/" not in result.project_id.removeprefix("repo-local:")
 
 
-def test_for_path_resolves_repo_id_from_remote(tmp_path, gitutil):
-    repo = tmp_path / "repo"
-    gitutil.init_repo(repo)
-    gitutil.set_remote(repo, "https://github.com/acme/repo.git")
-    resolver = ProjectResolver(_overrides())
-    result = resolver.for_path(repo)
-    assert result.project_id == "repo:github.com/acme/repo"
-
-
-def test_for_path_uses_repo_identity_alias(tmp_path, gitutil):
-    repo = tmp_path / "repo"
-    gitutil.init_repo(repo)
-    gitutil.set_remote(repo, "https://github.com/acme/repo.git")
-    resolver = ProjectResolver(_overrides(repo_identity_aliases={"remote:github.com/acme/repo": "acme-canonical"}))
-    result = resolver.for_path(repo)
-    assert result.project_id == "acme-canonical"
-
-
-def test_repo_project_id_without_remote_is_a_sha256_hash_not_a_path(tmp_path, gitutil):
+def test_repo_project_id_is_a_sha256_hash_not_a_path(tmp_path, gitutil):
     repo = tmp_path / "repo"
     gitutil.init_repo(repo)
     info = git_info(repo)
-    project_id = repo_project_id(info, _overrides())
+    project_id = repo_project_id(info)
     expected_digest = hashlib.sha256(str(info.common_dir).encode("utf-8")).hexdigest()[:16]
     assert project_id == f"repo-local:{expected_digest}"
     assert str(info.common_dir) not in project_id
@@ -200,53 +178,24 @@ def test_repo_project_id_without_remote_is_a_sha256_hash_not_a_path(tmp_path, gi
 def test_directory_project_id_uses_git_identity_inside_a_repo(tmp_path, gitutil):
     repo = tmp_path / "repo"
     gitutil.init_repo(repo)
-    gitutil.set_remote(repo, "https://github.com/acme/repo.git")
-    project_id = directory_project_id(repo, _overrides())
-    assert project_id == "repo:github.com/acme/repo"
+    project_id = directory_project_id(repo)
+    assert project_id == repo_project_id(git_info(repo))
+    assert project_id.startswith("repo-local:")
 
 
 def test_directory_project_id_hashes_plain_directories(tmp_path):
     plain_dir = tmp_path / "plain"
     plain_dir.mkdir()
-    project_id = directory_project_id(plain_dir, _overrides())
+    project_id = directory_project_id(plain_dir)
     expected_digest = hashlib.sha256(str(plain_dir.resolve()).encode("utf-8")).hexdigest()[:16]
     assert project_id == f"dir:{expected_digest}"
 
 
-def test_for_repo_identity_without_alias_uses_repo_prefixed_id():
-    resolver = ProjectResolver(_overrides())
-    result = resolver.for_repo_identity("remote:github.com/acme/repo")
-    assert result.status == "resolved"
-    assert result.project_id == "repo:github.com/acme/repo"
-
-
-def test_for_repo_identity_does_not_double_prefix_repo_local_identity():
+def test_for_repo_identity_resolves_a_repo_local_identity_to_itself():
     resolver = ProjectResolver(_overrides())
     result = resolver.for_repo_identity("repo-local:abcdef0123456789")
     assert result.status == "resolved"
     assert result.project_id == "repo-local:abcdef0123456789"
-
-
-def test_for_repo_identity_with_alias_resolves_to_alias():
-    resolver = ProjectResolver(_overrides(repo_identity_aliases={"remote:github.com/acme/repo": "acme-canonical"}))
-    result = resolver.for_repo_identity("remote:github.com/acme/repo")
-    assert result.status == "resolved"
-    assert result.project_id == "acme-canonical"
-
-
-def test_several_repo_identities_converging_to_the_same_project_id_is_allowed():
-    overrides = _overrides(
-        repo_identity_aliases={
-            "remote:github.com/acme/repo-a": "monorepo",
-            "remote:github.com/acme/repo-b": "monorepo",
-        }
-    )
-    resolver = ProjectResolver(overrides)
-    result_a = resolver.for_repo_identity("remote:github.com/acme/repo-a")
-    result_b = resolver.for_repo_identity("remote:github.com/acme/repo-b")
-    assert result_a.status == "resolved"
-    assert result_b.status == "resolved"
-    assert result_a.project_id == result_b.project_id == "monorepo"
 
 
 def test_merge_resolves_when_all_claims_agree():
@@ -287,21 +236,20 @@ def test_resolve_hints_returns_none_for_empty_hints():
 def test_resolve_hints_dispatches_path_hint_through_for_path(tmp_path, gitutil):
     repo = tmp_path / "repo"
     gitutil.init_repo(repo)
-    gitutil.set_remote(repo, "https://github.com/acme/repo.git")
     resolver = ProjectResolver(_overrides())
     hint = OwnershipHint(kind="path", value=str(repo), evidence="header cwd")
     result = resolver.resolve_hints((hint,))
     assert result is not None
     assert result.status == "resolved"
-    assert result.project_id == "repo:github.com/acme/repo"
+    assert result.project_id == directory_project_id(repo)
 
 
 def test_resolve_hints_dispatches_repo_identity_hint():
-    resolver = ProjectResolver(_overrides(repo_identity_aliases={"remote:github.com/acme/repo": "acme-canonical"}))
-    hint = OwnershipHint(kind="repo_identity", value="remote:github.com/acme/repo", evidence="remote:github.com/acme/repo")
+    resolver = ProjectResolver(_overrides())
+    hint = OwnershipHint(kind="repo_identity", value="repo-local:0123456789abcdef", evidence="repo-local:0123456789abcdef")
     result = resolver.resolve_hints((hint,))
     assert result is not None
-    assert result.project_id == "acme-canonical"
+    assert result.project_id == "repo-local:0123456789abcdef"
 
 
 def test_resolve_hints_dispatches_claude_slug_hint(tmp_path):
@@ -314,7 +262,7 @@ def test_resolve_hints_dispatches_claude_slug_hint(tmp_path):
     result = resolver.resolve_hints((hint,))
     assert result is not None
     assert result.status == "resolved"
-    assert result.project_id == directory_project_id(project_dir.resolve(), _overrides())
+    assert result.project_id == directory_project_id(project_dir.resolve())
 
 
 def test_session_context_includes_ancestor_dir_ids_and_matches_a_slug_anchored_directory(tmp_path, gitutil):
@@ -328,7 +276,7 @@ def test_session_context_includes_ancestor_dir_ids_and_matches_a_slug_anchored_d
 
     assert context.trusted is True
     assert context.error is None
-    assert directory_project_id(repo, _overrides()) in context.project_ids
+    assert directory_project_id(repo) in context.project_ids
 
 
 def test_session_context_includes_slug_alias_target(tmp_path):
@@ -353,7 +301,7 @@ def test_session_context_for_unrelated_cwd_excludes_other_projects_id(tmp_path, 
     context = resolver.session_context(unrelated_cwd)
 
     assert context.trusted is True
-    assert directory_project_id(repo, _overrides()) not in context.project_ids
+    assert directory_project_id(repo) not in context.project_ids
 
 
 def test_memory_slug_dir_as_git_repo_matches_cwd_in_a_subdirectory(tmp_path, gitutil):
@@ -609,10 +557,10 @@ def test_session_context_fails_closed_when_a_later_ancestor_project_id_lookup_fa
     real_directory_project_id = resolver_module.directory_project_id
     calls: list[Path] = []
 
-    def _flaky_directory_project_id(d, overrides):
+    def _flaky_directory_project_id(d):
         calls.append(d)
         if len(calls) == 1:
-            return real_directory_project_id(d, overrides)
+            return real_directory_project_id(d)
         raise OSError("simulated ancestor resolution failure")
 
     monkeypatch.setattr(resolver_module, "directory_project_id", _flaky_directory_project_id)
@@ -624,31 +572,24 @@ def test_session_context_fails_closed_when_a_later_ancestor_project_id_lookup_fa
     assert context.error is not None
 
 
-# --- Wave 5 V2: tagged repo identity union, one project_id per repo from every entry point ---
+# --- One project_id per repo from every entry point (spec v3.3) ---
 
 
 @pytest.mark.parametrize(
     "identity",
-    ["github.com/acme/repo", "bogus:github.com/acme/repo", "remote:", "repo-local:ABCDEF0123456789", "repo-local:abc", "git-error:0123456789abcdef", ""],
+    ["github.com/acme/repo", "remote:github.com/acme/repo", "bogus:0123456789abcdef", "repo-local:ABCDEF0123456789", "repo-local:abc", "git-error:0123456789abcdef", ""],
 )
-def test_for_repo_identity_fails_closed_for_untagged_unknown_or_malformed_identities(identity):
-    # Never guess that an untagged string is a remote: unknown + resolution_error.
+def test_for_repo_identity_fails_closed_for_anything_but_a_repo_local_identity(identity):
+    # A git-error, unknown or malformed identity never resolves: unknown + resolution_error.
     result = ProjectResolver(_overrides()).for_repo_identity(identity)
     assert result.status == "unknown"
     assert result.project_id is None
     assert [c.rule for c in result.claims] == ["resolution_error"]
 
 
-@pytest.mark.parametrize(
-    "remote, aliases, expected",
-    [
-        (None, {}, "local"),
-        ("https://github.com/acme/repo.git", {}, "repo:github.com/acme/repo"),
-        ("git@github.com:acme/repo.git", {"remote:github.com/acme/repo": "acme"}, "acme"),
-        ("https://repo-local:0123456789abcdef/.git", {}, "repo:repo-local:0123456789abcdef"),
-    ],
-)
-def test_project_id_is_identical_from_git_info_and_from_the_discovered_repo_identity(tmp_path, gitutil, remote, aliases, expected):
+@pytest.mark.parametrize("remote", [None, "https://github.com/acme/repo.git"])
+def test_project_id_is_identical_from_git_info_and_from_the_discovered_repo_identity(tmp_path, gitutil, remote):
+    # A configured remote changes nothing (spec v3.3).
     from agent_context.adapters.discovery import discover_repos
     from agent_context.config.models import ScanRoot
 
@@ -656,15 +597,51 @@ def test_project_id_is_identical_from_git_info_and_from_the_discovered_repo_iden
     gitutil.init_repo(repo)
     if remote is not None:
         gitutil.set_remote(repo, remote)
-    resolver = ProjectResolver(_overrides(repo_identity_aliases=aliases))
+    resolver = ProjectResolver(_overrides())
     (record,) = discover_repos(ScanRoot(scan_root_id="pg", path=repo, max_depth=1, exclude_dirs=(), follow_symlinks=False))
 
-    from_git_info = repo_project_id(git_info(repo), _overrides(repo_identity_aliases=aliases))
+    from_git_info = repo_project_id(git_info(repo))
     from_path = resolver.for_path(repo).project_id
     from_record = resolver.for_repo_identity(record.repo_identity).project_id
 
-    assert from_git_info == from_path == from_record
-    if expected == "local":
-        assert from_record == record.repo_identity and from_record.startswith("repo-local:")
-    else:
-        assert from_record == expected
+    assert from_git_info == from_path == from_record == record.repo_identity
+    assert from_record.startswith("repo-local:")
+
+
+# --- Wave 7 (spec v3.3) ---
+
+def test_slug_alias_target_and_repo_local_id_stay_two_separate_project_scopes(tmp_path, gitutil):
+    # C3 limitation: a claude_project_slug alias never rewrites a repo's project_id. The
+    # session sees both ids, but they are two scopes, not one merged project.
+    repo = tmp_path / "playground" / "asurada"
+    gitutil.init_repo(repo)
+    slug = claude_slug(repo.resolve())
+    resolver = ProjectResolver(Overrides(documents={}, claude_slug_aliases={slug: "asurada"}))
+
+    repo_id = resolver.for_path(repo).project_id
+    memory_id = resolver.for_claude_slug(slug).project_id
+    context = resolver.session_context(repo)
+
+    assert repo_id.startswith("repo-local:")
+    assert memory_id == "asurada"
+    assert {repo_id, "asurada"} <= context.project_ids
+    documents = {"repo-doc": repo_id, "memory-doc": memory_id}
+
+    def query(project_id):
+        return sorted(doc for doc, owner in documents.items() if owner == project_id)
+
+    assert query("asurada") == ["memory-doc"]
+    assert query(repo_id) == ["repo-doc"]
+
+
+def test_claude_slug_alias_change_changes_the_ownership_resolver_fingerprint():
+    from agent_context.ownership.resolver import ownership_resolver_fingerprint
+
+    def fingerprint(aliases):
+        return ownership_resolver_fingerprint(Overrides(documents={}, claude_slug_aliases=aliases))
+
+    none = fingerprint({})
+    first = fingerprint({"-a": "asurada", "-b": "other"})
+    assert fingerprint({"-b": "other", "-a": "asurada"}) == first
+    assert len({none, first, fingerprint({"-a": "asurada"}), fingerprint({"-a": "asurada", "-b": "changed"})}) == 4
+    assert ProjectResolver(Overrides(documents={}, claude_slug_aliases={"-a": "asurada", "-b": "other"})).fingerprint == first

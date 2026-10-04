@@ -34,7 +34,7 @@ def _app_config(policy, documents=None):
         roots=(), scan_roots=(), discovered_sources=(), wake=WakeSettings(),
         state_dir=Path("/tmp/agent-context-state"), db_path=Path("/tmp/agent-context-state/index.db"),
     )
-    overrides = Overrides(documents=documents or {}, claude_slug_aliases={}, repo_identity_aliases={})
+    overrides = Overrides(documents=documents or {}, claude_slug_aliases={})
     return AppConfig(policies={"claude_auto_memory": policy}, overrides=overrides, local=local)
 
 

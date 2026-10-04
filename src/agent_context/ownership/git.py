@@ -1,33 +1,11 @@
-"""Git repo identity: toplevel, common-dir (for worktree grouping) and normalized remote (spec 3.3, 3.4)."""
+"""Git facts used only to tell worktrees from the main checkout: toplevel and canonical
+common-dir (spec 3.3). No remote is ever read: repo identity is local (ownership.identity)."""
 from __future__ import annotations
 
-import re
 import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-
-_SCP_RE = re.compile(r"^(?:[^@/]+@)?([^:/]+):(.+)$")
-_URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^@/]+@)?([^/]+)/(.+)$")
-
-
-def normalize_remote(url: str) -> str:
-    url = url.strip()
-    match = _URL_RE.match(url)
-    if match:
-        host, path = match.group(1), match.group(2)
-    else:
-        scp_match = _SCP_RE.match(url)
-        if scp_match:
-            host, path = scp_match.group(1), scp_match.group(2)
-        elif "/" in url:
-            host, _, path = url.partition("/")
-        else:
-            host, path = url, ""
-    host = host.lower()
-    path = path[: -len(".git")] if path.endswith(".git") else path
-    path = path.strip("/")
-    return f"{host}/{path}" if path else host
 
 
 @dataclass(frozen=True)
@@ -35,7 +13,6 @@ class GitInfo:
     toplevel: Path
     common_dir: Path
     is_main_checkout: bool
-    remote: str | None
 
 
 def git_info(path: Path) -> GitInfo | None:
@@ -88,10 +65,4 @@ def git_info(path: Path) -> GitInfo | None:
     else:
         is_main_checkout = stat.S_ISDIR(dot_git_mode) and dot_git.resolve(strict=True) == common_dir
 
-    remote_result = subprocess.run(
-        ["git", "-C", str(toplevel), "remote", "get-url", "origin"],
-        capture_output=True, text=True,
-    )
-    remote = remote_result.stdout.strip() if remote_result.returncode == 0 and remote_result.stdout.strip() else None
-
-    return GitInfo(toplevel=toplevel, common_dir=common_dir, is_main_checkout=is_main_checkout, remote=remote)
+    return GitInfo(toplevel=toplevel, common_dir=common_dir, is_main_checkout=is_main_checkout)

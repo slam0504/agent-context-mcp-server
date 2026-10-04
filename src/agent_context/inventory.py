@@ -65,14 +65,11 @@ class DuplicateSourceRootIdError(RuntimeError):
 class SourceInventory:
     source_root_id: str
     """Unique across InventoryReport.sources. Three disjoint families: a static root's
-    configured id (never contains ":"), "{kind}:repo:{tagged repo identity}" for a
-    discovered repo (e.g. "superpowers_docs:repo:remote:github.com/acme/repo"), and
+    configured id (never contains ":"), "{kind}:repo:{repo identity}" for a discovered
+    repo ("{kind}:repo:repo-local:<hash>" or "{kind}:repo:git-error:<hash>"), and
     "{kind}:scan-root-error:{scan_root_id}" for a scan root that could not be discovered
     -- see discovery.repo_source_root_id() for why the latter two can never coincide.
-    There is one repo row per (kind, identity) for EVERY candidate identity of every
-    relevant repo (RepoRecord.candidate_identities, wave 5 V1); only an identity carried by
-    exactly one "ok" repo gets a success row, every other one a non-success row, so an
-    identity is never silently missing from a report.
+    There is exactly one repo row per (kind, RepoRecord).
     run_inventory() also checks uniqueness of the final list and raises
     DuplicateSourceRootIdError rather than return a colliding report."""
     kind: str
@@ -429,10 +426,9 @@ def run_inventory(config: AppConfig) -> InventoryReport:
 
     # Global, order-independent repo view (wave 2 item 1, wave 4 W2): the UNION of every
     # scan root's raw evidence, classified once (classify_repo_evidence: one record per
-    # canonical common_dir, decided from all observations of it), with identity
-    # collisions resolved across that whole union — so two independent clones of the same
-    # remote are caught even when no single scan root ever sees both of them at once.
-    # This is also exactly what InventoryReport.repos reports.
+    # canonical common_dir, decided from all observations of it; a repo-local identity hash
+    # shared by two different common_dirs raises instead of merging). This is also exactly
+    # what InventoryReport.repos reports.
     global_repos = classify_repo_evidence(item for items in repo_cache.values() for item in items)
     global_repos_by_common_dir = {repo.common_dir: repo for repo in global_repos}
 
@@ -457,34 +453,14 @@ def run_inventory(config: AppConfig) -> InventoryReport:
             for item in repo_cache.get(scan_root_id, []):
                 relevant_common_dirs.add(item.common_dir)
 
-        # InventoryReport.sources gets exactly ONE row per (kind, identity) — never one row
-        # per colliding common_dir (wave 2 item 1) — and a row for EVERY candidate identity
-        # of every relevant repo (wave 5 V1), not just its display identity. A row is a
-        # success only when exactly one repo carries that identity and that repo is "ok"
-        # (ok implies it is the repo's only candidate). A git_error repo keeps its own
-        # git_error row under its git-error identity. Every other (identity, repos) pair —
-        # shared by several common_dirs, or a candidate of an ambiguous/git_error repo —
-        # gets a non-success "ambiguous" row, so no identity a repo could be known by is
-        # ever silently absent from the report.
-        repos_by_identity: dict[str, list[RepoRecord]] = {}
-        for common_dir in relevant_common_dirs:
-            repo = global_repos_by_common_dir.get(common_dir)
-            if repo is not None:
-                for identity in repo.candidate_identities:
-                    repos_by_identity.setdefault(identity, []).append(repo)
-
-        for identity in sorted(repos_by_identity):
-            group = repos_by_identity[identity]
-            only = group[0]
-            if len(group) == 1 and only.repo_identity == identity and only.status in ("ok", "git_error"):
-                repo_for_source = only
-            else:
-                representative = min(group, key=lambda r: str(r.common_dir))
-                repo_for_source = RepoRecord(
-                    repo_identity=identity, common_dir=representative.common_dir,
-                    main_checkout=None, status="ambiguous", scan_root_id=representative.scan_root_id,
-                    candidate_identities=(identity,),
-                )
+        # Exactly one source row per relevant RepoRecord (spec v3.3, 3.3). Identities are
+        # unique per common_dir by construction (classify_repo_evidence raises on a hash
+        # collision), so rows never need merging; the final uniqueness check below still
+        # guards the invariant.
+        for repo_for_source in sorted(
+            (global_repos_by_common_dir[d] for d in relevant_common_dirs if d in global_repos_by_common_dir),
+            key=lambda r: r.repo_identity,
+        ):
             sources.append(_inventory_for_discovered_repo(kind, repo_for_source, policy, adapter, project_resolver, config))
 
     _check_unique_source_root_ids(sources)
@@ -571,13 +547,10 @@ def report_to_markdown(report: InventoryReport) -> str:
             lines.append(f"| {logical_id} | {err.error_kind} | {err.message} |")
 
     lines += ["", "## Discovered repos", ""]
-    lines.append("| repo_identity | status | scan_root_id | main_checkout | candidate_identities |")
-    lines.append("|---|---|---|---|---|")
+    lines.append("| repo_identity | status | scan_root_id | main_checkout |")
+    lines.append("|---|---|---|---|")
     for repo in report.repos:
-        lines.append(
-            f"| {repo.repo_identity} | {repo.status} | {repo.scan_root_id} | {repo.main_checkout or ''} | "
-            f"{', '.join(repo.candidate_identities)} |"
-        )
+        lines.append(f"| {repo.repo_identity} | {repo.status} | {repo.scan_root_id} | {repo.main_checkout or ''} |")
 
     if report.slug_index_errors:
         lines += ["", "## Slug index errors", ""]

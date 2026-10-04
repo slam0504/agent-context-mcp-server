@@ -51,7 +51,7 @@ def _write_config(tmp_path, *, policies=None, overrides=None, local=None):
     overrides = (
         overrides
         if overrides is not None
-        else {"documents": {}, "project_aliases": {"claude_project_slug": {}, "repo_identity": {}}}
+        else {"documents": {}, "project_aliases": {"claude_project_slug": {}}}
     )
     local = local if local is not None else _minimal_local(tmp_path)
     _write_yaml(config_dir / "source-policies.yaml", policies)
@@ -146,7 +146,6 @@ def test_project_aliases_duplicate_key_raises(tmp_path):
         "  claude_project_slug:\n"
         '    "-Users-x-asurada": asurada\n'
         '    "-Users-x-asurada": asurada-dup\n'
-        "  repo_identity: {}\n"
     )
     (config_dir / "metadata-overrides.yaml").write_text(overrides_text, encoding="utf-8")
     with pytest.raises(ConfigError):
@@ -156,7 +155,7 @@ def test_project_aliases_duplicate_key_raises(tmp_path):
 def test_override_unknown_source_root_id_raises(tmp_path):
     overrides = {
         "documents": {"nonexistent-root": {"some/file.md": {"authority": "artifact"}}},
-        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+        "project_aliases": {"claude_project_slug": {}},
     }
     config_dir, local_path = _write_config(tmp_path, overrides=overrides)
     with pytest.raises(ConfigError):
@@ -170,7 +169,7 @@ def test_override_authority_exceeding_ceiling_raises(tmp_path):
     )
     overrides = {
         "documents": {"auto-mem": {"slug/memory/a.md": {"authority": "approved"}}},
-        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+        "project_aliases": {"claude_project_slug": {}},
     }
     config_dir, local_path = _write_config(tmp_path, overrides=overrides, local=local)
     with pytest.raises(ConfigError):
@@ -184,7 +183,7 @@ def test_override_scope_to_global_on_project_kind_raises(tmp_path):
     )
     overrides = {
         "documents": {"auto-mem": {"slug/memory/a.md": {"scope": "global"}}},
-        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+        "project_aliases": {"claude_project_slug": {}},
     }
     config_dir, local_path = _write_config(tmp_path, overrides=overrides, local=local)
     with pytest.raises(ConfigError):
@@ -198,7 +197,7 @@ def test_override_retrieval_policy_violating_invariant_raises(tmp_path):
     )
     overrides = {
         "documents": {"auto-mem": {"slug/memory/a.md": {"retrieval_policy": "auto-body"}}},
-        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+        "project_aliases": {"claude_project_slug": {}},
     }
     config_dir, local_path = _write_config(tmp_path, overrides=overrides, local=local)
     with pytest.raises(ConfigError):
@@ -444,7 +443,7 @@ def test_override_relative_path_absolute_raises(tmp_path):
     )
     overrides = {
         "documents": {"auto-mem": {"/etc/passwd": {"authority": "artifact"}}},
-        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+        "project_aliases": {"claude_project_slug": {}},
     }
     config_dir, local_path = _write_config(tmp_path, overrides=overrides, local=local)
     with pytest.raises(ConfigError):
@@ -458,7 +457,7 @@ def test_override_relative_path_with_dot_dot_raises(tmp_path):
     )
     overrides = {
         "documents": {"auto-mem": {"../../etc/passwd": {"authority": "artifact"}}},
-        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+        "project_aliases": {"claude_project_slug": {}},
     }
     config_dir, local_path = _write_config(tmp_path, overrides=overrides, local=local)
     with pytest.raises(ConfigError):
@@ -564,7 +563,7 @@ def test_documents_override_with_non_canonical_relative_path_raises(tmp_path, re
     )
     overrides = {
         "documents": {"auto-mem": {relative_path: {"retrieval_policy": "excluded"}}},
-        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+        "project_aliases": {"claude_project_slug": {}},
     }
     config_dir, local_path = _write_config(tmp_path, overrides=overrides, local=local)
     with pytest.raises(ConfigError):
@@ -634,44 +633,21 @@ def test_db_path_relative_path_raises(tmp_path):
 
 
 def test_claude_project_slug_aliases_bare_string_raises(tmp_path):
-    overrides = {"documents": {}, "project_aliases": {"claude_project_slug": "not-a-mapping", "repo_identity": {}}}
+    overrides = {"documents": {}, "project_aliases": {"claude_project_slug": "not-a-mapping"}}
     config_dir, local_path = _write_config(tmp_path, overrides=overrides)
     with pytest.raises(ConfigError):
         load_config(config_dir, local_path)
 
 
-def test_repo_identity_aliases_bare_string_raises(tmp_path):
-    overrides = {"documents": {}, "project_aliases": {"claude_project_slug": {}, "repo_identity": "not-a-mapping"}}
-    config_dir, local_path = _write_config(tmp_path, overrides=overrides)
-    with pytest.raises(ConfigError):
-        load_config(config_dir, local_path)
-
-
-@pytest.mark.parametrize(
-    "key",
-    [
-        "github.com/acme/repo", "remote:", "repo-local:0123456789abcdef", "git-error:0123456789abcdef", "bogus:x",
-        # Wave 6 X1: non-canonical remote payloads the constructor never emits, e.g. the
-        # reviewer's key, which used to load but could never equal "remote:github.com/acme/repo".
-        "remote:HTTPS://GitHub.com/acme/repo.git", "remote:github.com/acme/repo.git", "remote:github.com/acme/repo/",
-    ],
-)
-def test_repo_identity_alias_key_must_be_a_tagged_remote_identity(tmp_path, key):
-    # Wave 5 V2: alias keys are full "remote:<normalized>" identities. An untagged key, an
-    # unknown tag, or a non-remote identity (only remote identities are aliasable) would
-    # never match anything -- a silently ineffective alias -- so it is a located error.
-    overrides = {"documents": {}, "project_aliases": {"claude_project_slug": {}, "repo_identity": {key: "acme"}}}
+@pytest.mark.parametrize("value", [{}, {"repo-local:0123456789abcdef": "acme"}, "not-a-mapping"])
+def test_project_aliases_repo_identity_namespace_no_longer_exists(tmp_path, value):
+    # Spec v3.3: repo identity is local and never aliased, so project_aliases accepts only
+    # claude_project_slug; a leftover repo_identity block is an unknown key, not ignored.
+    overrides = {"documents": {}, "project_aliases": {"claude_project_slug": {}, "repo_identity": value}}
     config_dir, local_path = _write_config(tmp_path, overrides=overrides)
     with pytest.raises(ConfigError) as excinfo:
         load_config(config_dir, local_path)
-    assert "project_aliases.repo_identity" in str(excinfo.value)
-
-
-def test_repo_identity_alias_with_tagged_remote_key_loads(tmp_path):
-    overrides = {"documents": {}, "project_aliases": {"claude_project_slug": {}, "repo_identity": {"remote:github.com/acme/repo": "acme"}}}
-    config_dir, local_path = _write_config(tmp_path, overrides=overrides)
-    config = load_config(config_dir, local_path)
-    assert config.overrides.repo_identity_aliases == {"remote:github.com/acme/repo": "acme"}
+    assert "repo_identity" in str(excinfo.value)
 
 
 def test_status_map_bare_string_raises(tmp_path):
@@ -682,7 +658,7 @@ def test_status_map_bare_string_raises(tmp_path):
 
 
 def test_documents_namespace_bare_string_raises(tmp_path):
-    overrides = {"documents": "not-a-mapping", "project_aliases": {"claude_project_slug": {}, "repo_identity": {}}}
+    overrides = {"documents": "not-a-mapping", "project_aliases": {"claude_project_slug": {}}}
     config_dir, local_path = _write_config(tmp_path, overrides=overrides)
     with pytest.raises(ConfigError):
         load_config(config_dir, local_path)
@@ -695,7 +671,7 @@ def test_documents_entry_value_bare_string_raises(tmp_path):
     )
     overrides = {
         "documents": {"auto-mem": {"a.md": "not-a-mapping"}},
-        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+        "project_aliases": {"claude_project_slug": {}},
     }
     config_dir, local_path = _write_config(tmp_path, overrides=overrides, local=local)
     with pytest.raises(ConfigError):
@@ -712,7 +688,7 @@ def test_status_map_empty_string_falsey_wrong_type_raises(tmp_path):
 
 
 def test_documents_empty_list_falsey_wrong_type_raises(tmp_path):
-    overrides = {"documents": [], "project_aliases": {"claude_project_slug": {}, "repo_identity": {}}}
+    overrides = {"documents": [], "project_aliases": {"claude_project_slug": {}}}
     config_dir, local_path = _write_config(tmp_path, overrides=overrides)
     with pytest.raises(ConfigError):
         load_config(config_dir, local_path)
@@ -856,7 +832,7 @@ def test_documents_override_typo_key_raises_instead_of_loading_as_all_none(tmp_p
     )
     overrides = {
         "documents": {"auto-mem": {"a.md": {"retreival_policy": "excluded"}}},
-        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+        "project_aliases": {"claude_project_slug": {}},
     }
     config_dir, local_path = _write_config(tmp_path, overrides=overrides, local=local)
     with pytest.raises(ConfigError):
@@ -872,7 +848,7 @@ def test_documents_override_entry_with_no_fields_raises(tmp_path):
     )
     overrides = {
         "documents": {"auto-mem": {"a.md": {}}},
-        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+        "project_aliases": {"claude_project_slug": {}},
     }
     config_dir, local_path = _write_config(tmp_path, overrides=overrides, local=local)
     with pytest.raises(ConfigError):
@@ -891,7 +867,7 @@ def _case_status_map_entry_unknown_key(tmp_path):
 
 def _case_metadata_overrides_top_level_unknown_key(tmp_path):
     overrides = {
-        "documents": {}, "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+        "documents": {}, "project_aliases": {"claude_project_slug": {}},
         "bogus_key": "x",
     }
     return {"overrides": overrides}
@@ -904,7 +880,7 @@ def _case_documents_entry_unknown_key(tmp_path):
     )
     overrides = {
         "documents": {"auto-mem": {"a.md": {"authority": "artifact", "bogus_key": "x"}}},
-        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}},
+        "project_aliases": {"claude_project_slug": {}},
     }
     return {"overrides": overrides, "local": local}
 
@@ -912,7 +888,7 @@ def _case_documents_entry_unknown_key(tmp_path):
 def _case_project_aliases_top_level_unknown_key(tmp_path):
     overrides = {
         "documents": {},
-        "project_aliases": {"claude_project_slug": {}, "repo_identity": {}, "bogus_key": {}},
+        "project_aliases": {"claude_project_slug": {}, "bogus_key": {}},
     }
     return {"overrides": overrides}
 

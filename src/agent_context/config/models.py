@@ -58,7 +58,6 @@ class DocumentOverride:
 class Overrides:
     documents: Mapping[tuple[str, str], DocumentOverride]
     claude_slug_aliases: Mapping[str, str]
-    repo_identity_aliases: Mapping[str, str]
 
 
 @dataclass(frozen=True)

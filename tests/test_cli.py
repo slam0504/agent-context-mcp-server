@@ -15,7 +15,7 @@ def _write_minimal_project_config(tmp_path):
             "status_map": {}, "max_file_bytes": 1048576, "chunked": False,
         },
     }
-    overrides = {"documents": {}, "project_aliases": {"claude_project_slug": {}, "repo_identity": {}}}
+    overrides = {"documents": {}, "project_aliases": {"claude_project_slug": {}}}
     config_dir.mkdir(parents=True, exist_ok=True)
     (config_dir / "source-policies.yaml").write_text(yaml.safe_dump(policies), encoding="utf-8")
     (config_dir / "metadata-overrides.yaml").write_text(yaml.safe_dump(overrides), encoding="utf-8")
@@ -109,7 +109,7 @@ def test_cli_inventory_nested_permission_error_fails_only_that_source(tmp_path, 
             "status_map": {}, "max_file_bytes": 1048576, "chunked": False,
         },
     }
-    overrides = {"documents": {}, "project_aliases": {"claude_project_slug": {}, "repo_identity": {}}}
+    overrides = {"documents": {}, "project_aliases": {"claude_project_slug": {}}}
     config_dir.mkdir(parents=True, exist_ok=True)
     (config_dir / "source-policies.yaml").write_text(yaml.safe_dump(policies), encoding="utf-8")
     (config_dir / "metadata-overrides.yaml").write_text(yaml.safe_dump(overrides), encoding="utf-8")
@@ -193,7 +193,7 @@ def test_cli_inventory_duplicate_source_root_id_exits_3_without_writing_a_report
     output_path = tmp_path / "out.json"
 
     def _colliding_run_inventory(config):
-        raise inventory_module.DuplicateSourceRootIdError(["superpowers_docs:repo:remote:github.com/acme/repo"])
+        raise inventory_module.DuplicateSourceRootIdError(["superpowers_docs:repo:repo-local:0123456789abcdef"])
 
     monkeypatch.setattr(inventory_module, "run_inventory", _colliding_run_inventory)
 
@@ -205,5 +205,32 @@ def test_cli_inventory_duplicate_source_root_id_exits_3_without_writing_a_report
     assert exit_code == 3
     assert not output_path.exists()
     captured = capsys.readouterr()
-    assert "superpowers_docs:repo:remote:github.com/acme/repo" in captured.err
+    assert "superpowers_docs:repo:repo-local:0123456789abcdef" in captured.err
     assert "Traceback" not in captured.err
+
+
+def test_cli_inventory_repo_identity_hash_collision_exits_3_naming_both_locations(tmp_path, monkeypatch, capsys):
+    # Spec v3.3: two locations hashing to one repo identity are never merged; the run fails
+    # loudly (exit 3, no report written) and names both locations.
+    from pathlib import Path
+
+    import agent_context.inventory as inventory_module
+    from agent_context.ownership.identity import RepoIdentityCollisionError
+
+    config_dir, local_path = _write_minimal_project_config(tmp_path)
+    output_path = tmp_path / "out.json"
+
+    def _colliding_run_inventory(config):
+        raise RepoIdentityCollisionError("repo-local:0123456789abcdef", [Path("/r/a/.git"), Path("/r/b/.git")])
+
+    monkeypatch.setattr(inventory_module, "run_inventory", _colliding_run_inventory)
+
+    exit_code = main([
+        "inventory", "--config-dir", str(config_dir), "--local-config", str(local_path),
+        "--format", "json", "--output", str(output_path),
+    ])
+
+    assert exit_code == 3
+    assert not output_path.exists()
+    err = capsys.readouterr().err
+    assert "/r/a/.git" in err and "/r/b/.git" in err

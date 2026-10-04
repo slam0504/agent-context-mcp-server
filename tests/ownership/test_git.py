@@ -2,23 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_context.ownership.git import git_info, normalize_remote
-
-
-def test_normalize_remote_strips_protocol_and_git_suffix():
-    assert normalize_remote("https://github.com/acme/repo.git") == "github.com/acme/repo"
-
-
-def test_normalize_remote_converts_scp_form():
-    assert normalize_remote("git@github.com:acme/repo.git") == "github.com/acme/repo"
-
-
-def test_normalize_remote_lowercases_host_only():
-    assert normalize_remote("https://GitHub.com/Acme/Repo.git") == "github.com/Acme/Repo"
-
-
-def test_normalize_remote_handles_ssh_scheme_with_user():
-    assert normalize_remote("ssh://git@github.com/acme/repo.git") == "github.com/acme/repo"
+from agent_context.ownership.git import git_info
 
 
 def test_git_info_none_for_non_repo(tmp_path):
@@ -34,7 +18,6 @@ def test_git_info_for_main_checkout(tmp_path, gitutil):
     assert info is not None
     assert info.is_main_checkout is True
     assert info.toplevel == repo.resolve()
-    assert info.remote is None
 
 
 def test_git_info_for_worktree_is_not_main_checkout(tmp_path, gitutil):
@@ -92,15 +75,6 @@ def test_git_info_common_dir_correct_when_invoked_from_a_nested_dir_inside_a_wor
     assert info.is_main_checkout is False
 
 
-def test_git_info_reads_remote_url(tmp_path, gitutil):
-    repo = tmp_path / "repo"
-    gitutil.init_repo(repo)
-    gitutil.set_remote(repo, "https://github.com/acme/repo.git")
-    info = git_info(repo)
-    assert info is not None
-    assert info.remote == "https://github.com/acme/repo.git"
-
-
 def test_git_info_propagates_oserror_from_dot_git_lstat(tmp_path, gitutil, monkeypatch):
     # dot_git.is_dir() is NOT used (see git_info()'s own comment): on Python 3.14 it
     # catches OSError internally and returns False, so a PermissionError while stat'ing
@@ -146,3 +120,31 @@ def test_git_info_propagates_oserror_from_toplevel_realpath_lstat(tmp_path, gitu
     monkeypatch.setattr(os, "lstat", _flaky_lstat)
     with pytest.raises(OSError):
         git_info(repo)
+
+
+# --- Wave 7 (spec v3.3): git is used only to tell worktrees from the main checkout ---
+
+def test_git_info_never_reads_a_remote_and_gitinfo_has_no_remote_field(tmp_path, gitutil, monkeypatch):
+    import dataclasses
+    import subprocess
+
+    from agent_context.ownership import git as git_module
+
+    repo = tmp_path / "repo"
+    gitutil.init_repo(repo)
+    gitutil.set_remote(repo, "https://github.com/acme/repo.git")
+    calls = []
+    real_run = subprocess.run
+
+    def _recording_run(args, *a, **kw):
+        calls.append(list(args))
+        return real_run(args, *a, **kw)
+
+    monkeypatch.setattr(git_module.subprocess, "run", _recording_run)
+
+    info = git_info(repo)
+
+    assert info is not None
+    assert "remote" not in {f.name for f in dataclasses.fields(info)}
+    assert calls, "git_info must still ask git for toplevel/common-dir"
+    assert not any("remote" in args for args in calls), calls

@@ -1,10 +1,10 @@
 documents: {}
 
 project_aliases:
+  # These aliases only map Claude auto-memory slug directories to the project id "asurada".
+  # They do NOT rewrite a Git repo's project id: a repo is always "repo-local:<hash of its
+  # git-common-dir>", so documents of the asurada repo and memories aliased to "asurada" are
+  # two separate project scopes (spec 3.4).
   claude_project_slug:
     "-Users-eason-tseng-playground-asurada": asurada
     "-Users-eason-tseng-playground-project-asurada": asurada
-  # Keys are full repo identities "remote:<normalized remote>" (only remote identities
-  # can be aliased; spec 3.4), e.g.
-  #   "remote:github.com/acme/repo": acme
-  repo_identity: {}

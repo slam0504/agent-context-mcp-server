@@ -41,7 +41,7 @@ def _config(tmp_path, roots=(), scan_roots=(), discovered_sources=(), overrides=
         wake=WakeSettings(), state_dir=tmp_path / "state", db_path=tmp_path / "state" / "index.db",
     )
     return AppConfig(
-        policies=policies, overrides=overrides or Overrides(documents={}, claude_slug_aliases={}, repo_identity_aliases={}),
+        policies=policies, overrides=overrides or Overrides(documents={}, claude_slug_aliases={}),
         local=local,
     )
 
@@ -111,7 +111,7 @@ def test_run_inventory_honors_required_true_for_a_missing_codex_raw_memories_fil
         state_dir=tmp_path / "state", db_path=tmp_path / "state" / "index.db",
     )
     config = AppConfig(
-        policies={"codex_raw_memories": policy}, overrides=Overrides(documents={}, claude_slug_aliases={}, repo_identity_aliases={}),
+        policies={"codex_raw_memories": policy}, overrides=Overrides(documents={}, claude_slug_aliases={}),
         local=local,
     )
 
@@ -133,7 +133,7 @@ def test_run_inventory_honors_required_false_for_a_missing_codex_raw_memories_fi
         state_dir=tmp_path / "state", db_path=tmp_path / "state" / "index.db",
     )
     config = AppConfig(
-        policies={"codex_raw_memories": policy}, overrides=Overrides(documents={}, claude_slug_aliases={}, repo_identity_aliases={}),
+        policies={"codex_raw_memories": policy}, overrides=Overrides(documents={}, claude_slug_aliases={}),
         local=local,
     )
 
@@ -258,91 +258,31 @@ def _assert_unique_repo_common_dirs(report):
     assert len(dirs) == len(set(dirs)), f"duplicate common_dir(s): {dirs}"
 
 
-def test_run_inventory_two_clones_in_one_scan_root_collapse_to_one_ambiguous_source(tmp_path, gitutil):
-    # Wave 2 item 1: two independent clones of the same remote under ONE scan root are two
-    # distinct common_dir groups, each correctly marked ambiguous by discover_repos()'s own
-    # within-call pass — but run_inventory() used to build ONE SourceInventory row PER
-    # common_dir, giving two rows with the IDENTICAL source_root_id
-    # "superpowers_docs:repo:<identity>". Exactly one row must exist per (kind, repo_identity).
+def test_run_inventory_two_clones_are_two_ok_sources_whichever_scan_roots_see_them(tmp_path, gitutil):
+    # Spec v3.3: independent clones have different common_dirs, so different repo-local
+    # identities; a shared remote no longer makes them ambiguous. Whether one scan root sees
+    # both, each clone is its own scan root, or the roots overlap, and in either listing
+    # order, the result is the same: two ok repos, two ok source rows.
     clone_a = tmp_path / "clone-a"
     clone_b = tmp_path / "clone-b"
-    gitutil.init_repo(clone_a)
-    gitutil.set_remote(clone_a, "https://github.com/acme/repo.git")
-    gitutil.init_repo(clone_b)
-    gitutil.set_remote(clone_b, "https://github.com/acme/repo.git")
-    scan_root = ScanRoot(scan_root_id="pg", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
-    config = _config(tmp_path, scan_roots=[scan_root], discovered_sources=[DiscoveredSource(kind="superpowers_docs", scan_root_id="pg")])
+    for clone in (clone_a, clone_b):
+        gitutil.init_repo(clone)
+        gitutil.set_remote(clone, "https://github.com/acme/repo.git")
+    outer = ScanRoot(scan_root_id="outer", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    root_a = ScanRoot(scan_root_id="a", path=clone_a, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    root_b = ScanRoot(scan_root_id="b", path=clone_b, max_depth=5, exclude_dirs=(), follow_symlinks=False)
 
-    report = run_inventory(config)
-
-    superpowers_sources = [s for s in report.sources if s.kind == "superpowers_docs"]
-    assert len(superpowers_sources) == 1
-    assert superpowers_sources[0].enumeration_error is not None
-    _assert_unique_source_root_ids(report)
-    assert len(report.repos) == 2
-    _assert_unique_repo_common_dirs(report)
-    assert all(r.status == "ambiguous" for r in report.repos)
-
-
-def test_run_inventory_two_clones_across_two_scan_roots_collapse_to_one_ambiguous_source(tmp_path, gitutil):
-    # Wave 2 item 1: the same collision as above, but the two clones are each the SOLE
-    # discovery under their OWN scan root — discover_repos() never sees both at once, so
-    # neither individual call can detect the collision. It can only be detected globally,
-    # across the union of every scan root's results.
-    clone_a = tmp_path / "clone-a"
-    clone_b = tmp_path / "clone-b"
-    gitutil.init_repo(clone_a)
-    gitutil.set_remote(clone_a, "https://github.com/acme/repo.git")
-    gitutil.init_repo(clone_b)
-    gitutil.set_remote(clone_b, "https://github.com/acme/repo.git")
-    scan_root_a = ScanRoot(scan_root_id="a", path=clone_a, max_depth=5, exclude_dirs=(), follow_symlinks=False)
-    scan_root_b = ScanRoot(scan_root_id="b", path=clone_b, max_depth=5, exclude_dirs=(), follow_symlinks=False)
-    discovered = [
-        DiscoveredSource(kind="superpowers_docs", scan_root_id="a"),
-        DiscoveredSource(kind="superpowers_docs", scan_root_id="b"),
-    ]
-    config = _config(tmp_path, scan_roots=[scan_root_a, scan_root_b], discovered_sources=discovered)
-
-    report = run_inventory(config)
-
-    superpowers_sources = [s for s in report.sources if s.kind == "superpowers_docs"]
-    assert len(superpowers_sources) == 1
-    assert superpowers_sources[0].enumeration_error is not None
-    _assert_unique_source_root_ids(report)
-    assert len(report.repos) == 2
-    _assert_unique_repo_common_dirs(report)
-    assert all(r.status == "ambiguous" for r in report.repos)
-
-
-def test_run_inventory_overlapping_scan_roots_colliding_clone_is_order_independent(tmp_path, gitutil):
-    # Wave 2 item 1: scan_root "outer" sees BOTH clones at once (detects the collision
-    # itself, within discover_repos()); scan_root "inner" is scoped directly at clone_b, so
-    # it reports clone_b "ok" (it cannot see clone_a to detect any collision). Whichever
-    # discovered_sources entry used to be listed FIRST decided which status won the
-    # per-common_dir dedup for clone_b — the final result must be identical (one ambiguous
-    # source row, both common_dirs listed once each) regardless of that order.
-    clone_a = tmp_path / "clone-a"
-    clone_b = tmp_path / "clone-b"
-    gitutil.init_repo(clone_a)
-    gitutil.set_remote(clone_a, "https://github.com/acme/repo.git")
-    gitutil.init_repo(clone_b)
-    gitutil.set_remote(clone_b, "https://github.com/acme/repo.git")
-    outer_scan_root = ScanRoot(scan_root_id="outer", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
-    inner_scan_root = ScanRoot(scan_root_id="inner", path=clone_b, max_depth=5, exclude_dirs=(), follow_symlinks=False)
-
-    orderings = [
-        [DiscoveredSource(kind="superpowers_docs", scan_root_id="inner"), DiscoveredSource(kind="superpowers_docs", scan_root_id="outer")],
-        [DiscoveredSource(kind="superpowers_docs", scan_root_id="outer"), DiscoveredSource(kind="superpowers_docs", scan_root_id="inner")],
-    ]
-    for discovered in orderings:
-        config = _config(tmp_path, scan_roots=[outer_scan_root, inner_scan_root], discovered_sources=discovered)
-        report = run_inventory(config)
-        superpowers_sources = [s for s in report.sources if s.kind == "superpowers_docs"]
-        assert len(superpowers_sources) == 1
-        assert superpowers_sources[0].enumeration_error is not None
-        assert "ambiguous" in superpowers_sources[0].enumeration_error
+    results = []
+    for roots in ([outer], [root_a, root_b], [outer, root_b], [root_b, outer]):
+        discovered = [DiscoveredSource(kind="superpowers_docs", scan_root_id=r.scan_root_id) for r in roots]
+        report = run_inventory(_config(tmp_path, scan_roots=roots, discovered_sources=discovered))
         _assert_unique_source_root_ids(report)
         _assert_unique_repo_common_dirs(report)
+        assert sorted(r.status for r in report.repos) == ["ok", "ok"]
+        assert len(report.sources) == 2
+        assert all(s.enumeration_error is None for s in report.sources)
+        results.append(sorted(s.source_root_id for s in report.sources))
+    assert all(r == results[0] for r in results)
 
 
 def test_run_inventory_merges_main_and_worktree_observations_by_evidence_independent_of_scan_root_naming(tmp_path, gitutil):
@@ -439,69 +379,11 @@ def test_run_inventory_corrupt_repo_seen_through_a_symlinked_scan_root_spelling_
     _assert_unique_repo_common_dirs(report)
 
 
-def test_run_inventory_extra_scan_root_seeing_a_subset_of_the_evidence_cannot_turn_ambiguous_into_ok(tmp_path, gitutil):
-    # Wave 4 W2 class: the merged state must be a function of the UNION of evidence. Scan
-    # root "x" sees the main checkout AND a worktree whose per-worktree remote differs
-    # (conflicting identities -> ambiguous). Scan root "y" sees only the main checkout --
-    # no new evidence -- yet merging x's already-classified record (identity collapsed to
-    # one string, main_checkout dropped) with y's "ok" record used to yield "ok".
-    container = tmp_path / "scan"
-    main = container / "main"
-    gitutil.init_repo(main)
-    gitutil.add_worktree(main, container / "wt", "feature")
-    gitutil.run_git(["config", "extensions.worktreeConfig", "true"], main)
-    gitutil.run_git(["config", "--worktree", "remote.origin.url", "https://github.com/acme/a.git"], main)
-    gitutil.run_git(["config", "--worktree", "remote.origin.url", "https://github.com/acme/b.git"], container / "wt")
-    x = ScanRoot(scan_root_id="x", path=container, max_depth=5, exclude_dirs=(), follow_symlinks=False)
-    y = ScanRoot(scan_root_id="y", path=main, max_depth=5, exclude_dirs=(), follow_symlinks=False)
-
-    only_x = run_inventory(_config(tmp_path, scan_roots=[x], discovered_sources=[DiscoveredSource(kind="superpowers_docs", scan_root_id="x")]))
-    x_and_y = run_inventory(_config(
-        tmp_path, scan_roots=[x, y],
-        discovered_sources=[DiscoveredSource(kind="superpowers_docs", scan_root_id="x"), DiscoveredSource(kind="superpowers_docs", scan_root_id="y")],
-    ))
-
-    for report in (only_x, x_and_y):
-        assert [r.status for r in report.repos] == ["ambiguous"]
-        # Wave 5 V1: one non-success row per candidate identity (a and b).
-        assert len(report.sources) == 2
-        assert all("ambiguous" in s.enumeration_error for s in report.sources)
-
-
-def test_run_inventory_gives_every_candidate_identity_of_an_ambiguous_repo_a_non_success_row(tmp_path, gitutil):
-    # Wave 5 V1: repo "one" is observed with remotes a (main) and b (worktree); repo "two"
-    # is a separate clone of b. b maps to two common_dirs, so both repos are ambiguous, and
-    # BOTH candidate identities get a non-success row -- otherwise b would have no row at
-    # all, and a later reconcile could read "no row" as "deleted".
-    container = tmp_path / "scan"
-    one = container / "one"
-    gitutil.init_repo(one)
-    gitutil.add_worktree(one, container / "one-wt", "feature")
-    gitutil.run_git(["config", "extensions.worktreeConfig", "true"], one)
-    gitutil.run_git(["config", "--worktree", "remote.origin.url", "https://github.com/acme/a.git"], one)
-    gitutil.run_git(["config", "--worktree", "remote.origin.url", "https://github.com/acme/b.git"], container / "one-wt")
-    two = container / "two"
-    gitutil.init_repo(two)
-    gitutil.set_remote(two, "https://github.com/acme/b.git")
-    scan_root = ScanRoot(scan_root_id="pg", path=container, max_depth=5, exclude_dirs=(), follow_symlinks=False)
-
-    report = run_inventory(_config(tmp_path, scan_roots=[scan_root], discovered_sources=[DiscoveredSource(kind="superpowers_docs", scan_root_id="pg")]))
-
-    assert all(s.enumeration_error is not None for s in report.sources), report.sources
-    assert all(r.status == "ambiguous" for r in report.repos)
-    assert {s.source_root_id for s in report.sources} == {
-        "superpowers_docs:repo:remote:github.com/acme/a",
-        "superpowers_docs:repo:remote:github.com/acme/b",
-    }
-    _assert_unique_source_root_ids(report)
-
-
 def test_classify_repo_evidence_is_one_record_per_common_dir_for_every_evidence_mix():
-    # Wave 4 W2: classification must be total -- one record per common_dir whatever the
-    # evidence -- and a function of the evidence SET only: no dependence on input order or
-    # on scan_root_id naming (beyond the informational lowest scan_root_id). A git
-    # rejection anywhere keeps that common_dir git_error (never ok, never ambiguous);
-    # conflicting identities or main checkouts are ambiguous.
+    # One record per common_dir whatever the evidence, and a function of the evidence SET
+    # only: no dependence on input order or on scan_root_id naming (beyond the informational
+    # lowest scan_root_id). A git rejection anywhere keeps that common_dir git_error (never
+    # ok, never ambiguous); a common_dir seen only through worktrees is ambiguous.
     import hashlib
     from itertools import permutations
 
@@ -511,17 +393,19 @@ def test_classify_repo_evidence_is_one_record_per_common_dir_for_every_evidence_
     corrupt = Path("/r/corrupt")
     shared = Path("/r/shared/.git")
     two = Path("/r/two/.git")
-    shared_main = GitInfo(toplevel=Path("/r/shared"), common_dir=shared, is_main_checkout=True, remote="https://github.com/acme/s.git")
-    two_main = GitInfo(toplevel=Path("/r/two"), common_dir=two, is_main_checkout=True, remote="https://github.com/acme/a.git")
-    two_worktree = GitInfo(toplevel=Path("/r/two-wt"), common_dir=two, is_main_checkout=False, remote="https://github.com/acme/b.git")
+    three = Path("/r/three/.git")
+    shared_main = GitInfo(toplevel=Path("/r/shared"), common_dir=shared, is_main_checkout=True)
+    two_main = GitInfo(toplevel=Path("/r/two"), common_dir=two, is_main_checkout=True)
+    two_worktree = GitInfo(toplevel=Path("/r/two-wt"), common_dir=two, is_main_checkout=False)
+    three_worktree = GitInfo(toplevel=Path("/r/three-wt"), common_dir=three, is_main_checkout=False)
     evidence = [
         RepoEvidence("x", corrupt, None),
         RepoEvidence("y", corrupt, None),
         RepoEvidence("x", shared, None),
         RepoEvidence("y", shared, shared_main),
         RepoEvidence("x", two, two_main),
-        RepoEvidence("x", two, two_worktree),
-        RepoEvidence("y", two, two_main),
+        RepoEvidence("y", two, two_worktree),
+        RepoEvidence("x", three, three_worktree),
     ]
 
     results = {tuple(classify_repo_evidence(list(order))) for order in permutations(evidence)}
@@ -529,11 +413,15 @@ def test_classify_repo_evidence_is_one_record_per_common_dir_for_every_evidence_
     assert len(results) == 1
     (records,) = results
     by_dir = {r.common_dir: r for r in records}
-    assert len(records) == len(by_dir) == 3
-    expected_corrupt_identity = "git-error:" + hashlib.sha256(str(corrupt).encode("utf-8")).hexdigest()[:16]
-    assert (by_dir[corrupt].status, by_dir[corrupt].repo_identity, by_dir[corrupt].scan_root_id) == ("git_error", expected_corrupt_identity, "x")
+    assert len(records) == len(by_dir) == 4
+
+    def digest(path):
+        return hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
+
+    assert (by_dir[corrupt].status, by_dir[corrupt].repo_identity, by_dir[corrupt].scan_root_id) == ("git_error", f"git-error:{digest(corrupt)}", "x")
     assert (by_dir[shared].status, by_dir[shared].main_checkout) == ("git_error", None)
-    assert (by_dir[two].status, by_dir[two].main_checkout, by_dir[two].repo_identity) == ("ambiguous", None, "remote:github.com/acme/a")
+    assert (by_dir[two].status, by_dir[two].main_checkout, by_dir[two].repo_identity) == ("ok", Path("/r/two"), f"repo-local:{digest(two)}")
+    assert (by_dir[three].status, by_dir[three].main_checkout) == ("ambiguous", None)
 
 
 def test_run_inventory_marks_ambiguous_repo_with_enumeration_error_not_clean_empty(tmp_path, gitutil):
@@ -582,7 +470,7 @@ def test_run_inventory_marks_ambiguous_remember_notes_repo_with_enumeration_erro
         wake=WakeSettings(), state_dir=tmp_path / "state", db_path=tmp_path / "state" / "index.db",
     )
     config = AppConfig(
-        policies={"remember_notes": remember_policy}, overrides=Overrides(documents={}, claude_slug_aliases={}, repo_identity_aliases={}),
+        policies={"remember_notes": remember_policy}, overrides=Overrides(documents={}, claude_slug_aliases={}),
         local=local,
     )
 
@@ -610,70 +498,34 @@ def test_run_inventory_reports_enumeration_error_for_missing_scan_root_path(tmp_
 
 
 def test_run_inventory_scan_root_error_row_id_does_not_collide_with_a_repo_identity(tmp_path, gitutil, write_bytes_file):
-    # Wave 3 R1: a scan-root discovery error row used to be "{kind}:{scan_root_id}" --
-    # the SAME namespace as a successful repo row's "{kind}:{repo_identity}". A scan_root_id
-    # that happens to literally equal another repo's identity (e.g. a normalized remote
-    # string) collided with that repo's row.
+    # Wave 3 R1 / wave 4 W1: a scan-root error row and a repo row carry different fixed tags
+    # right after "{kind}:" ("scan-root-error:" vs "repo:"), so no scan_root_id can forge a
+    # repo row id -- not even one equal to the repo's identity, or one that spells out
+    # "repo:" plus the identity.
+    from agent_context.adapters.discovery import discover_repos
+
     repo = tmp_path / "repo-a"
     gitutil.init_repo(repo)
-    gitutil.set_remote(repo, "https://github.com/acme/repo.git")
     write_bytes_file(repo / "docs" / "superpowers" / "plans" / "a.md", b"# A\n")
+    (record,) = discover_repos(ScanRoot(scan_root_id="probe", path=repo, max_depth=1, exclude_dirs=(), follow_symlinks=False))
+    identity = record.repo_identity
 
     good_scan_root = ScanRoot(scan_root_id="good", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
-    # This scan_root_id is deliberately chosen to equal the repo's own repo_identity string.
-    colliding_scan_root = ScanRoot(
-        scan_root_id="github.com/acme/repo", path=tmp_path / "does-not-exist",
-        max_depth=5, exclude_dirs=(), follow_symlinks=False,
-    )
-    discovered = [
-        DiscoveredSource(kind="superpowers_docs", scan_root_id="good"),
-        DiscoveredSource(kind="superpowers_docs", scan_root_id="github.com/acme/repo"),
-    ]
-    config = _config(tmp_path, scan_roots=[good_scan_root, colliding_scan_root], discovered_sources=discovered)
+    forged_ids = [identity, f"repo:{identity}"]
+    failing = [ScanRoot(scan_root_id=i, path=tmp_path / "does-not-exist", max_depth=5, exclude_dirs=(), follow_symlinks=False) for i in forged_ids]
+    discovered = [DiscoveredSource(kind="superpowers_docs", scan_root_id=r.scan_root_id) for r in [good_scan_root, *failing]]
 
-    report = run_inventory(config)
-
-    ids = [s.source_root_id for s in report.sources]
-    assert len(ids) == len(set(ids)), f"duplicate source_root_id(s): {ids}"
-    assert "superpowers_docs:repo:remote:github.com/acme/repo" in ids
-    error_rows = [s for s in report.sources if s.enumeration_error is not None]
-    assert len(error_rows) == 1
-    assert error_rows[0].source_root_id == "superpowers_docs:scan-root-error:github.com/acme/repo"
-
-
-def test_run_inventory_scan_root_error_row_id_does_not_collide_with_a_host_port_remote_identity(tmp_path, gitutil, write_bytes_file):
-    # Wave 4 W1: normalize_remote() keeps host:port, so the remote
-    # "https://scan-root-error:443/acme/repo.git" normalizes to the identity
-    # "scan-root-error:443/acme/repo" -- and a failing scan root whose id is "443/acme/repo"
-    # produced the error row "superpowers_docs:scan-root-error:443/acme/repo", identical to
-    # the repo row "superpowers_docs:" + identity. Each id family now carries its own fixed
-    # tag right after "{kind}:" ("repo:" vs "scan-root-error:"), which no identity or
-    # scan_root_id content can forge.
-    repo = tmp_path / "repo-a"
-    gitutil.init_repo(repo)
-    gitutil.set_remote(repo, "https://scan-root-error:443/acme/repo.git")
-    write_bytes_file(repo / "docs" / "superpowers" / "plans" / "a.md", b"# A\n")
-    good_scan_root = ScanRoot(scan_root_id="good", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
-    failing_scan_root = ScanRoot(
-        scan_root_id="443/acme/repo", path=tmp_path / "does-not-exist", max_depth=5, exclude_dirs=(), follow_symlinks=False,
-    )
-    discovered = [
-        DiscoveredSource(kind="superpowers_docs", scan_root_id="good"),
-        DiscoveredSource(kind="superpowers_docs", scan_root_id="443/acme/repo"),
-    ]
-    config = _config(tmp_path, scan_roots=[good_scan_root, failing_scan_root], discovered_sources=discovered)
-
-    report = run_inventory(config)
+    report = run_inventory(_config(tmp_path, scan_roots=[good_scan_root, *failing], discovered_sources=discovered))
 
     _assert_unique_source_root_ids(report)
     rows = {s.source_root_id: s for s in report.sources}
     assert set(rows) == {
-        "superpowers_docs:repo:remote:scan-root-error:443/acme/repo",
-        "superpowers_docs:scan-root-error:443/acme/repo",
+        f"superpowers_docs:repo:{identity}",
+        f"superpowers_docs:scan-root-error:{identity}",
+        f"superpowers_docs:scan-root-error:repo:{identity}",
     }
-    assert rows["superpowers_docs:repo:remote:scan-root-error:443/acme/repo"].enumeration_error is None
-    assert rows["superpowers_docs:repo:remote:scan-root-error:443/acme/repo"].file_count == 1
-    assert rows["superpowers_docs:scan-root-error:443/acme/repo"].enumeration_error is not None
+    assert rows[f"superpowers_docs:repo:{identity}"].enumeration_error is None
+    assert rows[f"superpowers_docs:repo:{identity}"].file_count == 1
 
 
 def test_known_kinds_contain_no_colon_so_generated_id_tags_are_positionally_fixed():
@@ -693,9 +545,11 @@ def test_run_inventory_fails_loud_when_two_rows_share_a_source_root_id(tmp_path,
     import agent_context.inventory as inventory_module
     from agent_context.adapters.discovery import repo_source_root_id
 
+    from agent_context.adapters.discovery import discover_repos
+
     repo = tmp_path / "repo-a"
     gitutil.init_repo(repo)
-    gitutil.set_remote(repo, "https://github.com/acme/repo.git")
+    (record,) = discover_repos(ScanRoot(scan_root_id="probe", path=repo, max_depth=1, exclude_dirs=(), follow_symlinks=False))
     good_scan_root = ScanRoot(scan_root_id="good", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
     failing_scan_root = ScanRoot(scan_root_id="bad", path=tmp_path / "does-not-exist", max_depth=5, exclude_dirs=(), follow_symlinks=False)
     discovered = [
@@ -705,13 +559,13 @@ def test_run_inventory_fails_loud_when_two_rows_share_a_source_root_id(tmp_path,
     config = _config(tmp_path, scan_roots=[good_scan_root, failing_scan_root], discovered_sources=discovered)
     monkeypatch.setattr(
         inventory_module, "scan_root_error_source_root_id",
-        lambda kind, scan_root_id: repo_source_root_id(kind, "remote:github.com/acme/repo"),
+        lambda kind, scan_root_id: repo_source_root_id(kind, record.repo_identity),
     )
 
     with pytest.raises(inventory_module.DuplicateSourceRootIdError) as excinfo:
         run_inventory(config)
 
-    assert "superpowers_docs:repo:remote:github.com/acme/repo" in str(excinfo.value)
+    assert f"superpowers_docs:repo:{record.repo_identity}" in str(excinfo.value)
 
 
 def test_run_inventory_nested_permission_error_fails_only_that_source(tmp_path, write_bytes_file, monkeypatch):
@@ -796,7 +650,7 @@ def test_run_inventory_reports_unknown_ownership_count_for_orphan_auto_memory_sl
     )
     config = AppConfig(
         policies={"claude_auto_memory": auto_memory_policy},
-        overrides=Overrides(documents={}, claude_slug_aliases={}, repo_identity_aliases={}),
+        overrides=Overrides(documents={}, claude_slug_aliases={}),
         local=local,
     )
 
@@ -844,7 +698,7 @@ def test_run_inventory_completes_with_ownership_unknown_and_manual_only_when_ind
     )
     config = AppConfig(
         policies={"claude_auto_memory": auto_memory_policy},
-        overrides=Overrides(documents={}, claude_slug_aliases={}, repo_identity_aliases={}),
+        overrides=Overrides(documents={}, claude_slug_aliases={}),
         local=local,
     )
 
@@ -908,7 +762,7 @@ def test_run_inventory_ownership_unknown_and_manual_only_when_a_resolved_alias_c
     )
     config = AppConfig(
         policies={"claude_auto_memory": auto_memory_policy},
-        overrides=Overrides(documents={}, claude_slug_aliases={slug: "alias-project"}, repo_identity_aliases={}),
+        overrides=Overrides(documents={}, claude_slug_aliases={slug: "alias-project"}),
         local=local,
     )
 
@@ -1226,7 +1080,7 @@ def test_run_inventory_counts_status_against_policy_status_map(tmp_path, write_b
         state_dir=tmp_path / "state", db_path=tmp_path / "state" / "index.db",
     )
     config = AppConfig(
-        policies={"approved_memory": policy}, overrides=Overrides(documents={}, claude_slug_aliases={}, repo_identity_aliases={}),
+        policies={"approved_memory": policy}, overrides=Overrides(documents={}, claude_slug_aliases={}),
         local=local,
     )
 
@@ -1319,3 +1173,98 @@ def test_run_inventory_metadata_type_text_occurrence_counts_both_forms_without_d
     counts = report.sources[0].fields["metadata.type"]
     assert counts.files_with_text_occurrence == 1
     assert counts.occurrence_count == 2
+
+
+# --- Wave 7 (spec v3.3): local repo identity only ---
+
+def test_main_checkout_and_two_worktrees_share_one_repo_local_identity_across_every_entry_point(tmp_path, gitutil, write_bytes_file):
+    from agent_context.adapters.artifacts import SuperpowersDocsAdapter
+    from agent_context.adapters.base import AdapterContext, read_snapshot
+    from agent_context.ownership.resolver import ProjectResolver, directory_project_id
+    from agent_context.ownership.slug import SlugDirectoryIndex, claude_slug
+
+    container = tmp_path / "scan"
+    main = container / "main"
+    gitutil.init_repo(main)
+    gitutil.set_remote(main, "https://github.com/acme/repo.git")
+    worktrees = [container / "wt1", container / "wt2"]
+    for i, worktree in enumerate(worktrees):
+        gitutil.add_worktree(main, worktree, f"feature-{i}")
+    write_bytes_file(main / "docs" / "superpowers" / "plans" / "a.md", b"# A\n")
+    scan_root = ScanRoot(scan_root_id="pg", path=container, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+
+    report = run_inventory(_config(tmp_path, scan_roots=[scan_root], discovered_sources=[DiscoveredSource(kind="superpowers_docs", scan_root_id="pg")]))
+
+    (repo,) = report.repos
+    assert repo.status == "ok"
+    identity = repo.repo_identity
+    assert identity.startswith("repo-local:")
+    (row,) = report.sources
+    assert row.source_root_id == f"superpowers_docs:repo:{identity}"
+    assert row.ownership_counts == {"resolved": 1}
+
+    checkouts = [main, *worktrees]
+    index = SlugDirectoryIndex(dirs_by_slug={claude_slug(d.resolve()): (d.resolve(),) for d in checkouts})
+    resolver = ProjectResolver(Overrides(documents={}, claude_slug_aliases={}), slug_index=index)
+    ctx = AdapterContext(root=None, repo=repo, policy=_superpowers_policy())
+    (source_file,) = SuperpowersDocsAdapter().enumerate(ctx, repo.main_checkout)
+    doc = SuperpowersDocsAdapter().parse(read_snapshot(source_file, repo.main_checkout, max_bytes=10**6, chunked=False), ctx)
+
+    seen = {resolver.resolve_hints(doc.ownership_hints).project_id}
+    for checkout in checkouts:
+        seen.add(resolver.for_path(checkout).project_id)
+        seen.add(directory_project_id(checkout))
+        seen.add(resolver.for_claude_slug(claude_slug(checkout.resolve())).project_id)
+        assert identity in resolver.session_context(checkout).project_ids
+    assert seen == {identity}
+
+
+def test_git_failure_is_a_separate_git_error_source_and_recovery_has_no_duplicate_sources(tmp_path, gitutil, write_bytes_file):
+    repo = tmp_path / "scan" / "repo"
+    gitutil.init_repo(repo)
+    write_bytes_file(repo / "docs" / "superpowers" / "plans" / "a.md", b"# A\n")
+    scan_root = ScanRoot(scan_root_id="pg", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    config = _config(tmp_path, scan_roots=[scan_root], discovered_sources=[DiscoveredSource(kind="superpowers_docs", scan_root_id="pg")])
+
+    healthy = run_inventory(config)
+    (ok_row,) = healthy.sources
+    assert ok_row.enumeration_error is None and ok_row.file_count == 1
+
+    head = repo / ".git" / "HEAD"
+    saved = head.read_bytes()
+    head.unlink()  # git no longer recognizes the directory
+    broken = run_inventory(config)
+    (error_row,) = broken.sources
+    assert [r.status for r in broken.repos] == ["git_error"]
+    assert error_row.source_root_id.startswith("superpowers_docs:repo:git-error:")
+    assert error_row.source_root_id != ok_row.source_root_id
+    # Non-success, never a clean empty enumeration: Plan 2 must not delete the old source.
+    assert error_row.enumeration_error is not None
+    assert error_row.file_count == 0
+
+    head.write_bytes(saved)
+    recovered = run_inventory(config)
+    assert [s.source_root_id for s in recovered.sources] == [ok_row.source_root_id]
+    assert recovered.sources[0].enumeration_error is None and recovered.sources[0].file_count == 1
+
+
+def test_source_root_ids_use_fixed_tags_and_there_is_one_row_per_repo(tmp_path, gitutil):
+    import re
+
+    for name in ("clone-a", "clone-b"):
+        gitutil.init_repo(tmp_path / "scan" / name)
+        gitutil.set_remote(tmp_path / "scan" / name, "https://github.com/acme/repo.git")
+    (tmp_path / "scan" / "corrupt" / ".git").mkdir(parents=True)
+    good = ScanRoot(scan_root_id="pg", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    bad = ScanRoot(scan_root_id="gone", path=tmp_path / "missing", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    discovered = [DiscoveredSource(kind="superpowers_docs", scan_root_id="pg"), DiscoveredSource(kind="superpowers_docs", scan_root_id="gone")]
+
+    report = run_inventory(_config(tmp_path, scan_roots=[good, bad], discovered_sources=discovered))
+
+    _assert_unique_source_root_ids(report)
+    ids = sorted(s.source_root_id for s in report.sources)
+    assert len(ids) == len(report.repos) + 1  # one row per RepoRecord, plus the scan-root error row
+    assert sum(bool(re.fullmatch(r"superpowers_docs:repo:repo-local:[0-9a-f]{16}", i)) for i in ids) == 2
+    assert sum(bool(re.fullmatch(r"superpowers_docs:repo:git-error:[0-9a-f]{16}", i)) for i in ids) == 1
+    assert "superpowers_docs:scan-root-error:gone" in ids
+    assert sorted(r.status for r in report.repos) == ["git_error", "ok", "ok"]

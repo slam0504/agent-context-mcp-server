@@ -8,6 +8,7 @@ never from inside parse() itself, which must stay a pure function.
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,13 +53,27 @@ class SessionContext:
     error: str | None
 
 
-def repo_project_id(info: GitInfo, overrides: Overrides) -> str:
+# Bump when the ownership rules change. ownership_resolver_fingerprint() combines it with
+# the claude_project_slug alias set, so Plan 2 knows that a changed alias (or rule) means
+# every document's ownership must be resolved again (spec 3.7, ingest_fingerprint item 5).
+OWNERSHIP_RESOLVER_VERSION = "2"
+
+
+def ownership_resolver_fingerprint(overrides: Overrides) -> str:
+    payload = json.dumps(
+        {"version": OWNERSHIP_RESOLVER_VERSION, "claude_project_slug": sorted(overrides.claude_slug_aliases.items())},
+        sort_keys=True, ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def repo_project_id(info: GitInfo) -> str:
     # Same constructor and mapping as discovery and for_repo_identity() (ownership.identity),
     # so a repo entered from its GitInfo and from its RepoRecord identity gets one project_id.
-    return project_id_for_identity(identity_for_git_info(info), overrides.repo_identity_aliases)
+    return project_id_for_identity(identity_for_git_info(info))
 
 
-def directory_project_id(d: Path, overrides: Overrides) -> str:
+def directory_project_id(d: Path) -> str:
     # strict=True: ownership identity must be TRUSTWORTHY, not a best-effort guess — a
     # PermissionError on an intermediate path component must never silently produce a
     # (possibly wrong) "dir:<hash>" identity. May raise OSError; every public
@@ -73,7 +88,7 @@ def directory_project_id(d: Path, overrides: Overrides) -> str:
     resolved = canonical_path(d, strict=True)
     info = git_info(resolved)
     if info is not None:
-        return repo_project_id(info, overrides)
+        return repo_project_id(info)
     digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:16]
     return f"dir:{digest}"
 
@@ -94,6 +109,10 @@ class ProjectResolver:
     def __init__(self, overrides: Overrides, slug_index: SlugDirectoryIndex | None = None) -> None:
         self._overrides = overrides
         self._slug_index = slug_index if slug_index is not None else SlugDirectoryIndex(dirs_by_slug={})
+
+    @property
+    def fingerprint(self) -> str:
+        return ownership_resolver_fingerprint(self._overrides)
 
     def for_claude_slug(self, slug: str) -> OwnershipResult:
         # An alias must not silently override forward evidence: gather every applicable
@@ -122,7 +141,7 @@ class ProjectResolver:
             # the directory) is what lets merge() step 1 above see it and fail closed instead
             # of letting the alias or another matching directory silently win.
             try:
-                project_id = directory_project_id(d, self._overrides)
+                project_id = directory_project_id(d)
             except OSError as exc:
                 claims.append(OwnershipClaim(rule="resolution_error", project_id=None, evidence=str(exc)))
                 continue
@@ -141,10 +160,10 @@ class ProjectResolver:
         try:
             info = git_info(path)
             if info is not None:
-                project_id = repo_project_id(info, self._overrides)
+                project_id = repo_project_id(info)
                 claim = OwnershipClaim(rule="git_repo", project_id=project_id, evidence=str(info.common_dir))
                 return OwnershipResult(status="resolved", project_id=project_id, claims=(claim,))
-            project_id = directory_project_id(path, self._overrides)
+            project_id = directory_project_id(path)
             claim = OwnershipClaim(rule="directory", project_id=project_id, evidence=str(path))
             return OwnershipResult(status="resolved", project_id=project_id, claims=(claim,))
         except OSError as exc:
@@ -159,11 +178,11 @@ class ProjectResolver:
             )
 
     def for_repo_identity(self, repo_identity: str) -> OwnershipResult:
-        # Wave 5 V2: repo_identity is a tagged union (ownership.identity). An untagged,
-        # unknown-tag, malformed or git-error identity is never guessed to be a remote:
-        # fail closed to unknown with a visible resolution_error claim.
+        # repo_identity is "repo-local:<hash>" (ownership.identity). A git-error, malformed
+        # or unknown identity never resolves: fail closed to unknown with a visible
+        # resolution_error claim.
         try:
-            project_id = project_id_for_identity(repo_identity, self._overrides.repo_identity_aliases)
+            project_id = project_id_for_identity(repo_identity)
         except InvalidRepoIdentity as exc:
             return OwnershipResult(
                 status="unknown", project_id=None,
@@ -221,7 +240,7 @@ class ProjectResolver:
             # otherwise untrustworthy. claude_slug() itself is pure (regex on a string, no
             # I/O), so computing it from each already-canonicalized `d` is free.
             dirs = _self_and_ancestor_dirs(cwd)
-            project_ids = {directory_project_id(d, self._overrides) for d in dirs}
+            project_ids = {directory_project_id(d) for d in dirs}
             for d in dirs:
                 alias = self._overrides.claude_slug_aliases.get(claude_slug(d))
                 if alias is not None:
