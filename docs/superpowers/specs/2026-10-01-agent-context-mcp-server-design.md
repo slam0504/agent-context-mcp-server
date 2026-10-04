@@ -1,6 +1,6 @@
 # agent-context-mcp-server 設計規格
 
-- 版本：v3.3（2026-10-04）
+- 版本：v3.4（2026-10-04）
 - 狀態：待使用者審閱（v1、v2 審閱未通過，修改內容見第 11 章）
 - 適用範圍：單機、本機使用；Claude Code 與 Codex 兩個 host
 
@@ -238,7 +238,7 @@ parse(SourceSnapshot, adapter_context)  -> ParsedDocument
 
 - `source-policies.yaml`：每種 `source_kind` 的 trust ceiling、預設值、白名單相對路徑 glob、status 對照表。
 - `metadata-overrides.yaml`：分成兩個獨立 namespace：
-  - `documents:`：逐檔 metadata override，以 `(source_root_id, relative_path)` 指定文件。
+  - `documents:`：逐檔 metadata override，以 `(source_root_id, relative_path)` 指定文件。`source_root_id` 只能是 `sources.local.yaml` 的 `roots[]` 明確列出的 static root；discovery 產生的 `{kind}:repo:repo-local:<hash>` / `{kind}:repo:git-error:<hash>` 等 generated id 在 MVP 不支援（會被現有「unknown source_root_id」設定驗證拒絕），留作 backlog，非永久排除。
   - `project_aliases:`：Claude 專案 slug 到 `project_id` 的對應（`claude_project_slug`，見 3.4）；repo 不設定 alias。內容變多時再拆成 `project-identities.yaml`。
 
 只放本機：
@@ -277,6 +277,14 @@ project_aliases:
 
 alias 必須一對一；同一個 slug 指向多個 project 時，設定驗證直接失敗。`project_aliases` 只有 `claude_project_slug`，repo 不設定 alias。
 
+**alias 契約**（codex-reviewer 決定，mailroom msg 925）：
+
+1. alias 指定的是 auto memory 的 `project_id`；絕不改寫 repo 自己的 `project_id`。
+2. 沒有正向比對結果時，alias 的 target 直接成為 `project_id`；因此可以刻意指向目前的 `repo-local:<hash>` 或 `dir:<hash>`，用來合併搬移後專案的新舊範圍（moved projects）。
+3. 正向比對結果與 alias 的 target 相同時 resolved；不同時 conflict。
+4. `repo-local:` 與 `dir:` 這兩種值綁定本機路徑與機器：搬移 repo 或換機器後必須更新，不保證跨機器可攜。
+5. alias 值的驗證規則：必須是非空字串；若使用保留 tag，必須是該 tag 的 canonical 形式（`repo-local:<16 位小寫十六進位>` 或 `dir:<16 位小寫十六進位>`），`git-error:` 一律拒絕（即使 hash 格式正確）；未使用保留 tag 的自訂名稱（例如 `asurada`）維持允許。
+
 `project_id` 規則：
 
 - 位於 Git repo：`repo-local:<hash>`，與 3.3 的 repo identity 相同。
@@ -291,7 +299,7 @@ alias 必須一對一；同一個 slug 指向多個 project 時，設定驗證�
 - alias 的 target 與正向比對結果不同：conflict。
 - 有多個正向比對結果：conflict。
 
-限制：slug alias 只決定 auto memory 的歸屬，**不會**改寫 repo 的 `project_id`。例如 asurada 專案從 `playground/asurada`（舊路徑，目錄已不存在）搬到 `playground/project/asurada`（目前路徑，是 Git repo），兩個 slug 都設定 alias 到 `asurada`：
+例如 asurada 專案從 `playground/asurada`（舊路徑，目錄已不存在）搬到 `playground/project/asurada`（目前路徑，是 Git repo），兩個 slug 都設定 alias 到 `asurada`：
 
 - 舊 slug 已沒有對應的目錄，透過 alias 歸入 `asurada`。
 - 目前路徑開啟的 session，範圍同時包含 `asurada`（目前 slug 的 alias，有設定時）與 `repo-local:<hash>`；兩者是兩個獨立的 `project_id`，不合併成同一個專案：查詢 `asurada` 不會包含 repo 文件，查詢 `repo-local:<hash>` 也不會包含只歸入 `asurada` 的 auto memory。
@@ -1056,6 +1064,10 @@ eval/
 
 ## 11. 修訂紀錄
 
+- v3.4（2026-10-04）：依 Plan 2 前置決議修正（codex-reviewer，mailroom msg 925）。
+  - 3.2：`documents` override 的 `source_root_id` 只能是 `sources.local.yaml` 明確列出的 static root；discovery 產生的 `{kind}:repo:...` generated id 在 MVP 不支援，列為 backlog（非永久排除）。
+  - 3.4：新增「alias 契約」五點：alias 只指定 auto memory 的 `project_id`，不改寫 repo 自己的 `project_id`；沒有正向比對時 alias target 直接成為 `project_id`，可刻意指向目前的 `repo-local:<hash>`／`dir:<hash>` 以合併搬移後的新舊範圍；正向比對與 alias target 相同為 resolved、不同為 conflict；`repo-local:`／`dir:` 綁定本機路徑與機器，搬移或換機器後須更新，不保證跨機器可攜；新增 alias 值驗證規則（見下）。
+  - 新增 `project_aliases.claude_project_slug` 值的設定驗證：必須是非空字串；若值使用保留 tag，必須是該 tag 的 canonical 形式（`repo-local:<16 位小寫十六進位>` 或 `dir:<16 位小寫十六進位>`），`git-error:` 一律拒絕；未使用保留 tag 的自訂名稱（例如 `asurada`）維持允許。
 - v3.3（2026-10-04）：依使用者決定簡化 repo identity（codex-reviewer 契約審閱）。系統索引的是已在本機磁碟上的檔案，git remote 與 commit 不作為身分；Git 只用來區分 worktree 與主要 checkout。
   - 移除 v3.2 的 remote 身分機制：`normalize_remote`、`remote:` tag、`candidate_identities` 與 `project_aliases.repo_identity`（`repo_identity_aliases`）都已刪除。
   - 3.2、3.3、3.4：repo identity 只有 `repo-local:<hash>`；獨立 clone 是不同的 repo，不再因為來源相同而標成 `ambiguous`；`git_error` 的身分、刪除限制與 hash 碰撞時直接失敗；`project_aliases` 只有 `claude_project_slug`，並寫明 slug alias 不改寫 repo `project_id` 的限制。
