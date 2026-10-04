@@ -290,7 +290,11 @@ alias 必須一對一；同一個 slug 指向多個 project 時，設定驗證�
 - alias 的 target 與正向比對結果不同：conflict。
 - 有多個正向比對結果：conflict。
 
-限制：slug alias 只決定 auto memory 的歸屬，**不會**改寫 repo 的 `project_id`。例如 asurada repo 裡的文件屬於 `repo-local:<hash>`，alias 到 `asurada` 的 auto memory 屬於 `asurada`；在 asurada 目錄開啟的 session 會同時包含這兩個 `project_id`，但它們是兩個獨立的範圍，不合併成同一個專案：查詢 `asurada` 不會包含 repo 文件，查詢 `repo-local:<hash>` 也不會包含這些 auto memory。
+限制：slug alias 只決定 auto memory 的歸屬，**不會**改寫 repo 的 `project_id`。例如 asurada 專案從 `playground/asurada`（舊路徑，目錄已不存在）搬到 `playground/project/asurada`（目前路徑，是 Git repo），兩個 slug 都設定 alias 到 `asurada`：
+
+- 舊 slug 已沒有對應的目錄，透過 alias 歸入 `asurada`。
+- 目前路徑開啟的 session，範圍同時包含 `asurada`（目前 slug 的 alias，有設定時）與 `repo-local:<hash>`；兩者是兩個獨立的 `project_id`，不合併成同一個專案：查詢 `asurada` 不會包含 repo 文件，查詢 `repo-local:<hash>` 也不會包含只歸入 `asurada` 的 auto memory。
+- auto memory 的 slug 若仍正向命中現有的 repo（例如目前 slug 對應到 `repo-local:<hash>`），而 alias 的 target 不同，結果是 conflict，依 2.6 套用 `manual-only`。
 
 目前 session 的歸屬流程：
 
@@ -1056,6 +1060,7 @@ eval/
   - 3.2、3.3、3.4：repo identity 只有 `repo-local:<hash>`；獨立 clone 是不同的 repo，不再因為來源相同而標成 `ambiguous`；`git_error` 的身分、刪除限制與 hash 碰撞時直接失敗；`project_aliases` 只有 `claude_project_slug`，並寫明 slug alias 不改寫 repo `project_id` 的限制。
   - 3.7：ownership resolver 指紋納入 `claude_project_slug` alias 集合。
   - 5.1、5.2、5.6：identity 穩定性、manifest 的 `status` 值與機器相關 hash 的 golden test 處理方式。
+  - 3.3、3.4（後續修正）：canonical 路徑一律在解析 symlink 後，每一段採用檔案系統實際儲存的名稱；在大小寫不敏感的檔案系統上（例如 macOS APFS），同一個目錄以不同大小寫拼法進入時，`git-common-dir`、主要 checkout 判定、`repo-local`／`dir:` hash 與 Claude slug 都相同。3.4 的 asurada 範例改為舊、新路徑不同 slug 的情境，並寫明目前 slug 正向命中 repo 且 alias 不同時為 conflict。
 - v3.2（2026-10-04）：依 Plan 1 實作複審意見（codex-reviewer）修正。
   - （本項已在 v3.3 移除）3.3、3.4：repo identity 改為 `remote:`／`repo-local:`／`git-error:` 三種 tag 的封閉 union；同一個 common dir 的所有候選 identity 都參與衝突判定；`project_aliases.repo_identity` 的 key 改用完整的 `remote:` identity；明定 `project_id` 對應規則，無法解析時標為 `unknown`。
 - v3.1（2026-10-01）：依 v3 複審意見（codex-reviewer）修正。

@@ -1,10 +1,13 @@
 documents: {}
 
 project_aliases:
-  # These aliases only map Claude auto-memory slug directories to the project id "asurada".
-  # They do NOT rewrite a Git repo's project id: a repo is always "repo-local:<hash of its
-  # git-common-dir>", so documents of the asurada repo and memories aliased to "asurada" are
-  # two separate project scopes (spec 3.4).
+  # These aliases only map Claude auto-memory slugs to the project id "asurada"; they never
+  # rewrite a Git repo's project id (always "repo-local:<hash of its git-common-dir>").
+  # - An OLD slug whose directory no longer exists resolves through its alias to "asurada".
+  # - A session in the current path has both "asurada" (if the current slug is aliased) and
+  #   the repo's "repo-local:<hash>" in scope, as two separate project ids.
+  # - If a memory slug still forward-matches an existing repo and its alias target differs,
+  #   ownership is a conflict and the memory is manual-only (spec 3.4).
   claude_project_slug:
     "-Users-eason-tseng-playground-asurada": asurada
     "-Users-eason-tseng-playground-project-asurada": asurada
