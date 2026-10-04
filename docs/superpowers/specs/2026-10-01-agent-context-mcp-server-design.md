@@ -252,6 +252,7 @@ superpowers 文件與 `.remember/` 需要找出各個 repo，規則如下：
 - 掃描範圍只能來自 `sources.local.yaml` 明確列出的 root。
 - 每個 root 設定 `max_depth`、排除目錄清單與 `follow_symlinks: false`。
 - 發現 `.git` 目錄或 worktree 的 `.git` 檔案後，再以 Git 指令確認，不靠目錄名稱猜測。
+- **canonical 路徑**的定義（本規格所有以路徑產生的身分都使用它，包括 `git-common-dir`、主要 checkout 判定、`repo-local`／`git-error`／`dir:` hash 與 Claude slug）：先解析所有 symlink，再讓每一段已存在的路徑都採用檔案系統實際儲存的名稱。因此在大小寫不敏感的檔案系統（例如 macOS APFS）上，以不同大小寫拼法進入同一個目錄會得到同一個 canonical 路徑。會產生身分的路徑若無法驗證實際儲存的名稱（例如上層目錄無法讀取、也無法向系統取得實際路徑），一律 fail closed，不產生任何受信任的身分；只用來產生顯示字串的路徑可以沿用原本的拼法。
 - Git 只用來區分 worktree 與主要 checkout：以 canonical `git-common-dir` 分組，每組必須剛好有一個主要 checkout 才是 `ok`；只看到 worktree（主要 checkout 不在掃描範圍內）或無法唯一判定時標成 `ambiguous`，不自行選擇。同一個 common dir 被多個 scan root 觀察到時只算一個 repo。
 - repo identity 只有本機身分 `repo-local:<16 位小寫十六進位>`：取 canonical `git-common-dir` 的 SHA-256 前 16 碼，不使用原始絕對路徑。系統索引的是已在本機磁碟上的檔案，**不讀取、也不使用** git remote 或 commit 作為身分。同一個 repo 的主要 checkout 與所有 worktree 共用同一個 common dir，因此共用同一個 identity；彼此獨立的 clone 各有自己的 common dir，是不同的 repo，都可以是 `ok`，不會因為來源相同而標成 `ambiguous`。
 - identity 只在 canonical common dir 不變時穩定；搬移 repo 會得到新的 identity 與新的 source，舊的 source 只能在一次完整且沒有錯誤的 discovery 之後才移除。
@@ -279,7 +280,7 @@ alias 必須一對一；同一個 slug 指向多個 project 時，設定驗證�
 `project_id` 規則：
 
 - 位於 Git repo：`repo-local:<hash>`，與 3.3 的 repo identity 相同。
-- 不在 Git repo 的目錄：`dir:<canonical 路徑的 SHA-256 前 16 碼>`。
+- 不在 Git repo 的目錄：`dir:<canonical 路徑的 SHA-256 前 16 碼>`，canonical 路徑依 3.3 的定義；無法驗證時標為 `unknown`，session 不視為可信。
 - `git-error:` identity、格式錯誤或未知的 identity：無法解析，標為 `unknown`。
 - 不論從 cwd、文件路徑、discovery 的 repo identity、Claude slug 的正向對應或 session context 進入，同一個 repo 都得到相同的 `project_id`。
 
@@ -1060,7 +1061,7 @@ eval/
   - 3.2、3.3、3.4：repo identity 只有 `repo-local:<hash>`；獨立 clone 是不同的 repo，不再因為來源相同而標成 `ambiguous`；`git_error` 的身分、刪除限制與 hash 碰撞時直接失敗；`project_aliases` 只有 `claude_project_slug`，並寫明 slug alias 不改寫 repo `project_id` 的限制。
   - 3.7：ownership resolver 指紋納入 `claude_project_slug` alias 集合。
   - 5.1、5.2、5.6：identity 穩定性、manifest 的 `status` 值與機器相關 hash 的 golden test 處理方式。
-  - 3.3、3.4（後續修正）：canonical 路徑一律在解析 symlink 後，每一段採用檔案系統實際儲存的名稱；在大小寫不敏感的檔案系統上（例如 macOS APFS），同一個目錄以不同大小寫拼法進入時，`git-common-dir`、主要 checkout 判定、`repo-local`／`dir:` hash 與 Claude slug 都相同。3.4 的 asurada 範例改為舊、新路徑不同 slug 的情境，並寫明目前 slug 正向命中 repo 且 alias 不同時為 conflict。
+  - 3.3、3.4（後續修正）：canonical 路徑一律在解析 symlink 後，每一段採用檔案系統實際儲存的名稱；在大小寫不敏感的檔案系統上（例如 macOS APFS），同一個目錄以不同大小寫拼法進入時，`git-common-dir`、主要 checkout 判定、`repo-local`／`dir:` hash 與 Claude slug 都相同。3.3 本文新增 canonical 路徑的定義：會產生身分的路徑無法驗證實際名稱時 fail closed，3.4 的 `dir:<hash>` 規則引用同一個定義。3.4 的 asurada 範例改為舊、新路徑不同 slug 的情境，並寫明目前 slug 正向命中 repo 且 alias 不同時為 conflict。
 - v3.2（2026-10-04）：依 Plan 1 實作複審意見（codex-reviewer）修正。
   - （本項已在 v3.3 移除）3.3、3.4：repo identity 改為 `remote:`／`repo-local:`／`git-error:` 三種 tag 的封閉 union；同一個 common dir 的所有候選 identity 都參與衝突判定；`project_aliases.repo_identity` 的 key 改用完整的 `remote:` identity；明定 `project_id` 對應規則，無法解析時標為 `unknown`。
 - v3.1（2026-10-01）：依 v3 複審意見（codex-reviewer）修正。

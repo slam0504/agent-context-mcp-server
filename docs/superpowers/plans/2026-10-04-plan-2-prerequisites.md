@@ -44,3 +44,12 @@
    - 驗收條件：決定記錄在 spec 3.2；若開放，override 以完整的 generated `source_root_id` 指定，並有設定驗證與測試。
 5. **reconciliation 的刪除條件**：只有乾淨、完整的盤點結果才能刪除文件。`enumeration_error` 不為 `None`、`ambiguous` 或 `git_error` 的 repo、在 discovery 中消失或失敗的 repo，都不能視為刪除。
    - 驗收條件：Plan 2 reconcile 有測試涵蓋上述每一種情況，確認既有文件都沒有被刪除。
+
+## 4. 殘留風險：非 macOS 平台的 canonical 路徑效能（未量測）
+
+**現況**：canonical 路徑（spec 3.3）在 macOS 上用一次 `open`（`O_SEARCH`）加 `F_GETPATH` 取得實際儲存的名稱；其他平台、或系統無法提供實際路徑時，改為逐段列出上層目錄來比對 `(st_dev, st_ino)`。這個列目錄的備援做法在 Linux 等平台遇到非常大的目錄時的效能**尚未量測**，目前只在 macOS 上關閉快速路徑的測試中跑過正確性。
+
+**驗收條件**：
+
+- 在 Linux（或其他沒有 `F_GETPATH` 的平台）上，以含大量項目的目錄（例如上萬個項目的暫存目錄）量測 slug index 建立、`session_context` 與 discovery 的耗時，並記錄結果。
+- 若耗時無法接受，先提出改善方案（例如同一次執行內快取目錄列表）並經審閱後再實作；改善後的行為仍須符合 spec 3.3「無法驗證就 fail closed」的規則。
