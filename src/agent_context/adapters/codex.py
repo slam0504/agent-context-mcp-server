@@ -38,6 +38,7 @@ def _parse_plain_header(text: str) -> tuple[dict[str, str], str, int]:
 class CodexRolloutSummariesAdapter:
     kind = "codex_rollout_summaries"
     version = "v1"
+    emits_path_hints = True
 
     def enumerate(self, ctx: AdapterContext, root_path: Path) -> Iterator[SourceFile]:
         assert ctx.root is not None
@@ -76,6 +77,7 @@ class CodexRolloutSummariesAdapter:
 class CodexRawMemoriesAdapter:
     kind = "codex_raw_memories"
     version = "v1"
+    emits_path_hints = False
 
     def enumerate(self, ctx: AdapterContext, root_path: Path) -> Iterator[SourceFile]:
         assert ctx.root is not None

@@ -436,6 +436,29 @@ def test_static_source_root_id_containing_colon_raises(tmp_path):
         load_config(config_dir, local_path)
 
 
+def test_static_root_path_as_filesystem_root_raises(tmp_path):
+    # spec 3.3: "/" cannot be given a meaningful normalization token (spec 5.6), and
+    # indexing the whole filesystem is never intended.
+    local = _minimal_local(
+        tmp_path,
+        roots=[{"source_root_id": "whole-disk", "kind": "claude_auto_memory", "path": "/", "canonical": False, "required": True}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_scan_root_path_as_filesystem_root_raises(tmp_path):
+    # Same rule as test_static_root_path_as_filesystem_root_raises, for scan_roots.
+    local = _minimal_local(
+        tmp_path,
+        scan_roots=[{"scan_root_id": "whole-disk", "path": "/", "max_depth": 5, "exclude_dirs": [], "follow_symlinks": False}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
 def test_override_relative_path_absolute_raises(tmp_path):
     local = _minimal_local(
         tmp_path,

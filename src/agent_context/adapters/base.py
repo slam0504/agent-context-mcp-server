@@ -77,6 +77,13 @@ class AdapterContext:
 class Adapter(Protocol):
     kind: str
     version: str
+    emits_path_hints: bool
+    """True iff parse() can produce an OwnershipHint(kind="path", ...) -- a hint resolved
+    directly against the given path (ProjectResolver.for_path()), never through the slug
+    index, and therefore excluded from ingest_fingerprint (spec 3.7's concluding
+    paragraph). Part B's reconcile re-ingests every document of a source kind that
+    declares this True on every run, instead of trusting the fingerprint to detect a
+    changed ownership outcome."""
 
     def enumerate(self, ctx: AdapterContext, root_path: Path) -> Iterator[SourceFile]: ...
     def parse(self, snap: SourceSnapshot, ctx: AdapterContext) -> ParsedDocument: ...

@@ -1,6 +1,6 @@
 # agent-context-mcp-server 設計規格
 
-- 版本：v3.4（2026-10-04）
+- 版本：v3.5（2026-10-05）
 - 狀態：待使用者審閱（v1、v2 審閱未通過，修改內容見第 11 章）
 - 適用範圍：單機、本機使用；Claude Code 與 Codex 兩個 host
 
@@ -250,6 +250,7 @@ parse(SourceSnapshot, adapter_context)  -> ParsedDocument
 superpowers 文件與 `.remember/` 需要找出各個 repo，規則如下：
 
 - 掃描範圍只能來自 `sources.local.yaml` 明確列出的 root。
+- `roots[].path` 與 `scan_roots[].path` 經 canonical 化後不得是檔案系統根目錄 `/`，否則視為設定錯誤（使用者 2026-10-05 決定；5.6 的路徑正規化無法為 `/` 定義 token，索引整個檔案系統也不合理）。
 - 每個 root 設定 `max_depth`、排除目錄清單與 `follow_symlinks: false`。
 - 發現 `.git` 目錄或 worktree 的 `.git` 檔案後，再以 Git 指令確認，不靠目錄名稱猜測。
 - **canonical 路徑**的定義（本規格所有以路徑產生的身分都使用它，包括 `git-common-dir`、主要 checkout 判定、`repo-local`／`git-error`／`dir:` hash 與 Claude slug）：先解析所有 symlink，再讓每一段已存在的路徑都採用檔案系統實際儲存的名稱。因此在大小寫不敏感的檔案系統（例如 macOS APFS）上，以不同大小寫拼法進入同一個目錄會得到同一個 canonical 路徑。會產生身分的路徑若無法驗證實際儲存的名稱（例如上層目錄無法讀取、也無法向系統取得實際路徑），一律 fail closed，不產生任何受信任的身分；只用來產生顯示字串的路徑可以沿用原本的拼法。
@@ -344,10 +345,13 @@ alias 必須一對一；同一個 slug 指向多個 project 時，設定驗證�
 2. chunker 版本與設定
 3. 該 source kind 的 policy hash
 4. 該文件相關 override 的 hash
-5. ownership resolver 指紋：resolver 版本加上 `claude_project_slug` alias 集合；alias 改變時指紋跟著改變，受影響文件的歸屬必須重新解析
+5. ownership resolver 指紋：resolver 版本、`claude_project_slug` alias 集合，以及本次 slug index 的拓撲（每個 slug 對應的 project identity 與解析狀態，依 slug 排序）；alias 改變或 scan root 下的 repo 新增、消失、改變狀態時指紋跟著改變，受影響文件的歸屬必須重新解析
 6. schema parser 版本
+7. 來源信任輸入：該 source root 的 `canonical` 設定（決定 trust ceiling，見 2.4）
 
-任一部分改變，都要重新解析受影響的文件；否則修改 alias、policy 或 chunk 大小時，hash 沒變的文件會保留舊結果，破壞等價性。
+任一部分改變，都要重新解析受影響的文件；否則修改 alias、policy、chunk 大小、repo 拓撲或 root 信任設定時，hash 沒變的文件會保留舊結果，破壞等價性。
+
+第 5 項的 slug index 拓撲只影響 `claude_slug` hint 的歸屬；`repo_identity` hint 由 hint 值加上 resolver 規則決定，由 resolver 版本涵蓋。`path` hint（例如 Codex rollout summary 檔頭的 `cwd`）由 `ProjectResolver.for_path()` 直接對該路徑做 git／目錄解析，不經過 slug index，路徑可能在任何 scan root 之外，因此**不納入** fingerprint。改用重算 gate：adapter 宣告會產生 `path` hint 的 source kind，每次 reconcile 都重新 ingest 該 kind 的全部文件，再把結果經過與 writer **完全相同**的寫入前正規化（5.6；由單一共用函式產生，sync 與 writer 不得各自實作）之後的 `content_hash`、`ingest_fingerprint`、`project_id`、`ownership_status`、`ownership_evidence` 與 DB 比對，完全相同就不寫入、不遞增 `index_generation`。
 
 ### 3.8 錯誤分類
 
@@ -474,7 +478,14 @@ discovered repo 的 `source_root_id` 與 `project_id` 含有 canonical `git-comm
 6. Checkpoint 採 best effort；若因既有 reader 而 busy，不能把已成功 commit 的重建判定為失敗。
 7. 依 6.4 釋放 writer lock 並重新檢查 pending work。
 
-**首次建立 DB** 是特例：沒有舊 snapshot 可供 reader 使用，因此先建立暫存 DB，完成、checkpoint、關閉連線後，再 rename 成正式的 `index.db`。此時不存在舊 DB 與其 WAL 檔，rename 是安全的。**不得**以 rename 覆蓋使用中的 DB，舊的 `-wal`／`-shm` 檔會與新 DB 混用，導致資料損毀。
+**首次建立 DB** 是特例：沒有舊 snapshot 可供 reader 使用，因此先建立暫存 DB，完成、checkpoint、關閉連線後，再以不覆蓋的方式發布成正式的 `index.db`（規則見下方）。**不得**以 rename 或任何會覆蓋的方式取代既有的 DB，舊的 `-wal`／`-shm` 檔會與新 DB 混用，導致資料損毀。
+
+暫存 DB 的建立與發布規則：
+
+- 暫存檔建立在正式 DB 的同一個目錄，檔名含不可預測的隨機部分，以 `O_CREAT|O_EXCL`、權限 `0600` 獨占建立；整個首次建置都在持有 writer lock 時進行。
+- 競爭邊界是合作式的：只防範 agent-context 自己的程序（都必須先取得 writer lock）。同一使用者身分下刻意替換這個私有暫存檔的程序不在防範範圍內，這類程序本來就能直接修改正式 DB。因此不以「開檔後再 stat 路徑」宣稱 SQLite 仍綁定同一個 inode。
+- 發布採不覆蓋的方式（例如先 `link` 到正式路徑再移除暫存名稱）；正式路徑已存在就放棄發布，刪除暫存檔，回報失敗。
+- 失敗清理只刪除自己建立的暫存檔：刪除前比對建立時記下的 `(st_dev, st_ino)`，不相符就保留並回報，不刪除不屬於自己的檔案。
 
 ### 5.6 `canonical_dump()`
 
@@ -497,7 +508,19 @@ discovered repo 的 `source_root_id` 與 `project_id` 含有 canonical `git-comm
 - 機器專屬欄位：絕對 canonical path、common dir、checkout 絕對路徑、`size`、`mtime_ns`。
 - 每次執行都會不同的欄位：`index_generation`、`last_clean_generation`、`chunk_pk`。
 
-Golden test 使用正規化後的 logical identity。`repo_identity` 與 discovered source 的 `source_root_id` 含有 canonical common dir 的 hash，屬於機器相關的值：同一台機器上的等價性測試不受影響；跨機器的 golden test 先把這個 hash 換成 logical identity（掃描 root id 加主要 checkout 的相對路徑）再比較。等價性測試比較全量重建與增量更新後的 dump 是否完全一致。
+內嵌機器路徑的正規化：`ingest_errors.message` 與 `ownership_evidence` 在**寫入 DB 前**，把已知的絕對路徑前綴換成 logical token；比對時同時涵蓋設定中的拼法與 canonical 拼法（含 symlink 進入的拼法），以最長前綴優先，只在路徑分隔邊界上替換：
+
+- source root → `<root:{source_root_id}>`
+- scan root → `<scan_root:{scan_root_id}>`
+- repo common dir → `<common_dir:{repo_identity}>`
+
+同一個實體路徑對應多個 token、前綴等長時，固定優先順序為 source root、scan root、common dir，同類再依 id 字典序；結果不得取決於設定或 mapping 的插入順序。
+
+`ingest_errors.canonical_path` 只保存該錯誤列本身的 canonical path（不進 dump）；`ownership_evidence` 中被替換的原始絕對路徑寫入後不保留，這是刻意取捨，需要時以 logical token 對照設定還原。
+
+保證範圍：dump 不含已設定 source root、scan root 與 repo common dir 在任一拼法下的絕對路徑前綴。其他機器相關字串仍可能存在：已知 root 之外的路徑（例如 Codex `cwd` 指向的目錄）、Claude slug 本身（由絕對路徑編碼而成）、作業系統錯誤訊息的文字，以及 `repo_identity`、`source_root_id`、`project_id`（`repo-local:`／`dir:`）中的 hash。`ingest_fingerprint` 經過雜湊，內含的機器身分無法事後替換。
+
+Golden test 使用正規化後的 logical identity。同一台機器上的等價性測試比較完整 dump（含 `ingest_fingerprint`），不受上述機器相關值影響。跨機器的 golden test 依明列的對照表，把 `repo_identity`、`source_root_id`、`project_id` 中的 hash 換成 logical identity（掃描 root id 加主要 checkout 或目錄的相對路徑），並把 Claude slug 換成以 scan root token 表示的形式；比較時排除 `ingest_fingerprint`（該欄位只在同一台機器上比較）。這個對照只對能對應到 scan root 或 repo manifest 的 identity 成立；scan root 之外的 `path` hint 產生的 `dir:`／`repo-local:` identity 沒有可替換的 logical 形式，不在跨機器比較範圍內，除非 fixture 另外提供對照。等價性測試比較全量重建與增量更新後的 dump 是否完全一致。
 
 ### 5.7 `index_generation` 與 snapshot 語意
 
@@ -629,8 +652,8 @@ PostToolUse 取不到 lock、`UserPromptSubmit`、`SessionStart` 看到 pending 
 
 1. 依 6.3 建立並認領 request。
 2. 列舉所有設定的 root，包括 3.3 的 repo 探索。
-3. 挑出候選：`(mtime_ns, size)` 有變、`ingest_fingerprint` 有變，或新增、消失的檔案。
-4. 讀取 snapshot 並計算 hash；hash 或 fingerprint 有變才重新 parse。
+3. 挑出候選：`(mtime_ns, size)` 有變、`ingest_fingerprint` 有變、新增或消失的檔案，以及宣告 `emits_path_hints` 的 source kind 的全部文件（3.7）。
+4. 讀取 snapshot 並計算 hash；hash 或 fingerprint 有變才重新 parse。`emits_path_hints` kind 的文件即使 hash 與 fingerprint 都沒變也重新 parse，再依 3.7 以寫入前正規化後的值與 DB 比對，相同則不寫入。
 5. 每份文件各自在一個 transaction 中套用。
 6. 各 root 互相隔離：某個 root 列舉失敗時，它的既有文件保持不變，其他 root 照常處理，該次執行結果為 `partial`，並記錄 `failed_sources`。
 
@@ -914,7 +937,7 @@ hook payload 的 `cwd` 套用 3.4 的歸屬流程；無法解析時只看 global
 
 ### 8.2 整合測試（暫存目錄搭配真實 SQLite）
 
-- **等價性**：以腳本模擬一連串變更，至少包含新增、修改、刪除、搬移、修改 alias、修改 policy、修改 chunk 設定；`ingest_fingerprint` 的每個組成項都要有對應的變更腳本。確認全量 rebuild 與增量更新的 `canonical_dump()` 一致。
+- **等價性**：以腳本模擬一連串變更，至少包含新增、修改、刪除、搬移、修改 alias、修改 policy、修改 chunk 設定；`ingest_fingerprint` 的每個組成項都要有對應的變更腳本。確認全量 rebuild 與增量更新的 `canonical_dump()` 一致。`path` hint 另需涵蓋：hint 路徑由不存在變成目錄、由目錄變成 repo、scan root 外的路徑 identity 改變；以及 evidence 含已知絕對路徑的文件連續兩次無變更 reconcile，第二次 0 寫入、`index_generation` 不變。
 - **故障注入**：依 8.3 的 fault oracle 逐項驗證。
 - **並行**：
   - writer 寫入期間 MCP reader 仍可查詢，且回傳的 `index_generation` 與結果屬於同一個 snapshot。
@@ -1064,6 +1087,14 @@ eval/
 
 ## 11. 修訂紀錄
 
+- v3.5（2026-10-05）：依 Plan 2a Part A 複審意見修正（codex-reviewer，mailroom msg 938）。
+  - 3.7：ownership resolver 指紋納入 slug index 拓撲；新增第 7 項「來源信任輸入」（root 的 `canonical` 設定）。
+  - 3.7：明定 `path` hint 不納入 fingerprint，改以「宣告產生 path hint 的 kind 每次 reconcile 重新 ingest、結果相同不寫」的重算 gate 處理（msg 940）；比對前套用與 writer 共用的寫入前正規化；修正第 5 項只影響 `claude_slug` hint 的敘述（msg 942）。
+  - 6.5：候選加入 `emits_path_hints` kind 的全部文件，並說明 hash／fingerprint 未變仍重新 parse（msg 942）。
+  - 8.2：等價性測試補 `path` hint 拓撲變化與第二次 reconcile 無寫入（msg 942）。
+  - 3.3：`roots[].path`、`scan_roots[].path` 不得為檔案系統根目錄（使用者決定，msg 950）。
+  - 5.5：首次建置的暫存 DB 改為不可預測的私有檔名、在 writer lock 下獨占建立，明定合作式競爭邊界、不覆蓋的發布方式與只刪除自己檔案的清理規則（msg 950）；移除「rename 是安全的」敘述，首次建置一律不覆蓋發布（msg 954）。
+  - 5.6：定義 `ingest_errors.message` 與 `ownership_evidence` 的寫入時路徑正規化（logical token、雙拼法、最長前綴優先、等長前綴的固定優先順序）；改寫為有範圍的保證，列出仍屬機器相關的值；跨機器 golden test 排除 `ingest_fingerprint` 並依對照表換掉 identity hash 與 slug（msg 940）；明定 scan root 外 `path` hint 產生的 identity 不在跨機器比較範圍（msg 942）。
 - v3.4（2026-10-04）：依 Plan 2 前置決議修正（codex-reviewer，mailroom msg 925）。
   - 3.2：`documents` override 的 `source_root_id` 只能是 `sources.local.yaml` 明確列出的 static root；discovery 產生的 `{kind}:repo:...` generated id 在 MVP 不支援，列為 backlog（非永久排除）。
   - 3.4：新增「alias 契約」五點：alias 只指定 auto memory 的 `project_id`，不改寫 repo 自己的 `project_id`；沒有正向比對時 alias target 直接成為 `project_id`，可刻意指向目前的 `repo-local:<hash>`／`dir:<hash>` 以合併搬移後的新舊範圍；正向比對與 alias target 相同為 resolved、不同為 conflict；`repo-local:`／`dir:` 綁定本機路徑與機器，搬移或換機器後須更新，不保證跨機器可攜；新增 alias 值驗證規則（見下）。

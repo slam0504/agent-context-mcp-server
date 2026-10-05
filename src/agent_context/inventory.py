@@ -10,22 +10,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agent_context.adapters import ADAPTERS
-from agent_context.adapters.base import AdapterContext, Adapter, IngestError, SourceFile, parse_or_error, read_snapshot
-from agent_context.adapters.discovery import (
-    RepoEvidence,
-    RepoRecord,
-    classify_repo_evidence,
-    observe_repos,
-    repo_source_root_id,
-    scan_root_error_source_root_id,
-)
-from agent_context.config.models import AppConfig, DiscoveredSource, SourceKindPolicy, SourceRoot, StatusMapping
+from agent_context.adapters.base import IngestError, read_snapshot
+from agent_context.adapters.discovery import RepoRecord
+from agent_context.config.models import AppConfig, StatusMapping
 from agent_context.metadata.enums import Lifecycle, classify_enum_value
 from agent_context.metadata.frontmatter import QualityIssue
-from agent_context.metadata.resolver import PolicyResolver, ResolveInput
-from agent_context.ownership.resolver import ProjectResolver
-from agent_context.ownership.slug import SlugIndexError, build_slug_index
+from agent_context.ownership.slug import SlugIndexError
+from agent_context.pipeline import FailedDocument, PlannedRun, SourcePlan, enumerate_source, ingest_snapshot, plan_run
 
 _TRACKED_FIELDS = ("name", "description", "type", "metadata.type", "status", "confidence", "verified_on", "supersedes", "lifecycle")
 _EXPECTED_TYPES: dict[str, type | tuple[type, ...]] = {"verified_on": (str, datetime.date)}
@@ -187,23 +178,21 @@ def _empty_source_inventory(source_root_id: str, kind: str, enumeration_error: s
     )
 
 
-def _accumulate_inventory(
-    source_root_id: str, kind: str, root_is_canonical: bool, root_path: Path,
-    files: Iterable[SourceFile], ctx: AdapterContext, adapter: Adapter,
-    project_resolver: ProjectResolver, config: AppConfig, enumeration_error: str | None,
-) -> SourceInventory:
-    if enumeration_error is not None:
-        return _empty_source_inventory(source_root_id, kind, enumeration_error)
+def _accumulate_inventory(run: PlannedRun, plan: SourcePlan, config: AppConfig) -> SourceInventory:
+    """Per-source-row accounting (spec 2.8), built on top of enumerate_source()/
+    ingest_snapshot() instead of re-walking/re-parsing files itself.
 
-    try:
-        file_list = list(files)
-    except OSError as exc:
-        return _empty_source_inventory(source_root_id, kind, str(exc))
+    Reads each file's snapshot exactly once via read_snapshot(), then hands that same
+    SourceSnapshot to ingest_snapshot() for parsing/ownership/policy -- this function's own
+    byte-level metrics (`total_bytes`, and `_field_text_occurrence_count`'s full-text scan)
+    come from that one read, not a second one. IngestedDocument itself still carries no raw
+    bytes, by design -- the write path never needs them.
+    """
+    enum_result = enumerate_source(plan)
+    if enum_result.error is not None:
+        return _empty_source_inventory(plan.source_root_id, plan.kind, enum_result.error)
 
-    # file_count is the number of ENUMERATED physical files (spec 2.8), fixed as soon as
-    # the file list is materialized — it does NOT depend on decode/parse succeeding.
-    # parsed_file_count (below) is the subset that actually got far enough to be counted
-    # into fields/status_values/effective_policy_counts/ownership_counts/quality.
+    file_list = list(enum_result.files)
     file_count = len(file_list)
     parsed_file_count = 0
 
@@ -215,37 +204,31 @@ def _accumulate_inventory(
     ingest_errors: list[IngestError] = []
     total_bytes = 0
 
-    resolver = PolicyResolver(config.policies)
-
     for source_file in file_list:
-        snap_or_error = read_snapshot(source_file, root_path, max_bytes=ctx.policy.max_file_bytes, chunked=ctx.policy.chunked)
+        snap_or_error = read_snapshot(source_file, plan.root_path, max_bytes=plan.ctx.policy.max_file_bytes, chunked=plan.ctx.policy.chunked)
         if isinstance(snap_or_error, IngestError):
             ingest_errors.append(snap_or_error)
             continue
         snap = snap_or_error
-        parsed_or_error = parse_or_error(adapter, snap, ctx)
-        if isinstance(parsed_or_error, IngestError):
-            ingest_errors.append(parsed_or_error)
+
+        doc_or_failed = ingest_snapshot(run, plan, snap, config)
+        if isinstance(doc_or_failed, FailedDocument):
+            ingest_errors.append(doc_or_failed.error)
             continue
-        doc = parsed_or_error
+        doc = doc_or_failed
+        parsed = doc.parsed
 
         parsed_file_count += 1
-        # M8: len(snap.data) — the bytes actually read and hashed — not snap.file.size (the
-        # enumerate()-time stat), which can be stale by read time (the same TOCTOU window
-        # read_snapshot() itself defends against) and is also wrong for a chunked source
-        # read in full regardless of its enumerate-time size.
+        # M8 (Plan 1): len(snap.data) -- the bytes actually read and hashed -- not
+        # source_file.size (the enumerate()-time stat), which can be stale by read time.
         total_bytes += len(snap.data)
 
         full_text = snap.data.decode("utf-8", errors="replace")
-        fm = doc.candidates.frontmatter
+        fm = parsed.candidates.frontmatter
 
-        # Collected here and merged with resolved.quality_issues below (deduplicated via
-        # _quality_issue_key), instead of tallying `quality` directly in this loop — a field
-        # like "lifecycle" is flagged by BOTH this per-field classification AND
-        # PolicyResolver._frontmatter_lifecycle() for the same document, and without
-        # merging first, one bad field in one file would count twice in quality instead of
-        # once. See _quality_issue_key's docstring for why this is a generic rule rather
-        # than a field-specific special case.
+        # See _quality_issue_key's docstring: merged with resolved.quality_issues below so
+        # a field flagged by both this per-field classification and PolicyResolver counts
+        # once per document, not twice.
         field_quality_issue_keys: set[tuple[Any, str]] = set()
 
         for field_name in _TRACKED_FIELDS:
@@ -254,7 +237,7 @@ def _accumulate_inventory(
             is_valid = False
             is_invalid = False
             if value is not None:
-                is_valid, invalid_kind = _classify_field(fm.data, field_name, ctx.policy.status_map)
+                is_valid, invalid_kind = _classify_field(fm.data, field_name, plan.ctx.policy.status_map)
                 is_invalid = not is_valid
                 if is_invalid:
                     field_quality_issue_keys.add((field_name, invalid_kind))
@@ -270,115 +253,24 @@ def _accumulate_inventory(
         if isinstance(status_raw, str):
             status_values[status_raw] = status_values.get(status_raw, 0) + 1
 
-        ownership_result = project_resolver.resolve_hints(doc.ownership_hints)
-        if ownership_result is not None:
-            ownership_counts[ownership_result.status] = ownership_counts.get(ownership_result.status, 0) + 1
-        override = config.overrides.documents.get((source_root_id, source_file.relative_path))
-        resolved = resolver.resolve(
-            ResolveInput(
-                source_kind=kind, root_is_canonical=root_is_canonical,
-                candidates=doc.candidates, override=override,
-                ownership=ownership_result, signals=doc.signals,
-            )
-        )
+        # doc.ownership is the SAME resolve_hints() call ingest_snapshot() already fed into
+        # doc.resolved's ownership_cap -- not recomputed here.
+        if doc.ownership is not None:
+            ownership_counts[doc.ownership.status] = ownership_counts.get(doc.ownership.status, 0) + 1
+
+        resolved = doc.resolved
         policy_key = resolved.effective_retrieval_policy.value
         effective_policy_counts[policy_key] = effective_policy_counts.get(policy_key, 0) + 1
 
-        # resolved.quality_issues is a superset of fm.issues: PolicyResolver.resolve()
-        # seeds its own quality_issues list from fm.issues and appends enum_invalid /
-        # ceiling_clamped / unknown_policy_signal on top. Merge it with this document's
-        # field_quality_issue_keys (above) into one deduplicated key set — via
-        # _quality_issue_key, which keeps "same field + same kind" as one key (so a field
-        # flagged by both layers counts once per document) while keeping distinct
-        # "unknown_policy_signal" issues separate (so multiple unrecognized signals in one
-        # document still each count) — before tallying `quality` once per key.
         merged_quality_issue_keys = field_quality_issue_keys | {_quality_issue_key(issue) for issue in resolved.quality_issues}
         for _, quality_kind in merged_quality_issue_keys:
-            # NOT `kind` — `_accumulate_inventory`'s own `kind` parameter (the source kind,
-            # e.g. "approved_memory", used in ResolveInput(source_kind=kind, ...) above and
-            # on every later iteration of the file loop) must not be shadowed by this loop
-            # variable: Python `for` loops do not introduce a new scope, so naming this
-            # `kind` would silently overwrite the enclosing `kind` for every document
-            # processed AFTER this one, corrupting their PolicyResolver.resolve() calls
-            # with a quality-kind string (e.g. "enum_invalid") instead of a real source
-            # kind. Only surfaces with >= 2 documents where the first has a quality issue.
             quality[quality_kind] = quality.get(quality_kind, 0) + 1
 
     return SourceInventory(
-        source_root_id=source_root_id, kind=kind, file_count=file_count, parsed_file_count=parsed_file_count,
+        source_root_id=plan.source_root_id, kind=plan.kind, file_count=file_count, parsed_file_count=parsed_file_count,
         total_bytes=total_bytes, fields=fields, quality=quality, ingest_errors=tuple(ingest_errors),
         status_values=status_values, effective_policy_counts=effective_policy_counts,
         ownership_counts=ownership_counts, enumeration_error=None,
-    )
-
-
-def _inventory_for_static_root(root: SourceRoot, policy: SourceKindPolicy, adapter: Adapter, project_resolver: ProjectResolver, config: AppConfig) -> SourceInventory:
-    ctx = AdapterContext(root=root, repo=None, policy=policy)
-    enumeration_error: str | None = None
-    files: Iterable[SourceFile] = ()
-    # F5: root.required (parsed since Task 4, previously unused by any kind) is honored
-    # HERE, uniformly for every static-root kind — a directory root (safe_walk) and a
-    # single-file root (codex_raw_memories) both go through the exact same lstat() check,
-    # so "missing root" is detected the same way regardless of kind, before ever calling
-    # adapter.enumerate(). required=False + missing root = zero files, no error.
-    # required=True (the default) + missing root falls through to the same enumeration_error
-    # path as any other adapter.enumerate() OSError below. lstat() (not .exists(), which on
-    # Python 3.14 catches OSError internally and returns False) so a permission-denied root
-    # still surfaces as a real error instead of being misreported as "does not exist".
-    if not root.required:
-        try:
-            root.path.lstat()
-        except FileNotFoundError:
-            return _accumulate_inventory(
-                source_root_id=root.source_root_id, kind=root.kind, root_is_canonical=root.canonical, root_path=root.path,
-                files=(), ctx=ctx, adapter=adapter, project_resolver=project_resolver,
-                config=config, enumeration_error=None,
-            )
-    try:
-        files = list(adapter.enumerate(ctx, root.path))
-    except OSError as exc:
-        enumeration_error = str(exc)
-    return _accumulate_inventory(
-        source_root_id=root.source_root_id, kind=root.kind, root_is_canonical=root.canonical, root_path=root.path,
-        files=files, ctx=ctx, adapter=adapter, project_resolver=project_resolver,
-        config=config, enumeration_error=enumeration_error,
-    )
-
-
-def _inventory_for_discovered_repo(kind: str, repo: RepoRecord, policy: SourceKindPolicy, adapter: Adapter, project_resolver: ProjectResolver, config: AppConfig) -> SourceInventory:
-    ctx = AdapterContext(root=None, repo=repo, policy=policy)
-    source_root_id = repo_source_root_id(kind, repo.repo_identity)
-    files: Iterable[SourceFile] = ()
-    enumeration_error: str | None = None
-    if repo.status == "ok" and repo.main_checkout is not None:
-        # Materializing the adapter's enumerate() generator is inside the same error
-        # capture as the static-root case: a repo can become unreadable between discovery
-        # and this call, and that must surface as THIS source's enumeration_error, not
-        # crash run_inventory() for every other source.
-        try:
-            files = list(adapter.enumerate(ctx, repo.main_checkout))
-        except OSError as exc:
-            enumeration_error = str(exc)
-    elif repo.status == "git_error":
-        # M5: git itself rejected this directory (safe.directory/dubious ownership, a
-        # corrupt repo, ...) despite a `.git` marker being present. Same non-success
-        # treatment as the ambiguous case below — it must not look like a clean, complete
-        # enumeration that just happens to have zero files.
-        enumeration_error = f"repo discovery error: git rejected this directory ({repo.repo_identity})"
-    else:
-        # F4: an ambiguous repo (no unique main checkout) must not look like a clean,
-        # complete enumeration that just happens to have zero files — reuse
-        # enumeration_error (see its own docstring) so the Plan 2 "don't delete on
-        # enumeration_error" contract already covers this case for free.
-        enumeration_error = f"ambiguous repo: no unique main checkout ({repo.repo_identity})"
-    return _accumulate_inventory(
-        source_root_id=source_root_id, kind=kind, root_is_canonical=False,
-        # files is only ever non-empty when main_checkout is not None (see the "ok" check
-        # above), so read_snapshot() is never actually called with a None/fallback root_path
-        # in practice; common_dir is just a type-safe, always-valid fallback value.
-        root_path=repo.main_checkout or repo.common_dir,
-        files=files, ctx=ctx, adapter=adapter, project_resolver=project_resolver,
-        config=config, enumeration_error=enumeration_error,
     )
 
 
@@ -394,80 +286,31 @@ def _check_unique_source_root_ids(sources: Iterable[SourceInventory]) -> None:
 
 
 def run_inventory(config: AppConfig) -> InventoryReport:
+    """Orchestration per spec 2.8. Planning and per-document ingestion are fully shared
+    with the rest of the pipeline via pipeline.plan_run()/enumerate_source()/
+    ingest_snapshot(), so inventory can never observe a different set of scan roots or
+    repos, or ingest a document differently, than rebuild/reconcile/index --paths do.
+
+    Tests that fault-inject via `monkeypatch.setattr(inventory_module, "build_slug_index",
+    ...)` / `"scan_root_error_source_root_id"` must patch `agent_context.pipeline`, not
+    `agent_context.inventory`: monkeypatch only intercepts a bare-name call made from code
+    whose __globals__ IS the patched module, and that call now lives inside
+    pipeline.plan_run() (see tests/test_inventory.py).
+
+    pipeline.plan_run() observes ALL of config.local.scan_roots (not only the ones
+    discovered_sources references), so report.repos can include a repo discovered under a
+    scan_root nothing references. That is deliberate: inventory and
+    rebuild/reconcile/index --paths must never diverge on which scan roots were observed.
+    """
     generated_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    slug_index = build_slug_index(config.local.scan_roots)
-    project_resolver = ProjectResolver(config.overrides, slug_index)
-    sources: list[SourceInventory] = []
-
-    for root in config.local.roots:
-        policy = config.policies[root.kind]
-        adapter = ADAPTERS[root.kind]
-        sources.append(_inventory_for_static_root(root, policy, adapter, project_resolver, config))
-
-    scan_roots_by_id = {sr.scan_root_id: sr for sr in config.local.scan_roots}
-
-    # Wave 2 item 1: discover every DISTINCT scan_root_id referenced by ANY
-    # discovered_sources entry exactly once, up front — independent of how many
-    # kinds/entries reference it or in what order discovered_sources lists them. Each scan
-    # root contributes raw evidence only (observe_repos()); no per-scan-root conclusion is
-    # ever merged with another (wave 4 W2).
-    repo_cache: dict[str, list[RepoEvidence]] = {}
-    repo_cache_errors: dict[str, str] = {}
-    for scan_root_id in {d.scan_root_id for d in config.local.discovered_sources}:
-        scan_root = scan_roots_by_id.get(scan_root_id)
-        if scan_root is None:
-            continue
-        # A missing/unreadable scan root must become an enumeration_error on every source
-        # that depends on it, not crash run_inventory() for every other source.
-        try:
-            repo_cache[scan_root_id] = observe_repos(scan_root)
-        except OSError as exc:
-            repo_cache_errors[scan_root_id] = str(exc)
-
-    # Global, order-independent repo view (wave 2 item 1, wave 4 W2): the UNION of every
-    # scan root's raw evidence, classified once (classify_repo_evidence: one record per
-    # canonical common_dir, decided from all observations of it; a repo-local identity hash
-    # shared by two different common_dirs raises instead of merging). This is also exactly
-    # what InventoryReport.repos reports.
-    global_repos = classify_repo_evidence(item for items in repo_cache.values() for item in items)
-    global_repos_by_common_dir = {repo.common_dir: repo for repo in global_repos}
-
-    discovered_by_kind: dict[str, list[DiscoveredSource]] = {}
-    for discovered in config.local.discovered_sources:
-        discovered_by_kind.setdefault(discovered.kind, []).append(discovered)
-
-    for kind in sorted(discovered_by_kind):
-        discovered_list = discovered_by_kind[kind]
-        policy = config.policies[kind]
-        adapter = ADAPTERS[kind]
-        kind_scan_root_ids = {d.scan_root_id for d in discovered_list}
-
-        for scan_root_id in sorted(kind_scan_root_ids & set(repo_cache_errors)):
-            # A scan-root discovery error row lives in its own tagged id family, disjoint
-            # from repo rows by construction (wave 4 W1; see repo_source_root_id()).
-            source_root_id = scan_root_error_source_root_id(kind, scan_root_id)
-            sources.append(_empty_source_inventory(source_root_id, kind, repo_cache_errors[scan_root_id]))
-
-        relevant_common_dirs: set[Path] = set()
-        for scan_root_id in kind_scan_root_ids:
-            for item in repo_cache.get(scan_root_id, []):
-                relevant_common_dirs.add(item.common_dir)
-
-        # Exactly one source row per relevant RepoRecord (spec v3.3, 3.3). Identities are
-        # unique per common_dir by construction (classify_repo_evidence raises on a hash
-        # collision), so rows never need merging; the final uniqueness check below still
-        # guards the invariant.
-        for repo_for_source in sorted(
-            (global_repos_by_common_dir[d] for d in relevant_common_dirs if d in global_repos_by_common_dir),
-            key=lambda r: r.repo_identity,
-        ):
-            sources.append(_inventory_for_discovered_repo(kind, repo_for_source, policy, adapter, project_resolver, config))
-
+    run = plan_run(config)
+    sources = [_accumulate_inventory(run, plan, config) for plan in run.sources]
     _check_unique_source_root_ids(sources)
     return InventoryReport(
-        generated_at=generated_at, sources=tuple(sources), repos=tuple(global_repos),
-        slug_index_errors=slug_index.errors,
+        generated_at=generated_at, sources=tuple(sources), repos=run.repos,
+        slug_index_errors=run.slug_index_errors,
     )
+
 
 
 def _json_default(obj: Any) -> Any:

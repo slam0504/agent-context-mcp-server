@@ -26,6 +26,12 @@ class RepoRecord:
     main_checkout: Path | None
     status: Literal["ok", "ambiguous", "git_error"]
     scan_root_id: str
+    main_checkout_relative: str | None = None
+    """POSIX path of main_checkout relative to the scan root that actually observed it as
+    the main checkout (Plan 2 prerequisites item 1) -- NOT relative to "whichever scan
+    root has the lowest scan_root_id", which may have only observed a worktree. None when
+    status != "ok" (scan_root_id there falls back to the lowest id among ALL observers,
+    since there is no main-checkout observer to prefer)."""
 
 
 def repo_source_root_id(kind: str, repo_identity: str) -> str:
@@ -60,10 +66,19 @@ class RepoEvidence:
     canonical git-common-dir is `common_dir` (`checkout` = what git reported for it), or
     found a `.git` marker in directory `common_dir` (canonical path) that git rejected
     (`checkout` is None). Unlike RepoRecord this carries no conclusion, so evidence from
-    several scan roots can be unioned and classified once (wave 4 W2)."""
+    several scan roots can be unioned and classified once (wave 4 W2). `scan_root_path` is
+    the canonical path of the observing scan root itself (plan2a prerequisites item 1),
+    needed to express a main checkout's logical identity as "scan root id + relative
+    path" instead of an absolute, machine-specific path. It defaults to None (appended
+    last, instead of inserted after scan_root_id) so that
+    tests/test_inventory.py::test_classify_repo_evidence_is_one_record_per_common_dir_for_every_evidence_mix
+    (Plan 1, unmodified) can keep constructing RepoEvidence positionally with its
+    original 3 arguments; classify_repo_evidence() below treats a None scan_root_path the
+    same as "cannot compute a relative path" and leaves main_checkout_relative=None."""
     scan_root_id: str
     common_dir: Path
     checkout: GitInfo | None
+    scan_root_path: Path | None = None
 
 
 def observe_repos(scan_root: ScanRoot) -> list[RepoEvidence]:
@@ -76,12 +91,18 @@ def observe_repos(scan_root: ScanRoot) -> list[RepoEvidence]:
     # silently treat a permission-denied entry or marker as "not present" instead of
     # surfacing the failure — the exact bug this whole-source-failure contract exists to
     # prevent.
+    # Resolved once per scan root (plan2a prerequisites item 1): canonical_path() is the
+    # same strict canonicalizer every other path identity in this module goes through,
+    # and plan_run() (Plan 2a Task 2) needs this exact value too, to map a main checkout
+    # back to "scan root id + relative path" regardless of which scan root's spelling of
+    # its own .path was configured.
+    scan_root_canonical = canonical_path(scan_root.path, strict=True)
     evidence: list[RepoEvidence] = []
 
     def _observe(path: Path) -> None:
         info = git_info(path)
         if info is not None:
-            evidence.append(RepoEvidence(scan_root.scan_root_id, info.common_dir, info))
+            evidence.append(RepoEvidence(scan_root.scan_root_id, info.common_dir, info, scan_root_canonical))
             return
         # M5: `.git` exists but git itself rejected this directory (CalledProcessError —
         # safe.directory/dubious ownership, a corrupt repo, ...). Silently dropping it
@@ -92,7 +113,7 @@ def observe_repos(scan_root: ScanRoot) -> list[RepoEvidence]:
         # symlink vs the real path, or a different letter case on a case-insensitive
         # filesystem) became two "different" repos. An OSError here propagates, per the
         # whole-source-failure contract.
-        evidence.append(RepoEvidence(scan_root.scan_root_id, canonical_path(path, strict=True), None))
+        evidence.append(RepoEvidence(scan_root.scan_root_id, canonical_path(path, strict=True), None, scan_root_canonical))
 
     def _has_git_marker(path: Path) -> bool:
         # .stat() (follows symlinks, matching the old .exists()'s semantics) rather than
@@ -142,8 +163,10 @@ def classify_repo_evidence(evidence: Iterable[RepoEvidence]) -> list[RepoRecord]
     scan_root_id naming. The same common_dir observed several times is one repo. Per
     common_dir: git rejected it in any observation -> "git_error"; otherwise "ok" iff the
     checkouts observed anywhere include exactly one distinct main checkout, else
-    "ambiguous" (spec 3.3), main_checkout=None. scan_root_id is the lowest observing
-    scan_root_id (informational only; see the Plan 2 prerequisites note).
+    "ambiguous" (spec 3.3), main_checkout=None. For "ok", scan_root_id and
+    main_checkout_relative come from the lowest scan_root_id among observers that saw the
+    main checkout itself; otherwise scan_root_id is the lowest observing scan_root_id and
+    main_checkout_relative is None.
 
     Raises RepoIdentityCollisionError if two different common_dirs produce the same
     identity hash: they are never merged.
@@ -156,22 +179,50 @@ def classify_repo_evidence(evidence: Iterable[RepoEvidence]) -> list[RepoRecord]
     locations_by_identity: dict[str, list[Path]] = {}
     for common_dir in sorted(groups, key=str):
         group = groups[common_dir]
-        scan_root_id = min(item.scan_root_id for item in group)
-        checkouts = {item.checkout for item in group if item.checkout is not None}
         if any(item.checkout is None for item in group):
+            scan_root_id = min(item.scan_root_id for item in group)
             record = RepoRecord(
                 repo_identity=git_error_identity(common_dir), common_dir=common_dir,
                 main_checkout=None, status="git_error", scan_root_id=scan_root_id,
+                main_checkout_relative=None,
             )
         else:
             # All checkouts here share this common_dir, so they share one identity.
+            checkouts = {item.checkout for item in group}
             identity = identity_for_git_info(next(iter(checkouts)))
-            main_checkouts = {info.toplevel for info in checkouts if info.is_main_checkout}
+            # Plan 2 prerequisites item 1: scan_root_id/main_checkout_relative must come
+            # from an observer that actually SAW the main checkout -- not from "whichever
+            # scan_root_id sorts lowest among every observer", which may have only seen a
+            # worktree (e.g. a-worktree < z-main lexically, but a-worktree never observed
+            # the main checkout at all).
+            main_observers = [item for item in group if item.checkout.is_main_checkout]
+            main_checkouts = {item.checkout.toplevel for item in main_observers}
             if len(main_checkouts) == 1:
                 (main_checkout,) = main_checkouts
-                record = RepoRecord(identity, common_dir, main_checkout, "ok", scan_root_id)
+                chosen = min(main_observers, key=lambda item: item.scan_root_id)
+                relative: str | None = None
+                if chosen.scan_root_path is not None:
+                    if main_checkout == chosen.scan_root_path:
+                        relative = "."
+                    else:
+                        try:
+                            relative = main_checkout.relative_to(chosen.scan_root_path).as_posix()
+                        except ValueError:
+                            # Defensive only: every real observer built by observe_repos()
+                            # supplies a scan_root_path that main_checkout is actually
+                            # nested under. This only triggers for synthetic RepoEvidence
+                            # built directly in a test without scan_root_path.
+                            relative = None
+                record = RepoRecord(
+                    repo_identity=identity, common_dir=common_dir, main_checkout=main_checkout,
+                    status="ok", scan_root_id=chosen.scan_root_id, main_checkout_relative=relative,
+                )
             else:
-                record = RepoRecord(identity, common_dir, None, "ambiguous", scan_root_id)
+                scan_root_id = min(item.scan_root_id for item in group)
+                record = RepoRecord(
+                    repo_identity=identity, common_dir=common_dir, main_checkout=None,
+                    status="ambiguous", scan_root_id=scan_root_id, main_checkout_relative=None,
+                )
         locations_by_identity.setdefault(record.repo_identity, []).append(common_dir)
         records.append(record)
 

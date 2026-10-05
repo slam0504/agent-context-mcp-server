@@ -171,6 +171,18 @@ def _require_absolute_path(value: Any, context: str) -> Path:
     return expanded
 
 
+def _require_not_filesystem_root(path: Path, context: str) -> Path:
+    # pipeline.PathNormalizer's boundary regex only matches a token prefix when it is
+    # followed by "/" or end-of-string -- the filesystem root "/" is (almost) never
+    # immediately followed by another "/", so a source/scan root configured as "/" would
+    # build a normalizer token that can never fire, while the scan itself is also never a
+    # reasonable thing to do (it would walk the entire filesystem). Reject it here, at
+    # load time, rather than let it silently do nothing later.
+    if path.resolve() == Path(path.anchor):
+        raise ConfigError(f"{context}: must not be the filesystem root, got {path!r}")
+    return path
+
+
 def _require_mapping(value: Any, context: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         raise ConfigError(f"{context}: must be a mapping, got {value!r}")
@@ -491,7 +503,10 @@ def _parse_local_config(data: Mapping[str, Any], policies: Mapping[str, SourceKi
             SourceRoot(
                 source_root_id=source_root_id,
                 kind=kind,
-                path=_require_absolute_path(_required_field(entry, "path", f"{context}.path"), f"{context}.path"),
+                path=_require_not_filesystem_root(
+                    _require_absolute_path(_required_field(entry, "path", f"{context}.path"), f"{context}.path"),
+                    f"{context}.path",
+                ),
                 canonical=_require_bool(entry.get("canonical", False), f"{context}.canonical"),
                 required=_require_bool(entry.get("required", True), f"{context}.required"),
             )
@@ -521,7 +536,10 @@ def _parse_local_config(data: Mapping[str, Any], policies: Mapping[str, SourceKi
         scan_roots.append(
             ScanRoot(
                 scan_root_id=scan_root_id,
-                path=_require_absolute_path(_required_field(entry, "path", f"{context}.path"), f"{context}.path"),
+                path=_require_not_filesystem_root(
+                    _require_absolute_path(_required_field(entry, "path", f"{context}.path"), f"{context}.path"),
+                    f"{context}.path",
+                ),
                 max_depth=_require_int(
                     _required_field(entry, "max_depth", f"{context}.max_depth"), f"{context}.max_depth", minimum=0, maximum=32
                 ),

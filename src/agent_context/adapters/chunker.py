@@ -5,6 +5,10 @@ import re
 from dataclasses import dataclass
 
 CHUNKER_VERSION = "v1"
+# Shared with fingerprint.py (spec 3.7 item 2: "chunker 版本與設定") so ingest_fingerprint()
+# reports the exact max_chars every adapter's chunk_markdown(...) call actually uses, rather
+# than a second, independently-maintained copy of the literal 1500 drifting from this one.
+DEFAULT_CHUNK_MAX_CHARS = 1500
 
 _ATX_RE = re.compile(r"^ {0,3}(#{1,6})(?:\s+(.*))?$")
 _FENCE_RE = re.compile(r"^(```|~~~)")
@@ -73,7 +77,7 @@ def _split_segment(segment_lines: list[str], max_chars: int) -> list[tuple[int, 
     return parts
 
 
-def chunk_markdown(body: str, body_start_line: int, max_chars: int = 1500) -> tuple[Chunk, ...]:
+def chunk_markdown(body: str, body_start_line: int, max_chars: int = DEFAULT_CHUNK_MAX_CHARS) -> tuple[Chunk, ...]:
     if not body.strip():
         return ()
 
