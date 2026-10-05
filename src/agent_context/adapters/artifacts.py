@@ -88,6 +88,7 @@ def _enumerate_repo_files(ctx: AdapterContext, root_path: Path, source_root_id: 
 class SuperpowersDocsAdapter:
     kind = "superpowers_docs"
     version = "v1"
+    emits_path_hints = False
 
     def enumerate(self, ctx: AdapterContext, root_path: Path) -> Iterator[SourceFile]:
         assert ctx.repo is not None
@@ -118,6 +119,7 @@ class SuperpowersDocsAdapter:
 class RememberNotesAdapter:
     kind = "remember_notes"
     version = "v1"
+    emits_path_hints = False
 
     def enumerate(self, ctx: AdapterContext, root_path: Path) -> Iterator[SourceFile]:
         assert ctx.repo is not None

@@ -709,3 +709,55 @@ def test_read_snapshot_refuses_a_relative_path_with_a_dotdot_component(tmp_path,
 
     assert isinstance(result, IngestError)
     assert result.error_kind == "read_error"
+
+
+def test_every_registered_adapter_declares_emits_path_hints_and_only_codex_rollout_summaries_is_true():
+    # spec 3.7's concluding paragraph: a `path` hint (e.g. Codex rollout's header `cwd`) is
+    # resolved directly against the given path and never goes through the slug index, so
+    # it is deliberately excluded from ingest_fingerprint. The gate that keeps such
+    # documents correct anyway (Part B) is driven by this class attribute, so every
+    # registered adapter must declare it explicitly rather than silently defaulting.
+    from agent_context.adapters import ADAPTERS
+
+    values = {kind: adapter.emits_path_hints for kind, adapter in ADAPTERS.items()}
+    assert values == {
+        "approved_memory": False,
+        "review_memory": False,
+        "claude_auto_memory": False,
+        "superpowers_docs": False,
+        "remember_notes": False,
+        "codex_rollout_summaries": True,
+        "codex_raw_memories": False,
+    }
+
+
+def test_emits_path_hints_true_adapter_produces_a_path_hint_and_false_adapter_does_not(tmp_path, write_bytes_file):
+    from agent_context.adapters import ADAPTERS
+    from agent_context.adapters.base import AdapterContext, SourceFile, read_snapshot
+    from agent_context.config.models import SourceRoot
+
+    rollout_root = SourceRoot(source_root_id="codex-rollouts", kind="codex_rollout_summaries", path=tmp_path / "rollouts", canonical=False, required=True)
+    rollout_path = write_bytes_file(tmp_path / "rollouts" / "2026-01-01-session.md", b"cwd: /some/project\n\nSummary body.\n")
+    rollout_adapter = ADAPTERS["codex_rollout_summaries"]
+    assert rollout_adapter.emits_path_hints is True
+    rollout_ctx = AdapterContext(root=rollout_root, repo=None, policy=_policy(source_kind="codex_rollout_summaries"))
+    rollout_file = SourceFile(
+        source_root_id="codex-rollouts", relative_path="2026-01-01-session.md", source_path=rollout_path,
+        canonical_path=rollout_path, size=rollout_path.stat().st_size, mtime_ns=rollout_path.stat().st_mtime_ns,
+    )
+    rollout_snap = read_snapshot(rollout_file, rollout_root.path, max_bytes=10_000, chunked=False)
+    rollout_parsed = rollout_adapter.parse(rollout_snap, rollout_ctx)
+    assert any(h.kind == "path" for h in rollout_parsed.ownership_hints)
+
+    memory_root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
+    memory_path = write_bytes_file(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    memory_adapter = ADAPTERS["approved_memory"]
+    assert memory_adapter.emits_path_hints is False
+    memory_ctx = AdapterContext(root=memory_root, repo=None, policy=_policy(source_kind="approved_memory"))
+    memory_file = SourceFile(
+        source_root_id="approved-memory", relative_path="a.md", source_path=memory_path,
+        canonical_path=memory_path, size=memory_path.stat().st_size, mtime_ns=memory_path.stat().st_mtime_ns,
+    )
+    memory_snap = read_snapshot(memory_file, memory_root.path, max_bytes=10_000, chunked=False)
+    memory_parsed = memory_adapter.parse(memory_snap, memory_ctx)
+    assert all(h.kind != "path" for h in memory_parsed.ownership_hints)

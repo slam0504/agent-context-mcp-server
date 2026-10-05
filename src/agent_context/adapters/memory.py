@@ -50,6 +50,7 @@ def _doc_timestamp(fm: Frontmatter) -> tuple[str | None, str | None]:
 class ApprovedMemoryAdapter:
     kind = "approved_memory"
     version = "v1"
+    emits_path_hints = False
 
     def enumerate(self, ctx: AdapterContext, root_path: Path) -> Iterator[SourceFile]:
         yield from _enumerate_with_policy(ctx, root_path)
@@ -70,6 +71,7 @@ class ApprovedMemoryAdapter:
 class ReviewMemoryAdapter:
     kind = "review_memory"
     version = "v1"
+    emits_path_hints = False
 
     def enumerate(self, ctx: AdapterContext, root_path: Path) -> Iterator[SourceFile]:
         yield from _enumerate_with_policy(ctx, root_path)
@@ -90,6 +92,7 @@ class ReviewMemoryAdapter:
 class ClaudeAutoMemoryAdapter:
     kind = "claude_auto_memory"
     version = "v1"
+    emits_path_hints = False
 
     def enumerate(self, ctx: AdapterContext, root_path: Path) -> Iterator[SourceFile]:
         yield from _enumerate_with_policy(ctx, root_path)

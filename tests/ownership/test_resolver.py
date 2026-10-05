@@ -1,4 +1,5 @@
 import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -734,3 +735,117 @@ def test_strict_canonicalization_fails_closed_when_the_spelling_cannot_be_proven
     finally:
         plain.chmod(0o755)
         outer.chmod(0o755)
+
+
+def test_slug_index_topology_change_changes_the_ownership_resolver_fingerprint(tmp_path):
+    # spec 3.7 item 5's second half: the fingerprint must also reflect "this run's slug
+    # index topology" (each slug's resolved project identity/status), independent of the
+    # claude_project_slug alias set already covered above -- a repo appearing under a scan
+    # root changes ownership resolution for its slug even with zero alias changes.
+    from agent_context.ownership.resolver import ownership_resolver_fingerprint
+
+    empty = SlugDirectoryIndex(dirs_by_slug={})
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    one_dir = SlugDirectoryIndex(dirs_by_slug={"slug-a": (tmp_path / "a",)})
+    one_dir_different_target = SlugDirectoryIndex(dirs_by_slug={"slug-a": (tmp_path / "b",)})
+
+    overrides = Overrides(documents={}, claude_slug_aliases={})
+    fp_empty = ownership_resolver_fingerprint(overrides, empty)
+    fp_one_dir = ownership_resolver_fingerprint(overrides, one_dir)
+    fp_one_dir_different_target = ownership_resolver_fingerprint(overrides, one_dir_different_target)
+
+    assert len({fp_empty, fp_one_dir, fp_one_dir_different_target}) == 3
+    assert ProjectResolver(overrides, one_dir).fingerprint == fp_one_dir
+    # No slug_index argument at all must behave exactly like an empty index (default
+    # matches ProjectResolver's own default), so the pre-existing alias-only test above
+    # (which never passes a slug_index) keeps comparing like with like.
+    assert ownership_resolver_fingerprint(overrides) == fp_empty
+
+
+def test_project_resolver_resolves_each_slug_directory_once_and_fingerprint_matches_ownership(tmp_path, monkeypatch):
+    # Defect (post-Round-3 code review): fingerprint's slug-index-topology component and
+    # for_claude_slug() each independently called directory_project_id() for the same
+    # directory. If the underlying resolution is non-deterministic across calls (e.g. a
+    # directory's identity flaps), the fingerprint can describe a DIFFERENT ownership than
+    # what for_claude_slug() actually returned for the same slug in the same resolver --
+    # the fingerprint stops characterizing the ownership it is supposed to invalidate on.
+    import agent_context.ownership.resolver as resolver_module
+
+    d = tmp_path / "proj"
+    d.mkdir()
+    index = SlugDirectoryIndex(dirs_by_slug={"myslug": (d,)})
+    overrides = Overrides(documents={}, claude_slug_aliases={})
+
+    calls: list[Path] = []
+    counter = {"n": 0}
+
+    def _fake_directory_project_id(path):
+        calls.append(path)
+        counter["n"] += 1
+        return f"dir:{counter['n']:04x}"
+
+    monkeypatch.setattr(resolver_module, "directory_project_id", _fake_directory_project_id)
+
+    resolver = ProjectResolver(overrides, index)
+    fp = resolver.fingerprint
+    result = resolver.for_claude_slug("myslug")
+
+    assert len(calls) == 1, f"underlying resolver called {len(calls)} times for the same directory, expected 1"
+
+    expected_payload = json.dumps(
+        {
+            "version": resolver_module.OWNERSHIP_RESOLVER_VERSION,
+            "claude_project_slug": [],
+            "slug_index_topology": [["myslug", "resolved", result.project_id]],
+        },
+        sort_keys=True, ensure_ascii=False,
+    )
+    expected_fp = hashlib.sha256(expected_payload.encode("utf-8")).hexdigest()
+    assert fp == expected_fp, "fingerprint's topology must bake in the same project_id for_claude_slug() returned"
+
+
+def test_two_resolvers_with_different_errors_for_the_same_directory_get_different_fingerprints(tmp_path, monkeypatch):
+    # Code review counter-example: two independent ProjectResolver instances (e.g. two
+    # separate runs) can see the SAME directory fail to resolve for two DIFFERENT reasons
+    # (a flaky filesystem error, a transient git error, ...). _slug_index_topology() used
+    # to collapse every error to [slug, "error", None], discarding the exact message
+    # for_claude_slug() writes into OwnershipClaim.evidence (and from there into the
+    # persisted documents.ownership_evidence / ingest_errors.message row) -- so the
+    # fingerprint was identical for both resolvers even though the persisted evidence
+    # differs. A content-stable incremental reconcile (same ingest_fingerprint) would then
+    # keep the stale evidence while a full rebuild overwrites it with the new evidence,
+    # breaking canonical_dump() equivalence between rebuild and reconcile.
+    import agent_context.ownership.resolver as resolver_module
+
+    d = tmp_path / "proj"
+    d.mkdir()
+    index = SlugDirectoryIndex(dirs_by_slug={"myslug": (d,)})
+    overrides = Overrides(documents={}, claude_slug_aliases={})
+
+    def _raising(message):
+        def _fake(path):
+            raise OSError(message)
+        return _fake
+
+    monkeypatch.setattr(resolver_module, "directory_project_id", _raising("first failure reading proj"))
+    resolver_a = ProjectResolver(overrides, index)
+    fp_a = resolver_a.fingerprint
+    result_a = resolver_a.for_claude_slug("myslug")
+
+    monkeypatch.setattr(resolver_module, "directory_project_id", _raising("second failure reading proj"))
+    resolver_b = ProjectResolver(overrides, index)
+    fp_b = resolver_b.fingerprint
+    result_b = resolver_b.for_claude_slug("myslug")
+
+    error_claim_a = next(c for c in result_a.claims if c.rule == "resolution_error")
+    error_claim_b = next(c for c in result_b.claims if c.rule == "resolution_error")
+    assert error_claim_a.evidence == "first failure reading proj"
+    assert error_claim_b.evidence == "second failure reading proj"
+
+    assert fp_a != fp_b, "different underlying resolution errors must not fingerprint identically"
+
+    topology_a = resolver_module._slug_index_topology(index, resolve=resolver_a._resolve_directory)
+    topology_b = resolver_module._slug_index_topology(index, resolve=resolver_b._resolve_directory)
+    assert topology_a == [["myslug", "error", error_claim_a.evidence]]
+    assert topology_b == [["myslug", "error", error_claim_b.evidence]]
