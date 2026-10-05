@@ -163,8 +163,10 @@ def classify_repo_evidence(evidence: Iterable[RepoEvidence]) -> list[RepoRecord]
     scan_root_id naming. The same common_dir observed several times is one repo. Per
     common_dir: git rejected it in any observation -> "git_error"; otherwise "ok" iff the
     checkouts observed anywhere include exactly one distinct main checkout, else
-    "ambiguous" (spec 3.3), main_checkout=None. scan_root_id is the lowest observing
-    scan_root_id (informational only; see the Plan 2 prerequisites note).
+    "ambiguous" (spec 3.3), main_checkout=None. For "ok", scan_root_id and
+    main_checkout_relative come from the lowest scan_root_id among observers that saw the
+    main checkout itself; otherwise scan_root_id is the lowest observing scan_root_id and
+    main_checkout_relative is None.
 
     Raises RepoIdentityCollisionError if two different common_dirs produce the same
     identity hash: they are never merged.
