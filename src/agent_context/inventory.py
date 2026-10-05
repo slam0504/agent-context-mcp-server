@@ -180,14 +180,13 @@ def _empty_source_inventory(source_root_id: str, kind: str, enumeration_error: s
 
 def _accumulate_inventory(run: PlannedRun, plan: SourcePlan, config: AppConfig) -> SourceInventory:
     """Per-source-row accounting (spec 2.8), built on top of enumerate_source()/
-    ingest_snapshot() (Task 2) instead of re-walking/re-parsing files itself.
+    ingest_snapshot() instead of re-walking/re-parsing files itself.
 
     Reads each file's snapshot exactly once via read_snapshot(), then hands that same
     SourceSnapshot to ingest_snapshot() for parsing/ownership/policy -- this function's own
     byte-level metrics (`total_bytes`, and `_field_text_occurrence_count`'s full-text scan)
-    come from that one read, not a second one (code review decision C). IngestedDocument
-    itself still carries no raw bytes, by design -- the write path (Task 4/5) never needs
-    them.
+    come from that one read, not a second one. IngestedDocument itself still carries no raw
+    bytes, by design -- the write path never needs them.
     """
     enum_result = enumerate_source(plan)
     if enum_result.error is not None:
@@ -288,29 +287,20 @@ def _check_unique_source_root_ids(sources: Iterable[SourceInventory]) -> None:
 
 def run_inventory(config: AppConfig) -> InventoryReport:
     """Orchestration per spec 2.8. Planning and per-document ingestion are fully shared
-    with the rest of Plan 2a via pipeline.plan_run()/enumerate_source()/ingest_snapshot()
-    (Task 2), so inventory can never observe a different set of scan roots or repos, or
-    ingest a document differently, than rebuild/reconcile/index --paths do.
+    with the rest of the pipeline via pipeline.plan_run()/enumerate_source()/
+    ingest_snapshot(), so inventory can never observe a different set of scan roots or
+    repos, or ingest a document differently, than rebuild/reconcile/index --paths do.
 
-    Code review decision B: an earlier draft of this plan kept a second copy of
-    plan_run()'s planning loop here instead of calling pipeline.plan_run() directly,
-    because three existing, unmodified Plan 1 tests
-    (test_run_inventory_fails_loud_when_two_rows_share_a_source_root_id,
-    test_run_inventory_completes_with_ownership_unknown_and_manual_only_when_indexed_dir_becomes_unreadable,
-    test_run_inventory_ownership_unknown_and_manual_only_when_a_resolved_alias_coexists_with_a_resolution_error)
-    inject faults via `monkeypatch.setattr(inventory_module, "build_slug_index", ...)` /
-    `"scan_root_error_source_root_id"`, which only intercepts a bare-name call made from
-    code whose __globals__ IS agent_context.inventory. Calling pipeline.plan_run() instead
-    moves that exact call into pipeline.py's own globals, so those three tests were updated
-    to monkeypatch agent_context.pipeline instead (see tests/test_inventory.py; only the
-    patched module and its import changed -- no assertion did).
+    Tests that fault-inject via `monkeypatch.setattr(inventory_module, "build_slug_index",
+    ...)` / `"scan_root_error_source_root_id"` must patch `agent_context.pipeline`, not
+    `agent_context.inventory`: monkeypatch only intercepts a bare-name call made from code
+    whose __globals__ IS the patched module, and that call now lives inside
+    pipeline.plan_run() (see tests/test_inventory.py).
 
-    One behavioural change from no longer keeping a separate, narrower loop here:
     pipeline.plan_run() observes ALL of config.local.scan_roots (not only the ones
-    discovered_sources references), so report.repos can now include a repo discovered
-    under a scan_root nothing references. Accepted deliberately so inventory and
-    rebuild/reconcile/index --paths never diverge on which scan roots were observed;
-    confirmed (see this plan's verification) not to change any existing test's assertions.
+    discovered_sources references), so report.repos can include a repo discovered under a
+    scan_root nothing references. That is deliberate: inventory and
+    rebuild/reconcile/index --paths must never diverge on which scan roots were observed.
     """
     generated_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
     run = plan_run(config)

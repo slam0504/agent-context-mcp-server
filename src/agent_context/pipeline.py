@@ -208,8 +208,7 @@ def ingest_document(run: PlannedRun, plan: SourcePlan, f: SourceFile, config: Ap
     """Reads `f` once and hands the resulting snapshot to ingest_snapshot(). A caller that
     already has a SourceSnapshot in hand for another reason (e.g. inventory, which also
     needs the raw bytes for its own byte-level metrics) should call ingest_snapshot()
-    directly instead, so the file is never read twice for one document (code review
-    decision C)."""
+    directly instead, so the file is never read twice for one document."""
     snap_or_error = read_snapshot(f, plan.root_path, max_bytes=plan.ctx.policy.max_file_bytes, chunked=plan.ctx.policy.chunked)
     if isinstance(snap_or_error, IngestError):
         fingerprint = fingerprint_for(plan, f, run, config)

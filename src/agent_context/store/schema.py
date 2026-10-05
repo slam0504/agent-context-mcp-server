@@ -8,11 +8,11 @@ schema_version mismatch instead of migrating.
 Every DDL statement below (create_schema/drop_all/drop_fts_triggers/create_fts_triggers)
 goes through conn.execute() one statement at a time -- never conn.executescript(). Python's
 sqlite3 executescript() implicitly COMMITs any pending transaction before running and
-leaves none open afterward, so under a caller's own BEGIN IMMEDIATE (Task 4's
-transaction(), used by rebuild_locked's older-schema recovery path), a mid-script failure
-left whatever had already run permanently committed with no transaction left for
-rollback() to undo. conn.execute() never does that implicit commit, so the whole
-drop+recreate sequence stays inside ONE transaction the caller controls.
+leaves none open afterward, so under a caller's own BEGIN IMMEDIATE transaction (e.g.
+rebuild_locked's older-schema recovery path), a mid-script failure would leave whatever had
+already run permanently committed with no transaction left for rollback() to undo.
+conn.execute() never does that implicit commit, so the whole drop+recreate sequence stays
+inside ONE transaction the caller controls.
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from pathlib import Path
 SCHEMA_VERSION = 1
 
 # Must stay identical to IngestError.error_kind's Literal values (adapters/base.py) --
-# verified by a dedicated test (Task 3) rather than only by convention.
+# verified by a dedicated test rather than only by convention.
 ERROR_KINDS: tuple[str, ...] = ("utf8_decode", "too_large", "parse_exception", "read_error", "path_changed")
 
 
@@ -54,14 +54,14 @@ def _read_schema_version(conn: sqlite3.Connection) -> int | None:
 
 
 def _open_existing_rw(db_path: Path) -> sqlite3.Connection:
-    """Open an existing database file read-write via a correctly-encoded SQLite URI
-    (defect 2/3 fix) -- never a separate exists()-then-connect: that left a TOCTOU window
-    where a plain sqlite3.connect(str(path)) would silently CREATE a fresh, empty database
-    if the file vanished between the check and the connect, and a naive
-    f"file:{db_path}?mode=rw" string mis-parsed any "?", "#" or "%" already in the
-    filename as URI syntax. Path.resolve().as_uri() percent-encodes those characters, and
-    mode=rw opens ONLY an existing file, raising if it is missing -- SQLite itself is the
-    single source of truth, not a separate Path.exists() call.
+    """Open an existing database file read-write via a correctly-encoded SQLite URI --
+    never a separate exists()-then-connect: that leaves a TOCTOU window where a plain
+    sqlite3.connect(str(path)) would silently CREATE a fresh, empty database if the file
+    vanished between the check and the connect, and a naive f"file:{db_path}?mode=rw"
+    string mis-parses any "?", "#" or "%" already in the filename as URI syntax.
+    Path.resolve().as_uri() percent-encodes those characters, and mode=rw opens ONLY an
+    existing file, raising if it is missing -- SQLite itself is the single source of
+    truth, not a separate Path.exists() call.
     """
     uri = f"{db_path.resolve().as_uri()}?mode=rw"
     try:
@@ -174,9 +174,8 @@ def open_writer(db_path: Path, *, allow_older_for_rebuild: bool = False) -> sqli
 
     schema_version is read via a plain, side-effect-free SELECT BEFORE any PRAGMA is
     issued, and journal_mode=WAL/foreign_keys=ON are only set AFTER the version is
-    accepted (defect 2 fix) -- the old code set journal_mode=WAL first, so a database
-    that got REJECTED here (e.g. a newer schema) was still silently converted from its
-    original journal mode to WAL on disk.
+    accepted, so a database that gets REJECTED here (e.g. a newer schema) is never
+    converted from its original journal mode to WAL on disk.
     """
     conn = _open_existing_rw(db_path)
     found = _read_schema_version(conn)
@@ -195,8 +194,8 @@ def open_reader(db_path: Path) -> sqlite3.Connection:
     schema_version matches exactly -- any mismatch, older or newer, is SchemaMismatchError;
     this module never migrates a reader's view of the schema.
 
-    Uses the same Path.resolve().as_uri() encoding as open_writer() (defect 3 fix) --
-    db_path is never interpolated into the URI string raw.
+    Uses the same Path.resolve().as_uri() encoding as open_writer(): db_path is never
+    interpolated into the URI string raw.
     """
     uri = f"{db_path.resolve().as_uri()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, isolation_level=None)

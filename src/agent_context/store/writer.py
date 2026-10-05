@@ -79,15 +79,14 @@ def _delete_document_dependents(conn: sqlite3.Connection, source_root_id: str, r
 
 
 def apply_document(conn: sqlite3.Connection, doc: IngestedDocument, *, source_kind: str, normalizer: PathNormalizer) -> None:
-    """Deviation from the Task 4 skeleton (documented, not silent): adds two required
-    keyword-only parameters.
+    """Two required keyword-only parameters beyond `doc`:
 
-    `source_kind`: IngestedDocument (Task 2's contract) carries a
+    `source_kind`: IngestedDocument carries a
     ParsedDocument/ResolvedMetadata/OwnershipResult/fingerprint but no source_kind -- a
     static root's source_root_id (e.g. "approved-memory") does not encode kind at all, so
     there is no way to recover it from `doc` alone, and `documents.source_kind` (spec 5.2)
-    is a required column. The caller (Part B's rebuild/reconcile/index_paths) already has
-    `plan.kind` on hand from the same SourcePlan it used to build `doc`.
+    is a required column. The caller (rebuild/reconcile/index_paths) already has
+    `plan.kind` on hand from the same SourcePlan used to build `doc`.
 
     `normalizer`: the SAME PathNormalizer (pipeline.path_normalizer()) Part B's
     emits_path_hints recompute gate must use (spec 5.6/6.5) -- project_id/
@@ -178,7 +177,7 @@ def apply_failed_document(conn: sqlite3.Connection, failed: FailedDocument, *, n
     failures (the INSERT's own first_seen value is only used the first time; ON CONFLICT's
     UPDATE never touches the column, so an existing first_seen simply survives).
 
-    `normalizer` (required, same deviation as apply_document()): `message` is normalized
+    `normalizer` (required, like apply_document()): `message` is normalized
     via the shared PathNormalizer BEFORE being written (spec 5.6) -- the same entry point
     apply_document() uses for ownership_evidence, so canonical_dump() never has to
     normalize anything itself at read time.

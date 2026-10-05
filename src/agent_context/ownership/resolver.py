@@ -89,9 +89,8 @@ def _slug_index_topology(
     `resolve` defaults to an uncached single call, but ProjectResolver.fingerprint passes
     its own cached resolver (see ProjectResolver._resolve_directory) so that this topology
     and for_claude_slug()'s forward-match claims observe the exact same per-directory
-    outcome within one resolver instance, instead of two independent directory_project_id()
-    calls that could diverge (code review: fingerprint must match the ownership it
-    characterizes)."""
+    outcome within one resolver instance: the fingerprint must match the ownership it
+    characterizes, which two independent directory_project_id() calls could not guarantee."""
     topology: list[list[Any]] = []
     for slug in sorted(slug_index.dirs_by_slug):
         for d in slug_index.dirs_by_slug[slug]:
@@ -103,7 +102,7 @@ def _slug_index_topology(
                 # copy. Two resolvers that hit different OSErrors for the same directory
                 # must fingerprint differently, or a content-stable incremental reconcile
                 # would keep stale persisted evidence while a full rebuild overwrites it
-                # with new evidence, breaking canonical_dump() equivalence (code review).
+                # with new evidence, breaking canonical_dump() equivalence.
                 topology.append([slug, "error", error])
             else:
                 topology.append([slug, "resolved", project_id])

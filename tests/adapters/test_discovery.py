@@ -286,9 +286,9 @@ def test_injected_repo_local_hash_collision_fails_loudly_listing_both_locations(
 # --- Plan 2a Task 0 (plan2a prerequisites item 1): main checkout's own scan root ---
 
 def test_classify_repo_evidence_picks_the_scan_root_that_saw_the_main_checkout(tmp_path, gitutil):
-    # Regression for the documented bug: the old rule picked the LOWEST scan_root_id among
-    # ALL observers. Naming the main-checkout observer "z-main" (lexically after
-    # "a-worktree") proves this is no longer "pick the smaller name" by coincidence.
+    # Must pick the scan root that actually observed the main checkout, not the LOWEST
+    # scan_root_id among all observers. Naming the main-checkout observer "z-main"
+    # (lexically after "a-worktree") proves that.
     main_dir = tmp_path / "main_area"
     main_dir.mkdir()
     repo = main_dir / "repo-a"

@@ -227,10 +227,9 @@ def test_update_repos_complete_false_only_upserts_observed_repos(tmp_path):
 
 
 def test_stored_documents_reports_project_id_ownership_status_and_ownership_evidence(tmp_path, write_bytes_file):
-    # Item B (round 3): StoredDocInfo must carry the PERSISTED (already-normalized)
-    # ownership triple, so Part B's reconcile gate can compare a freshly re-ingested
-    # document's persisted_ownership() against what is actually stored, without a second
-    # round of DB reads/joins.
+    # StoredDocInfo must carry the PERSISTED (already-normalized) ownership triple, so a
+    # reconcile gate can compare a freshly re-ingested document's persisted_ownership()
+    # against what is actually stored, without a second round of DB reads/joins.
     write_bytes_file(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
     config = _approved_config(tmp_path)
     run = plan_run(config)
@@ -250,10 +249,10 @@ def test_stored_documents_reports_project_id_ownership_status_and_ownership_evid
 
 
 def test_apply_document_persists_ownership_through_the_shared_normalizer_and_strips_the_absolute_path(tmp_path, write_bytes_file):
-    # Regression (item F): persisted_ownership() is the SINGLE place that normalizes
-    # ownership_evidence before writing it -- if apply_document() did this independently
-    # from a future reconcile gate, the two could disagree on spelling and the gate would
-    # think every document changed on every run. Uses claude_auto_memory's slug forward
+    # persisted_ownership() is the SINGLE place that normalizes ownership_evidence before
+    # writing it -- if apply_document() did this independently from a reconcile gate, the
+    # two could disagree on spelling and the gate would think every document changed on
+    # every run. Uses claude_auto_memory's slug forward
     # match (the ownership_evidence literally embeds the matched directory's absolute
     # path) as a document whose evidence has a real path to normalize.
     project_dir = tmp_path / "myproject"

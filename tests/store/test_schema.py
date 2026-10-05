@@ -72,11 +72,9 @@ def test_open_writer_rejects_newer_schema_version_without_downgrading(tmp_path):
 
 
 def test_open_writer_does_not_mutate_journal_mode_or_file_bytes_when_rejecting_a_newer_schema(tmp_path):
-    # Regression (defect 2): the old open_writer() set PRAGMA journal_mode=WAL (and
-    # foreign_keys=ON) BEFORE checking schema_version, so a rejected (newer-schema) DB
-    # still got silently converted from its original journal mode to WAL on disk. The
-    # fix reads schema_version with a plain, side-effect-free query first and only
-    # mutates PRAGMAs after accepting the connection.
+    # open_writer() must read schema_version with a plain, side-effect-free query before
+    # mutating any PRAGMA, so a rejected (newer-schema) DB is never silently converted
+    # from its original journal mode to WAL on disk.
     db_path = _fresh_db_with_journal_mode(tmp_path, "DELETE")
     conn = sqlite3.connect(str(db_path))
     conn.execute("UPDATE meta SET schema_version = ?", (schema.SCHEMA_VERSION + 1,))
@@ -124,10 +122,10 @@ def test_open_writer_rejects_newer_schema_even_with_allow_older_for_rebuild(tmp_
 
 @pytest.mark.parametrize("filename", ["index?copy.db", "a#b.db", "a%b.db"])
 def test_open_writer_opens_filenames_with_reserved_uri_characters(tmp_path, filename):
-    # Regression (defect 3): a naive f"file:{db_path}?mode=rw" URI treats "?"/"#"/"%" in
-    # the filename itself as URI syntax (query string / fragment / percent-escape), so
-    # "index?copy.db" got split into filename "index" + query "copy.db" and a sibling
-    # file "index" was created instead of opening the real file.
+    # A naive f"file:{db_path}?mode=rw" URI would treat "?"/"#"/"%" in the filename
+    # itself as URI syntax (query string / fragment / percent-escape), splitting e.g.
+    # "index?copy.db" into filename "index" + query "copy.db" and opening/creating the
+    # wrong sibling file instead of the real one.
     db_path = _fresh_db_with_journal_mode(tmp_path, "WAL", name=filename)
 
     conn = schema.open_writer(db_path)
@@ -456,12 +454,10 @@ def test_drop_all_then_create_schema_round_trips_in_one_transaction(tmp_path):
 
 
 def test_drop_all_then_create_schema_rolls_back_atomically_on_mid_transaction_failure(tmp_path, monkeypatch):
-    # Regression (defect 1): drop_all()/create_schema() used to call conn.executescript(),
-    # which implicitly COMMITs any pending transaction before running and leaves none open
-    # afterward -- so a failure partway through left the already-dropped old schema/data
-    # permanently committed, with rollback() a silent no-op. Every DDL statement must
-    # instead go through conn.execute() so BEGIN IMMEDIATE's transaction stays open for the
-    # whole drop+recreate sequence.
+    # Every DDL statement must go through conn.execute(), never conn.executescript()
+    # (which implicitly COMMITs any pending transaction before running and leaves none
+    # open afterward), so a failure partway through drop_all()/create_schema() stays
+    # inside the caller's BEGIN IMMEDIATE transaction and rollback() actually undoes it.
     db_path = _fresh_db(tmp_path)
     conn = sqlite3.connect(str(db_path), isolation_level=None)
     conn.execute(

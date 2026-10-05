@@ -243,12 +243,11 @@ def test_fingerprint_for_reflects_a_document_override_change(tmp_path, write_byt
 
 
 def test_ingest_fingerprint_changes_when_source_root_canonical_setting_changes_and_so_does_authority(tmp_path, write_bytes_file):
-    # Regression (code review round 3, defect 4 / spec 3.7 item 7): fingerprint_for() must
-    # reflect the source root's `canonical` setting -- it decides the document's trust
-    # ceiling (spec 2.4: authority=APPROVED is clamped to UNKNOWN on a non-canonical root).
-    # Before the fix, the SAME bytes produced the SAME fingerprint under both settings even
-    # though the resolved authority differed, so a cached ingest result would keep
-    # reporting the WRONG authority after the setting changed.
+    # spec 3.7 item 7: fingerprint_for() must reflect the source root's `canonical`
+    # setting -- it decides the document's trust ceiling (spec 2.4: authority=APPROVED is
+    # clamped to UNKNOWN on a non-canonical root). The SAME bytes must NOT produce the
+    # SAME fingerprint under both settings, or a cached ingest result would keep reporting
+    # the WRONG authority after the setting changed.
     write_bytes_file(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
 
     def _run(canonical):
@@ -269,12 +268,12 @@ def test_ingest_fingerprint_changes_when_source_root_canonical_setting_changes_a
 
 
 def test_ingest_fingerprint_changes_when_slug_index_topology_changes_and_so_does_ownership(tmp_path, write_bytes_file):
-    # Regression (code review round 3, defect 4 / spec 3.7 item 5): a directory appearing
-    # under a scan root changes the slug index's topology (a slug that used to resolve to
-    # nothing now resolves to a real directory), which must change ingest_fingerprint even
-    # though the document's own bytes never changed. Before the fix, ProjectResolver's
-    # fingerprint only covered the resolver version and alias set, so this stayed constant
-    # while ownership flipped from "unknown" to "resolved".
+    # spec 3.7 item 5: a directory appearing under a scan root changes the slug index's
+    # topology (a slug that previously resolved to nothing now resolves to a real
+    # directory), which must change ingest_fingerprint even though the document's own
+    # bytes never changed -- ProjectResolver's fingerprint must cover the slug index
+    # topology, not just the resolver version and alias set, so this is NOT constant while
+    # ownership flips from "unknown" to "resolved".
     from agent_context.ownership.slug import claude_slug
 
     project_dir = tmp_path / "myproject"
@@ -353,11 +352,8 @@ def test_path_normalizer_only_replaces_at_a_path_separator_boundary(tmp_path):
 
 
 def test_path_normalizer_token_containing_a_backslash_group_reference_is_inserted_literally(tmp_path):
-    # Defect: normalize() passed tok.token straight through as re.sub()'s replacement
-    # STRING argument. re.sub() treats backslash sequences in a replacement string
-    # specially (\\1, \\g<name>, ...), so a source_root_id/scan_root_id containing one
-    # of those sequences raised "invalid group reference" or silently inserted a captured
-    # group instead of the literal token. A callable replacement sidesteps that entirely.
+    # ids are arbitrary strings; a backslash sequence must never be read as a regex
+    # group reference in the replacement.
     from agent_context.pipeline import PathNormalizer, _PathToken
 
     token = _PathToken(prefix=str(tmp_path / "root"), token=r"<root:\1-weird>", kind_rank=0, id_key="r")
@@ -368,11 +364,11 @@ def test_path_normalizer_token_containing_a_backslash_group_reference_is_inserte
 
 
 def test_run_inventory_reads_each_document_snapshot_exactly_once(tmp_path, write_bytes_file, monkeypatch):
-    # Code review decision C: ingest_document() used to call read_snapshot() internally
-    # AND inventory called it again for its own byte-level metrics, reading the same file
-    # twice per document. inventory now reads once and hands that snapshot to
-    # ingest_snapshot() instead of ingest_document(). Counts calls to the bare name
-    # agent_context.inventory itself calls (a `from X import Y` import, called as `Y(...)`).
+    # inventory must read a document's snapshot exactly once, then hand it to
+    # ingest_snapshot() instead of ingest_document() (which would call read_snapshot()
+    # again internally), so the same file is never read twice for one document. Counts
+    # calls to the bare name agent_context.inventory itself calls (a `from X import Y`
+    # import, called as `Y(...)`).
     import agent_context.inventory as inventory_module
 
     write_bytes_file(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")

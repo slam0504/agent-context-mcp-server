@@ -764,12 +764,13 @@ def test_slug_index_topology_change_changes_the_ownership_resolver_fingerprint(t
 
 
 def test_project_resolver_resolves_each_slug_directory_once_and_fingerprint_matches_ownership(tmp_path, monkeypatch):
-    # Defect (post-Round-3 code review): fingerprint's slug-index-topology component and
-    # for_claude_slug() each independently called directory_project_id() for the same
-    # directory. If the underlying resolution is non-deterministic across calls (e.g. a
-    # directory's identity flaps), the fingerprint can describe a DIFFERENT ownership than
-    # what for_claude_slug() actually returned for the same slug in the same resolver --
-    # the fingerprint stops characterizing the ownership it is supposed to invalidate on.
+    # fingerprint's slug-index-topology component and for_claude_slug() must resolve each
+    # directory only once per resolver instance (shared via ProjectResolver's cache): if
+    # the underlying resolution were non-deterministic across calls (e.g. a directory's
+    # identity flaps), calling it twice could make the fingerprint describe a DIFFERENT
+    # ownership than what for_claude_slug() actually returned for the same slug in the
+    # same resolver -- the fingerprint would stop characterizing the ownership it is
+    # supposed to invalidate on.
     import agent_context.ownership.resolver as resolver_module
 
     d = tmp_path / "proj"
@@ -806,16 +807,16 @@ def test_project_resolver_resolves_each_slug_directory_once_and_fingerprint_matc
 
 
 def test_two_resolvers_with_different_errors_for_the_same_directory_get_different_fingerprints(tmp_path, monkeypatch):
-    # Code review counter-example: two independent ProjectResolver instances (e.g. two
-    # separate runs) can see the SAME directory fail to resolve for two DIFFERENT reasons
-    # (a flaky filesystem error, a transient git error, ...). _slug_index_topology() used
-    # to collapse every error to [slug, "error", None], discarding the exact message
+    # Two independent ProjectResolver instances (e.g. two separate runs) can see the SAME
+    # directory fail to resolve for two DIFFERENT reasons (a flaky filesystem error, a
+    # transient git error, ...). _slug_index_topology() must carry the exact message
     # for_claude_slug() writes into OwnershipClaim.evidence (and from there into the
-    # persisted documents.ownership_evidence / ingest_errors.message row) -- so the
-    # fingerprint was identical for both resolvers even though the persisted evidence
-    # differs. A content-stable incremental reconcile (same ingest_fingerprint) would then
-    # keep the stale evidence while a full rebuild overwrites it with the new evidence,
-    # breaking canonical_dump() equivalence between rebuild and reconcile.
+    # persisted documents.ownership_evidence / ingest_errors.message row), not a
+    # collapsed [slug, "error", None] -- otherwise the fingerprint would be identical for
+    # both resolvers even though the persisted evidence differs. A content-stable
+    # incremental reconcile (same ingest_fingerprint) would then keep the stale evidence
+    # while a full rebuild overwrites it with the new evidence, breaking canonical_dump()
+    # equivalence between rebuild and reconcile.
     import agent_context.ownership.resolver as resolver_module
 
     d = tmp_path / "proj"

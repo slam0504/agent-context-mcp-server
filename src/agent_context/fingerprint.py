@@ -8,14 +8,13 @@ agent_context.pipeline. That import is TYPE_CHECKING-only (see below) deliberate
 module has no runtime dependency on pipeline.py, while pipeline.py calls fingerprint_for()
 at runtime -- making this module safe to import first and avoiding a circular import.
 
-Item 5 (ownership resolver fingerprint) and item 7 (source root canonical setting) are
-spec 3.7 additions beyond the original six-item skeleton contract (code review round 3):
-item 5's slug-index-topology component lives inside
-agent_context.ownership.resolver.ownership_resolver_fingerprint() (ProjectResolver.fingerprint
-already returns it), not here -- this module just forwards whatever that property reports.
-Item 7 (root_is_canonical) is new as of this fix: it decides a document's trust ceiling
-(spec 2.4), so flipping a source root's `canonical` setting without changing the
-fingerprint would leave an already-ingested document's authority stale.
+Spec 3.7 item 5 (ownership resolver fingerprint)'s slug-index-topology component lives
+inside agent_context.ownership.resolver.ownership_resolver_fingerprint()
+(ProjectResolver.fingerprint already returns it), not here -- this module just forwards
+whatever that property reports. Item 7 (source root canonical setting, root_is_canonical)
+decides a document's trust ceiling (spec 2.4), so flipping a source root's `canonical`
+setting without changing the fingerprint would leave an already-ingested document's
+authority stale.
 """
 from __future__ import annotations
 

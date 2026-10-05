@@ -437,11 +437,8 @@ def test_static_source_root_id_containing_colon_raises(tmp_path):
 
 
 def test_static_root_path_as_filesystem_root_raises(tmp_path):
-    # Defect: PathNormalizer's boundary regex requires the matched prefix to be followed
-    # by "/" or end-of-string -- a prefix of "/" can therefore never usefully match any
-    # real absolute path (the character right after it is almost never another "/"), so
-    # scanning the entire filesystem as a source root would silently produce a normalizer
-    # token that never fires. Reject it at config load time instead.
+    # spec 3.3: "/" cannot be given a meaningful normalization token (spec 5.6), and
+    # indexing the whole filesystem is never intended.
     local = _minimal_local(
         tmp_path,
         roots=[{"source_root_id": "whole-disk", "kind": "claude_auto_memory", "path": "/", "canonical": False, "required": True}],

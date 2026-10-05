@@ -216,7 +216,7 @@ def _translate_machine_identities(dump_dict, run, slug, project_dir):
 
 
 def test_canonical_dump_is_equivalent_across_machines_after_translating_hash_based_identities(tmp_path_factory, gitutil):
-    # Regression (defect 5) + item D: two different tmp roots ("machines"), each with an
+    # Two different tmp roots ("machines"), each with an
     # equivalent corpus covering a read error through a symlinked root, project-scoped
     # ownership_evidence via a slug forward match, and a discovered repo row. After
     # translating repo_identity/project_id hashes and the Claude slug to logical,
