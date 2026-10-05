@@ -282,3 +282,90 @@ def test_injected_repo_local_hash_collision_fails_loudly_listing_both_locations(
     message = str(excinfo.value)
     assert str((tmp_path / "one" / ".git").resolve()) in message
     assert str((tmp_path / "two" / ".git").resolve()) in message
+
+# --- Plan 2a Task 0 (plan2a prerequisites item 1): main checkout's own scan root ---
+
+def test_classify_repo_evidence_picks_the_scan_root_that_saw_the_main_checkout(tmp_path, gitutil):
+    # Regression for the documented bug: the old rule picked the LOWEST scan_root_id among
+    # ALL observers. Naming the main-checkout observer "z-main" (lexically after
+    # "a-worktree") proves this is no longer "pick the smaller name" by coincidence.
+    main_dir = tmp_path / "main_area"
+    main_dir.mkdir()
+    repo = main_dir / "repo-a"
+    gitutil.init_repo(repo)
+    worktree_dir = tmp_path / "worktree_area"
+    worktree_dir.mkdir()
+    worktree = worktree_dir / "repo-a-wt"
+    gitutil.add_worktree(repo, worktree, "feature")
+
+    z_main = ScanRoot(scan_root_id="z-main", path=main_dir, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    a_worktree = ScanRoot(scan_root_id="a-worktree", path=worktree_dir, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+
+    from agent_context.adapters.discovery import classify_repo_evidence, observe_repos
+
+    evidence = observe_repos(z_main) + observe_repos(a_worktree)
+    records = classify_repo_evidence(evidence)
+
+    assert len(records) == 1
+    record = records[0]
+    assert record.status == "ok"
+    assert record.scan_root_id == "z-main"
+    assert record.main_checkout_relative == "repo-a"
+
+
+def test_classify_repo_evidence_scan_root_selection_is_order_and_naming_independent(tmp_path, gitutil):
+    main_dir = tmp_path / "main_area"
+    main_dir.mkdir()
+    repo = main_dir / "repo-a"
+    gitutil.init_repo(repo)
+    worktree_dir = tmp_path / "worktree_area"
+    worktree_dir.mkdir()
+    worktree = worktree_dir / "repo-a-wt"
+    gitutil.add_worktree(repo, worktree, "feature")
+
+    main_scan_root = ScanRoot(scan_root_id="alpha-main", path=main_dir, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    worktree_scan_root = ScanRoot(scan_root_id="zulu-worktree", path=worktree_dir, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+
+    from agent_context.adapters.discovery import classify_repo_evidence, observe_repos
+
+    main_evidence = observe_repos(main_scan_root)
+    worktree_evidence = observe_repos(worktree_scan_root)
+
+    forward = classify_repo_evidence(main_evidence + worktree_evidence)
+    reversed_order = classify_repo_evidence(worktree_evidence + main_evidence)
+
+    assert len(forward) == 1 and len(reversed_order) == 1
+    assert forward[0].scan_root_id == reversed_order[0].scan_root_id == "alpha-main"
+    assert forward[0].main_checkout_relative == reversed_order[0].main_checkout_relative == "repo-a"
+
+
+def test_classify_repo_evidence_main_checkout_relative_is_dot_when_scan_root_itself_is_the_repo(tmp_path, gitutil):
+    gitutil.init_repo(tmp_path)
+    scan_root = ScanRoot(scan_root_id="pg", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+
+    records = discover_repos(scan_root)
+
+    assert len(records) == 1
+    assert records[0].status == "ok"
+    assert records[0].main_checkout_relative == "."
+
+
+def test_classify_repo_evidence_main_checkout_relative_is_none_for_ambiguous(tmp_path, gitutil):
+    main_elsewhere = tmp_path / "main-elsewhere" / "repo-a"
+    gitutil.init_repo(main_elsewhere)
+    scanned_root = tmp_path / "scanned"
+    scanned_root.mkdir()
+    worktree = scanned_root / "repo-a-wt"
+    gitutil.add_worktree(main_elsewhere, worktree, "feature")
+    ambiguous_records = discover_repos(_scan_root(scanned_root))
+    assert ambiguous_records[0].status == "ambiguous"
+    assert ambiguous_records[0].main_checkout_relative is None
+
+
+def test_classify_repo_evidence_main_checkout_relative_is_none_for_git_error(tmp_path):
+    broken = tmp_path / "broken-repo"
+    broken.mkdir()
+    (broken / ".git").write_text("gitdir: /nonexistent/gitdir/elsewhere\n", encoding="utf-8")
+    git_error_records = discover_repos(_scan_root(tmp_path))
+    assert git_error_records[0].status == "git_error"
+    assert git_error_records[0].main_checkout_relative is None
