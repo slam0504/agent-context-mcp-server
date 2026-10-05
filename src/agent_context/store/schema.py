@@ -109,10 +109,20 @@ def create_temp_database(target: Path) -> TempDatabase:
         conn = sqlite3.connect(uri, uri=True, isolation_level=None)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
-    except BaseException:
+    except BaseException as original:
+        # Cleanup must never replace the original failure: if conn.close() or
+        # _remove_owned_temp_files() itself raises, record it as a note on `original`
+        # and keep going, so a failing cleanup step never hides another one and the
+        # caller always sees the real initialization error.
         if conn is not None:
-            conn.close()
-        _remove_owned_temp_files(temp_path, owned)
+            try:
+                conn.close()
+            except Exception as cleanup_exc:
+                original.add_note(f"cleanup failed: {cleanup_exc!r}")
+        try:
+            _remove_owned_temp_files(temp_path, owned)
+        except Exception as cleanup_exc:
+            original.add_note(f"cleanup failed: {cleanup_exc!r}")
         raise
     return TempDatabase(conn=conn, path=temp_path, identity=owned)
 

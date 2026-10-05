@@ -305,6 +305,40 @@ def test_create_temp_database_closes_and_removes_its_temp_file_when_a_pragma_fai
     assert sorted(p.name for p in tmp_path.iterdir()) == []
 
 
+def test_create_temp_database_reraises_the_original_error_with_a_note_when_cleanup_also_fails(tmp_path, monkeypatch):
+    target = tmp_path / "index.db"
+    real_connect = sqlite3.connect
+
+    class _PragmaFailingConnection:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, sql, *args):
+            if sql.startswith("PRAGMA"):
+                raise sqlite3.OperationalError("injected pragma failure")
+            return self._conn.execute(sql, *args)
+
+        def close(self):
+            # Actually release the real connection so this test does not itself leak an
+            # unclosed sqlite3.Connection, while still raising to simulate a close()
+            # that fails from the caller's point of view.
+            self._conn.close()
+            raise RuntimeError("injected close failure")
+
+    def _connect(*args, **kwargs):
+        return _PragmaFailingConnection(real_connect(*args, **kwargs))
+
+    monkeypatch.setattr(schema.sqlite3, "connect", _connect)
+
+    with pytest.raises(sqlite3.OperationalError, match="injected pragma failure") as excinfo:
+        schema.create_temp_database(target)
+
+    notes = getattr(excinfo.value, "__notes__", [])
+    assert any("cleanup failed" in note for note in notes)
+    # The close() failure must not stop _remove_owned_temp_files from being attempted.
+    assert sorted(p.name for p in tmp_path.iterdir()) == []
+
+
 def test_publish_temp_database_links_to_target_and_removes_the_temp_name(tmp_path):
     target = tmp_path / "index.db"
     temp = schema.create_temp_database(target)
