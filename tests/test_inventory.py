@@ -544,6 +544,7 @@ def test_run_inventory_fails_loud_when_two_rows_share_a_source_root_id(tmp_path,
     # source_root_id as if it were a success. Inject the collision by making the
     # scan-root-error builder emit the repo row's exact id.
     import agent_context.inventory as inventory_module
+    import agent_context.pipeline as pipeline_module
     from agent_context.adapters.discovery import repo_source_root_id
 
     from agent_context.adapters.discovery import discover_repos
@@ -559,7 +560,7 @@ def test_run_inventory_fails_loud_when_two_rows_share_a_source_root_id(tmp_path,
     ]
     config = _config(tmp_path, scan_roots=[good_scan_root, failing_scan_root], discovered_sources=discovered)
     monkeypatch.setattr(
-        inventory_module, "scan_root_error_source_root_id",
+        pipeline_module, "scan_root_error_source_root_id",
         lambda kind, scan_root_id: repo_source_root_id(kind, record.repo_identity),
     )
 
@@ -676,7 +677,7 @@ def test_run_inventory_completes_with_ownership_unknown_and_manual_only_when_ind
     # covered above) instead of "indexed, then became unreadable".
     import os
 
-    import agent_context.inventory as inventory_module
+    import agent_context.pipeline as pipeline_module
     from agent_context.ownership.slug import claude_slug
 
     project_dir = tmp_path / "myproject"
@@ -703,7 +704,7 @@ def test_run_inventory_completes_with_ownership_unknown_and_manual_only_when_ind
         local=local,
     )
 
-    real_build_slug_index = inventory_module.build_slug_index
+    real_build_slug_index = pipeline_module.build_slug_index
     real_lstat = os.lstat
     armed = {"on": False}
 
@@ -718,7 +719,7 @@ def test_run_inventory_completes_with_ownership_unknown_and_manual_only_when_ind
         return index
 
     monkeypatch.setattr(os, "lstat", _flaky_lstat)
-    monkeypatch.setattr(inventory_module, "build_slug_index", _build_slug_index_then_arm)
+    monkeypatch.setattr(pipeline_module, "build_slug_index", _build_slug_index_then_arm)
 
     report = run_inventory(config)
 
@@ -740,7 +741,7 @@ def test_run_inventory_ownership_unknown_and_manual_only_when_a_resolved_alias_c
     # manual-only) even though the forward-match directory's identity was never confirmed.
     import os
 
-    import agent_context.inventory as inventory_module
+    import agent_context.pipeline as pipeline_module
     from agent_context.ownership.slug import claude_slug
 
     project_dir = tmp_path / "myproject"
@@ -767,7 +768,7 @@ def test_run_inventory_ownership_unknown_and_manual_only_when_a_resolved_alias_c
         local=local,
     )
 
-    real_build_slug_index = inventory_module.build_slug_index
+    real_build_slug_index = pipeline_module.build_slug_index
     real_lstat = os.lstat
     armed = {"on": False}
 
@@ -782,7 +783,7 @@ def test_run_inventory_ownership_unknown_and_manual_only_when_a_resolved_alias_c
         return index
 
     monkeypatch.setattr(os, "lstat", _flaky_lstat)
-    monkeypatch.setattr(inventory_module, "build_slug_index", _build_slug_index_then_arm)
+    monkeypatch.setattr(pipeline_module, "build_slug_index", _build_slug_index_then_arm)
 
     report = run_inventory(config)
 

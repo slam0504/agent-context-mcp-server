@@ -436,6 +436,32 @@ def test_static_source_root_id_containing_colon_raises(tmp_path):
         load_config(config_dir, local_path)
 
 
+def test_static_root_path_as_filesystem_root_raises(tmp_path):
+    # Defect: PathNormalizer's boundary regex requires the matched prefix to be followed
+    # by "/" or end-of-string -- a prefix of "/" can therefore never usefully match any
+    # real absolute path (the character right after it is almost never another "/"), so
+    # scanning the entire filesystem as a source root would silently produce a normalizer
+    # token that never fires. Reject it at config load time instead.
+    local = _minimal_local(
+        tmp_path,
+        roots=[{"source_root_id": "whole-disk", "kind": "claude_auto_memory", "path": "/", "canonical": False, "required": True}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
+def test_scan_root_path_as_filesystem_root_raises(tmp_path):
+    # Same rule as test_static_root_path_as_filesystem_root_raises, for scan_roots.
+    local = _minimal_local(
+        tmp_path,
+        scan_roots=[{"scan_root_id": "whole-disk", "path": "/", "max_depth": 5, "exclude_dirs": [], "follow_symlinks": False}],
+    )
+    config_dir, local_path = _write_config(tmp_path, local=local)
+    with pytest.raises(ConfigError):
+        load_config(config_dir, local_path)
+
+
 def test_override_relative_path_absolute_raises(tmp_path):
     local = _minimal_local(
         tmp_path,
