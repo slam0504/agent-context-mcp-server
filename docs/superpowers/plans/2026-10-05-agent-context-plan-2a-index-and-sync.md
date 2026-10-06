@@ -4731,7 +4731,21 @@ Part A 驗收：Task 0–5 測試、Plan 1 全部測試不改即通過；兩個 
 
 ## Part B（PR 2）
 
+Part B 的每個 Task 都遵守同一個節奏：先寫會失敗的測試，執行並確認失敗；再放最小骨架（型別與進入點存在，但沒有行為），確認測試因為**行為缺陷**而失敗，而不是只因為「函式不存在」；最後才寫完整實作並確認通過。每個 code block 前的 HTML 註解（`write`／`replace-old`／`replace-new`／`run`／`exec`）是讓腳本能逐字重放本計畫的標記，閱讀時可忽略。測試指令一律在 repo 根目錄以 `PYTHONPATH=src` 執行，確保 import 的是工作樹內的 `agent_context`。
+
+
 ### Task 6：writer lock
+
+**Files：**
+- Create: `src/agent_context/store/lock.py`
+- Test: `tests/store/test_lock.py`
+
+**Interfaces：**
+
+- Consumes：只用標準函式庫（`fcntl`、`errno`、`math`、`time`、`pathlib`），不依賴 Part A 的程式碼。
+- Produces：`WriterLockBusy`、`InvalidLease`、`WriterLease`（`lock_path`、`ensure_active(expected_lock_path)`）、`WriterLock(lock_path, wait_seconds=0.0)`（context manager，進入時回傳 `WriterLease`；`wait_seconds` 必須是有限且不小於 0 的數，否則建構時 raise `ValueError`）。後續所有 `*_locked` 核心進入時呼叫 `lease.ensure_active(config.local.state_dir / "writer.lock")`。
+
+**Interfaces（骨架原文）：**
 
 ```python
 # store/lock.py
@@ -4746,7 +4760,394 @@ class WriterLock:                                    # context manager → Write
 
 lock 檔位於 `config.local.state_dir/writer.lock`。所有 `*_locked` 核心進入時呼叫 `lease.ensure_active(config.local.state_dir / "writer.lock")`。測試：真實 subprocess 持有鎖時父程序非阻塞取得 → `WriterLockBusy`、子程序結束後可取得；偽造 lease（未經 WriterLock）、路徑不符的 lease、context 結束後重用的 stale lease，傳入任一 locked core 都 raise `InvalidLease` 且不寫 DB。
 
+
+**與骨架的差異：**
+
+1. **「偽造、路徑不符、過期三種 lease 都 raise `InvalidLease` 且不寫 DB」中的「不寫 DB」拆到 Task 7–9 驗證。** `lock.py` 本身不碰任何資料庫，這個 Task 只能驗證三種 lease 都讓 `ensure_active()` raise；「傳入 locked core 後 DB 不變」的斷言放在 Task 7、8、9 各自的 `*_locked` 測試（forged／mismatched／stale 三種都在 Task 7，forged 在 Task 8、9）。
+2. **`ensure_active()` 比骨架多一層「作用中 lease 登錄表」（`_ACTIVE_LEASES`）以物件身分比對。** 骨架要求建構函式需要模組私有 sentinel，但這只擋得住直接呼叫 `WriterLease(...)`；以 `object.__new__(WriterLease)` 再手動塞 `lock_path`／`_active` 的偽造物件會繞過建構函式，單靠旗標欄位無法識別。登錄表只在 `WriterLock.__enter__` 成功取得 flock 後登錄、`__exit__` 時移除，`ensure_active()` 要求 `self` 就是登錄表中該路徑的那個物件。簽名與骨架一致，屬實作補強。
+3. **`WriterLock` 建構時驗證 `wait_seconds`。** 骨架只說「不得無限等待」，沒有規定型別檢查。`float` 型別本身接受 `nan` 與 `inf`：鎖競爭時，等待迴圈的 deadline 對 `inf` 永遠不會到、對 `nan` 的比較永遠為假，都會無限輪詢；負數則等同不等待但語意不明。因此負數、`nan`、`inf` 一律在建構時 raise `ValueError`，不留到進入競爭迴圈才出事。CLI 的 `--wait` 在 Task 11 於解析階段就擋下同樣的值。
+
+- [ ] **Step 1：寫 `tests/store/test_lock.py`（新檔案，完整內容）**
+
+涵蓋：真實 subprocess 持鎖時父程序非阻塞取得 → `WriterLockBusy`、子程序結束後可取得；`wait_seconds` 輪詢到對方釋放；偽造（繞過建構函式）、直接以假 sentinel 建構、路徑不符、context 結束後重用的 stale lease 都 raise `InvalidLease`；lock 檔的父目錄不存在時會建立；同一程序釋放後可再取得；`wait_seconds` 為負數、`nan`、`inf` 時建構即 raise `ValueError`（且不建立鎖檔）。
+
+<!-- write: tests/store/test_lock.py -->
+````python
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from agent_context.store.lock import InvalidLease, WriterLease, WriterLock, WriterLockBusy
+
+_HOLD_LOCK_SCRIPT = """
+import sys, time
+from pathlib import Path
+from agent_context.store.lock import WriterLock
+
+lock_path = Path(sys.argv[1])
+hold_seconds = float(sys.argv[2])
+with WriterLock(lock_path):
+    print("locked", flush=True)
+    time.sleep(hold_seconds)
+"""
+
+
+def _spawn_lock_holder(repo_src: Path, lock_path: Path, hold_seconds: float) -> subprocess.Popen:
+    script_path = lock_path.parent / "_hold_lock.py"
+    script_path.write_text(_HOLD_LOCK_SCRIPT, encoding="utf-8")
+    full_env = os.environ.copy()
+    full_env["PYTHONPATH"] = str(repo_src)
+    proc = subprocess.Popen(
+        [sys.executable, str(script_path), str(lock_path), str(hold_seconds)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=full_env,
+    )
+    line = proc.stdout.readline()
+    assert line.strip() == "locked", f"lock holder did not report ready: stdout={line!r} stderr={proc.stderr.read()!r}"
+    return proc
+
+
+def _reap(holder: subprocess.Popen) -> None:
+    holder.wait(timeout=5)
+    holder.stdout.close()
+    holder.stderr.close()
+    assert holder.returncode == 0
+
+
+def _repo_src() -> Path:
+    # tests/store/test_lock.py -> tests/store -> tests -> repo root -> src
+    return Path(__file__).resolve().parent.parent.parent / "src"
+
+
+def test_subprocess_holds_lock_then_parent_gets_lockbusy_then_succeeds_after_release(tmp_path):
+    lock_path = tmp_path / "writer.lock"
+    holder = _spawn_lock_holder(_repo_src(), lock_path, hold_seconds=1.5)
+    try:
+        with pytest.raises(WriterLockBusy):
+            with WriterLock(lock_path, wait_seconds=0.0):
+                pass
+    finally:
+        _reap(holder)
+
+    # Subprocess has released the lock: a fresh non-blocking acquisition now succeeds.
+    with WriterLock(lock_path, wait_seconds=0.0) as lease:
+        assert lease.lock_path == lock_path
+
+
+def test_wait_seconds_polls_until_subprocess_releases(tmp_path):
+    lock_path = tmp_path / "writer.lock"
+    holder = _spawn_lock_holder(_repo_src(), lock_path, hold_seconds=1.0)
+    try:
+        started = time.monotonic()
+        with WriterLock(lock_path, wait_seconds=5.0) as lease:
+            elapsed = time.monotonic() - started
+            assert elapsed >= 0.9, "wrapper returned before the subprocess actually released the lock"
+            assert lease.lock_path == lock_path
+    finally:
+        _reap(holder)
+
+
+def test_ensure_active_rejects_forged_lease(tmp_path):
+    lock_path = tmp_path / "writer.lock"
+    forged = object.__new__(WriterLease)
+    forged.lock_path = lock_path
+    forged._active = True
+
+    with pytest.raises(InvalidLease):
+        forged.ensure_active(lock_path)
+
+
+def test_writer_lease_constructor_rejects_a_hand_built_sentinel(tmp_path):
+    lock_path = tmp_path / "writer.lock"
+    with pytest.raises(InvalidLease):
+        WriterLease(lock_path, object())
+
+
+def test_ensure_active_rejects_mismatched_lock_path(tmp_path):
+    with WriterLock(tmp_path / "writer.lock") as lease:
+        with pytest.raises(InvalidLease):
+            lease.ensure_active(tmp_path / "other.lock")
+
+
+def test_ensure_active_rejects_stale_lease_after_context_exit(tmp_path):
+    lock_path = tmp_path / "writer.lock"
+    with WriterLock(lock_path) as lease:
+        pass
+
+    with pytest.raises(InvalidLease):
+        lease.ensure_active(lock_path)
+
+
+def test_lock_file_created_under_parent_directory_that_does_not_yet_exist(tmp_path):
+    lock_path = tmp_path / "nested" / "state" / "writer.lock"
+    with WriterLock(lock_path) as lease:
+        assert lock_path.exists()
+        assert lease.lock_path == lock_path
+
+
+def test_second_acquisition_in_same_process_after_release_succeeds(tmp_path):
+    lock_path = tmp_path / "writer.lock"
+    with WriterLock(lock_path) as lease1:
+        assert lease1.lock_path == lock_path
+    with WriterLock(lock_path) as lease2:
+        assert lease2.lock_path == lock_path
+
+
+@pytest.mark.parametrize("wait_seconds", [-1.0, float("nan"), float("inf")])
+def test_wait_seconds_must_be_a_finite_non_negative_number(tmp_path, wait_seconds):
+    # nan and inf would make the contention loop poll forever (its deadline never passes).
+    lock_path = tmp_path / "writer.lock"
+
+    with pytest.raises(ValueError, match="wait_seconds"):
+        WriterLock(lock_path, wait_seconds=wait_seconds)
+
+    assert not lock_path.exists()
+````
+
+
+- [ ] **Step 2：執行測試確認失敗**
+
+<!-- run: {"expect": "fail", "contains": ["No module named 'agent_context.store.lock'"], "key": null} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/store/test_lock.py
+````
+
+Expected: FAIL（collection error）：
+
+```text
+ModuleNotFoundError: No module named 'agent_context.store.lock'
+```
+
+- [ ] **Step 3：放最小骨架 `src/agent_context/store/lock.py`（型別與介面存在，沒有任何鎖定或檢查行為）**
+
+<!-- write: src/agent_context/store/lock.py -->
+````python
+"""Writer lock -- skeleton only: the types exist, but nothing locks and nothing validates."""
+from __future__ import annotations
+
+from pathlib import Path
+
+
+class WriterLockBusy(RuntimeError):
+    pass
+
+
+class InvalidLease(RuntimeError):
+    pass
+
+
+class WriterLease:
+    def __init__(self, lock_path: Path, _sentinel: object = None) -> None:
+        self.lock_path = lock_path
+
+    def ensure_active(self, expected_lock_path: Path) -> None:
+        return None
+
+
+class WriterLock:
+    def __init__(self, lock_path: Path, wait_seconds: float = 0.0) -> None:
+        self._lock_path = lock_path
+
+    def __enter__(self) -> WriterLease:
+        return WriterLease(self._lock_path)
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        return None
+````
+
+
+- [ ] **Step 4：執行測試確認因行為缺陷而失敗**
+
+<!-- run: {"expect": "fail", "contains": ["10 failed", "Failed: DID NOT RAISE WriterLockBusy"], "key": "t6_stub"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/store/test_lock.py
+````
+
+Expected: 11 個測試中 10 個 FAIL、1 個 PASS（「同一程序釋放後可再取得」在骨架上本來就成立）。骨架不鎖也不檢查，所以鎖競爭、wait 輪詢、lock 檔建立、四種 lease 檢查與三種非法 `wait_seconds` 都因行為缺陷而失敗（不是因為模組不存在）：
+
+```text
+FAILED tests/store/test_lock.py::test_subprocess_holds_lock_then_parent_gets_lockbusy_then_succeeds_after_release
+FAILED tests/store/test_lock.py::test_wait_seconds_polls_until_subprocess_releases
+FAILED tests/store/test_lock.py::test_ensure_active_rejects_forged_lease - Fa...
+FAILED tests/store/test_lock.py::test_writer_lease_constructor_rejects_a_hand_built_sentinel
+FAILED tests/store/test_lock.py::test_ensure_active_rejects_mismatched_lock_path
+...（其餘 5 行略）
+
+E           Failed: DID NOT RAISE WriterLockBusy
+E               AssertionError: wrapper returned before the subprocess actually released the lock
+E               assert <elapsed> >= 0.9
+E       Failed: DID NOT RAISE InvalidLease
+10 failed, 1 passed
+```
+
+- [ ] **Step 5：完整實作——取代 `src/agent_context/store/lock.py` 全部內容**
+
+<!-- write: src/agent_context/store/lock.py -->
+````python
+"""Writer lock (Part B): a single cooperative lock over
+config.local.state_dir/writer.lock, taken via fcntl.flock (spec 6.3's single-writer
+discipline). Every `*_locked` core function (Task 7-9) requires the caller to already
+hold a WriterLease for this exact path; only the public wrapper acquires the lock
+itself, so Plan 2b can wrap marker/request claiming and status updates in the SAME
+lease instead of taking the lock twice.
+"""
+from __future__ import annotations
+
+import errno
+import fcntl
+import math
+import time
+from pathlib import Path
+
+
+class WriterLockBusy(RuntimeError):
+    """Raised by WriterLock.__enter__ when the lock could not be acquired within
+    wait_seconds. wait_seconds=0.0 (the default) is a single non-blocking attempt --
+    callers must never wait unbounded (Global Constraints)."""
+
+
+class InvalidLease(RuntimeError):
+    """Raised by WriterLease.ensure_active() when the lease is not a live, active
+    lease for the expected lock path: forged (not built by WriterLock), built for a
+    different lock_path, or already released (stale)."""
+
+
+_LEASE_SENTINEL = object()
+"""Module-private: WriterLease.__init__ requires this exact object, so a lease built
+by calling WriterLease(...) directly (without going through WriterLock) can never
+pass construction. A forged lease that instead bypasses __init__ entirely (e.g.
+object.__new__(WriterLease), then setting lock_path/_active by hand) is caught by
+_ACTIVE_LEASES below instead -- identity, not field values, is what ensure_active()
+ultimately trusts."""
+
+_ACTIVE_LEASES: dict[str, "WriterLease"] = {}
+"""lock_path (resolved to a string) -> the single WriterLease object WriterLock
+currently considers live for that path. ensure_active() requires `self` to BE that
+exact object (identity, not equality) -- a forged lease is a different Python object
+even if every field is copied, and a stale lease's entry has already been removed by
+WriterLock.__exit__."""
+
+
+def _registry_key(lock_path: Path) -> str:
+    return str(lock_path.resolve())
+
+
+class WriterLease:
+    """Proof of holding config.local.state_dir/writer.lock. Only
+    WriterLock.__enter__ constructs a valid one."""
+
+    def __init__(self, lock_path: Path, _sentinel: object) -> None:
+        if _sentinel is not _LEASE_SENTINEL:
+            raise InvalidLease("WriterLease must be constructed by WriterLock, not directly")
+        self.lock_path = lock_path
+        self._active = True
+
+    def ensure_active(self, expected_lock_path: Path) -> None:
+        if not self._active:
+            raise InvalidLease(f"writer lease for {self.lock_path} is no longer active (released)")
+        if self.lock_path != expected_lock_path:
+            raise InvalidLease(f"writer lease is for {self.lock_path!r}, expected {expected_lock_path!r}")
+        if _ACTIVE_LEASES.get(_registry_key(expected_lock_path)) is not self:
+            raise InvalidLease(f"writer lease for {self.lock_path} is not the currently held lease (forged or stale)")
+
+    def _deactivate(self) -> None:
+        self._active = False
+
+
+class WriterLock:
+    """Context manager: `with WriterLock(lock_path) as lease:` takes an exclusive
+    fcntl.flock on lock_path (created if missing) and yields a WriterLease.
+    wait_seconds=0.0 is a single non-blocking attempt -> WriterLockBusy immediately
+    on contention; wait_seconds>0 polls up to that many seconds before giving up."""
+
+    _POLL_INTERVAL_SECONDS = 0.05
+
+    def __init__(self, lock_path: Path, wait_seconds: float = 0.0) -> None:
+        if not math.isfinite(wait_seconds) or wait_seconds < 0:
+            raise ValueError(f"wait_seconds must be a finite number >= 0, got {wait_seconds!r}")
+        self._lock_path = lock_path
+        self._wait_seconds = wait_seconds
+        self._fh = None
+        self._lease: WriterLease | None = None
+
+    def __enter__(self) -> WriterLease:
+        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(self._lock_path, "a+")
+        deadline = time.monotonic() + self._wait_seconds
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    fh.close()
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    fh.close()
+                    raise WriterLockBusy(f"writer lock busy: {self._lock_path}") from exc
+                time.sleep(min(self._POLL_INTERVAL_SECONDS, remaining))
+        self._fh = fh
+        self._lease = WriterLease(self._lock_path, _LEASE_SENTINEL)
+        _ACTIVE_LEASES[_registry_key(self._lock_path)] = self._lease
+        return self._lease
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        assert self._fh is not None
+        assert self._lease is not None
+        try:
+            fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            self._fh.close()
+            key = _registry_key(self._lock_path)
+            if _ACTIVE_LEASES.get(key) is self._lease:
+                del _ACTIVE_LEASES[key]
+            self._lease._deactivate()
+````
+
+
+- [ ] **Step 6：執行測試確認通過**
+
+<!-- run: {"expect": "pass", "contains": ["11 passed"], "key": null} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q -W error tests/store/test_lock.py
+````
+
+Expected: PASS（`11 passed`）。
+
+- [ ] **Step 7：Commit**
+
+<!-- exec -->
+````bash
+git add src/agent_context/store/lock.py tests/store/test_lock.py
+git commit -q -m "Add writer lock and lease" -m "Cooperative flock single-writer lock. WriterLease.ensure_active() rejects forged, mismatched and released leases so every locked core can trust that its caller really holds the lock. wait_seconds must be finite and non-negative."
+````
+
+<!-- verify-task: 6 -->
+
+
+---
+
 ### Task 7：`rebuild`
+
+**Files：**
+- Modify: `src/agent_context/pipeline.py`（新增 `DuplicateSourceRootIdError`、`check_unique_source_root_ids`，`plan_run` return 前強制檢查）
+- Modify: `src/agent_context/inventory.py`（改為 import pipeline 的例外與檢查函式）
+- Modify: `src/agent_context/cli.py`（`DuplicateSourceRootIdError` 的 import 來源改為 pipeline）
+- Modify: `src/agent_context/store/schema.py`（`_read_schema_version` 只把整數視為可讀的版本，並把 `sqlite3.DatabaseError`（不是 SQLite 的檔案、毀損映像）也當作無法讀取）
+- Modify: `tests/test_pipeline.py`（只新增測試，既有斷言不變）
+- Create: `src/agent_context/store/sync.py`
+- Test: `tests/store/test_sync_rebuild.py`
+
+**Interfaces：**
+
+- Consumes（Part A 實際名稱與簽名）：`pipeline.plan_run(config) -> PlannedRun`、`pipeline.enumerate_source(plan) -> EnumerationResult`、`pipeline.ingest_document(run, plan, f, config) -> IngestedDocument | FailedDocument`、`pipeline.path_normalizer(run, config) -> PathNormalizer`；`schema.create_temp_database(target) -> TempDatabase`、`schema.publish_temp_database(temp, target)`、`schema.discard_temp_database(temp) -> bool`、`schema.open_writer(db_path, *, allow_older_for_rebuild=False)`、`schema.open_reader(db_path)`、`schema.create_schema`／`drop_all`／`drop_fts_triggers`／`create_fts_triggers`／`read_meta`、`schema.SCHEMA_VERSION`、`schema.SchemaMismatchError`；`writer.transaction`、`writer.apply_document(conn, doc, *, source_kind, normalizer)`、`writer.apply_failed_document(conn, failed, *, normalizer)`、`writer.update_repos`、`writer.upsert_source_root`、`writer.bump_generation`、`writer.set_meta`；Task 6 的 `WriterLock`／`WriterLease`／`WriterLockBusy`。
+- Produces：`RunOutcome`、`ReasonCode`、`RunResult`（比骨架多一個 `processed` 欄位，見差異第 7 點）、`rebuild_locked(config, lease)`、`rebuild(config, *, wait_seconds=0.0)`；`pipeline.DuplicateSourceRootIdError`、`pipeline.check_unique_source_root_ids(ids)`（從 `inventory` 移入，`inventory` 仍可用同名 import）。
+
+**Interfaces（骨架原文）：**
 
 ```python
 # store/sync.py
@@ -4765,9 +5166,1402 @@ def rebuild(config: AppConfig, *, wait_seconds: float = 0.0) -> RunResult
 
 Part B 共通寫入規則（Task 7–9）：每次執行以 `pipeline.path_normalizer(run, config)` 建立**一個** `PathNormalizer`，傳給所有 `writer.apply_document(conn, doc, *, source_kind, normalizer)`／`apply_failed_document(conn, failed, *, normalizer)` 呼叫（Part A Task 4 的實際簽名）；sync 層不得自行正規化或序列化 ownership 欄位與錯誤訊息。首次建置一律走 Part A 的 `schema.create_temp_database(db_path)` → 寫入 → checkpoint、關閉連線 → `schema.publish_temp_database(temp, db_path)`；任何失敗（含不乾淨執行的 abort、`publish` 因正式路徑已存在拋 `FileExistsError`）都呼叫 `schema.discard_temp_database(temp)` 清理。整段在持有 writer lease 時進行（spec 5.5 的合作式競爭邊界）；不得用 `open_writer()` 建檔，也不得用 rename 覆蓋正式路徑。
 
+Part B 共通規劃規則（Task 7–9）：
+- 一律以 `pipeline.plan_run(config)` 取得完整規劃（含 discovery 與 slug index），fingerprint 只能由 `agent_context.fingerprint.fingerprint_for` 計算（pipeline 會 import 它）。`index --paths` 也不例外：不得使用部分 slug index、不完整輸入的快取、跨執行或持久化的快取，或簡化的 fingerprint，否則它與 reconcile 算出的 fingerprint 會不同，破壞等價性。量測之前不做任何最佳化；量測並經 profiling 確認瓶頸後，才可依前置文件第 5 項評估 invocation-local 快取。實際成本由 Task 11 量測，是否訂門檻待量測後由 owner 決定。
+- 執行位置（spec 6.2）：完整 `plan_run` 只能在取得 writer lock 之後、於 `*_locked` 核心內執行。spec 6.2 第 2–3 步（hook 的輕量路徑對應、建立 dirty marker）與第 4 步（no-index／schema request、wake）屬於 Plan 2b／Plan 4，不得呼叫 `plan_run`。Part 2a 的 public wrapper 一律是：唯讀 preflight → 取得 lock → locked core（在核心內 `plan_run`）。Plan 2b 需要確保 `plan_run` 執行期間（真實資料約 40 秒）worker heartbeat 持續更新，避免被觀察成 `stale_worker`（spec 6.7），這一點列為 Plan 2b 的待辦，不在本計畫實作。
+- 身分唯一性：`plan_run` 在 return 前強制檢查所有 `SourcePlan.source_root_id` 唯一，重複時拋出 `DuplicateSourceRootIdError`。這個例外類別與泛用的 id 檢查（輸入為 id 序列）都移到 `pipeline`；`inventory` 改為 import 同一個例外與檢查函式，並同步更新 CLI 的 import 與既有的 exit 3 測試（斷言不變）。`RepoIdentityCollisionError` 會在 `plan_run` 建構過程中先拋出。sync 與 CLI 邊界把這兩種例外都映射成 outcome failed、reason `identity_collision`（CLI exit 3），並且不做任何 DB mutation。Plan 2b 已建立的 marker、request、status 依它自己的失敗協定處理，本計畫不刪除它們。
+- `source_roots` manifest：只有「本次實際列舉過」的 source 才以 `upsert_source_root` 更新 `last_enum_status`／`last_enum_at`。rebuild 與 full reconcile 更新所有實際列舉的 source；partial reconcile 只更新被選取且實際列舉的 source；`index --paths` 只更新為了處理目標路徑而實際列舉的 source，沒有列舉就不寫 status。其餘 row 保留原值。只有 `can_remove_vanished`（Task 8）或 rebuild 的乾淨路徑可以移除已不在規劃中的 row。
+
 流程依 spec 5.5：不開交易先完成規劃、列舉、ingest。**DB 已存在**時，只要執行不乾淨（任何必要 root 列舉錯誤、scan-root error、ambiguous／git_error repo、slug index error）就 abort（outcome failed、reason `incomplete_run`、DB 不變），不發布缺資料的新索引。**DB 不存在**時：同樣要求乾淨執行，不乾淨就 abort（outcome failed、reason `incomplete_run`），刪除暫存 DB、不留下正式檔；乾淨時依上述流程建立暫存 DB、寫入、checkpoint、關閉後以 `publish_temp_database` 不覆蓋地發布。乾淨但有單一文件 ingest error 時可發布為 `completed_with_errors`，並依 spec 5.7 設定 `last_clean_generation`。首次建置過程失敗則以 `discard_temp_database` 刪除暫存檔（只刪身分相符的自己的檔案）。DB 已存在的成功路徑：單一 `BEGIN IMMEDIATE`：`drop_fts_triggers` → 清空 → 寫入 → FTS `'rebuild'` → `create_fts_triggers` → `update_repos(complete=True)` → 遞增 generation → 設 `last_clean_generation` → 更新 `meta.last_reconcile_*`；checkpoint best effort。較舊 schema：`open_writer(allow_older_for_rebuild=True)` 後在同一交易 `drop_all` + `create_schema`；較新 schema：outcome failed、reason `schema_newer`，DB 不動。
 
+rebuild 的 meta 規則（spec 5.7）：成功時更新 `meta.last_reconcile_started_at`／`last_reconcile_completed_at`／`last_reconcile_status`（這些更新不遞增 `index_generation`），並把 `last_clean_generation` 設為新的 `index_generation`。
+
+
+**與骨架的差異：**
+
+1. **不乾淨執行在建立暫存 DB 之前就中止。** 骨架寫「不乾淨就 abort……刪除暫存 DB、不留下正式檔」。實作把「乾淨與否」的判斷放在任何 DB 操作之前（規劃、列舉、ingest 都不開交易，結果已在手上），所以不乾淨時根本不會建立暫存檔，沒有東西需要刪除。最終狀態相同（沒有正式檔、沒有暫存檔），測試以 `not db_path.exists()` 與「state 目錄下沒有 `.build-` 暫存檔」驗證。寫入階段（`apply_*`）中途失敗時才會走 `discard_temp_database`，同樣有測試。
+2. **`rebuild` 回傳的 `documents_deleted` 固定為 0。** rebuild 是整庫清空重寫，不是逐筆刪除；`documents_deleted` 的語意保留給 reconcile 與 `index --paths` 的逐筆刪除。
+3. **`ReasonCode` 的 `config_error` 不由 rebuild 產生。** 呼叫端傳入的是已載入的 `AppConfig`，載入錯誤由 CLI 以 `ConfigError`（exit 2）處理。`config_error` 在 Task 8 用於「`--source` 指向不存在的 source」。
+4. **checkpoint 的 best-effort 分支沒有獨立測試。** `PRAGMA wal_checkpoint(PASSIVE)` 在實務上幾乎不拋 `OperationalError`，無法穩定重現；骨架也未點名此項。程式碼保留 `try/except sqlite3.OperationalError`，只是沒有測試涵蓋。
+5. **較舊 schema 的恢復會讓 `meta.created_at` 重設，這是可接受的語意。** 骨架要求「同一交易 `drop_all` + `create_schema`」，`create_schema` 會重建 `meta` 並寫入新的 `created_at`。審查結論：spec 沒有要求保留它（5.4 只規定只有 indexer 能 migration，5.5 步驟 4 只要求重建必要 schema 並更新 `schema_version`）；`created_at` 不參與 `canonical_dump`（dump 只取 `meta.schema_version`），也沒有任何流程讀它。因此不特別保存舊值，也不為此增加程式碼。
+6. **判斷「較舊 schema」只讀 `meta.schema_version`。** 骨架沒有指定讀取方式。真正的舊版 `meta` 不一定有現行的其他欄位，`schema.read_meta()` 會 SELECT 全部欄位，對這類 DB 會在進入 `drop_all`／`create_schema` 之前就拋 `OperationalError`；rebuild 的存在目的正是恢復這類 DB，所以只以 `SELECT schema_version FROM meta` 判斷。
+7. **`RunResult` 比骨架多一個 `processed` 欄位**（`tuple[tuple[str, str], ...]`，預設為空 tuple）。依 spec 6.6 的 incremental 結果分類與審查結論（incremental 只依認領的目標文件判定，並以正向的「已處理」清單決定刪除哪些 marker），`index_paths` 必須列出確定處理完成的 `(source_root_id, relative_path)`（見 Task 9）。這個欄位只對 `index_paths` 有意義：`rebuild` 與 `reconcile` 不逐一認領 marker，一律回傳空 tuple，Plan 2b 也只在 incremental 使用它。欄位有預設值，所以既有的建構式與測試不受影響，CLI 的 JSON 輸出（`dataclasses.asdict`）自然包含它。
+8. **`schema_newer` 只用於「版本可讀且大於現行版本」。** 骨架寫「較新 schema：`schema_newer`」，沒有規定無法判斷版本時如何回報。`meta` 缺少 `schema_version` 欄位、沒有任何一列、值不是整數，或整個是 key／value 結構，都無法證明那是較新的版本，也無法證明它是本程式的資料庫。選擇：fail closed，回報 `failed`／`schema_mismatch`，DB 完全不動，不嘗試 drop／recreate（呼叫端若確定那個檔案可丟棄，必須自己刪除）；reconcile 與 `index --paths` 對同一種資料庫本來就回報 `deferred`／`schema_mismatch`。為了讓「值不是整數」也走這條路，`schema._read_schema_version` 不再 `int()` 強轉（SQLite 欄位是動態型別，文字 `'abc'` 會讓強轉拋出 `ValueError`，浮點數 `1.5` 會被靜默截成 `1`），改成只接受整數（排除 `bool`），其餘回傳 `None`；這是 Part A 檔案的修改，只改這個函式。
+9. **無法讀取、或不屬於我們的檔案，一律回報受控的 `schema_mismatch`，並要求人工確認後移除（Round 4 審查結論）。** 審查者在 `8464dd0` 實測：`index.db` 是任意非 SQLite 的 bytes 時，rebuild、reconcile、index 三者都直接拋出 `sqlite3.DatabaseError: file is not a database`，因為 `_read_schema_version` 只接住 `OperationalError`；空檔與沒有 `meta` 表的外來 SQLite（journal 為 DELETE）在 rebuild 與 reconcile 是正確的，`index` 卻因為 `open_reader` 先檢查 journal mode 而拋出 `RuntimeError`（修正見 Task 9 差異第 6 點）。這個 Task 的修正：`_read_schema_version` 改為接住 `sqlite3.DatabaseError`（`OperationalError` 的父類別，涵蓋「file is not a database」與毀損映像），這些檔案一律得到 `SchemaMismatchError(found=None)`；rebuild 回報 `failed`／`schema_mismatch`，reconcile 與 incremental 回報 `deferred`／`schema_mismatch`（Task 8、9）；有效但版本較新的 DB 仍回報 `schema_newer`。檔案位元組不會被改寫：版本是在任何 `PRAGMA journal_mode=WAL` 之前以唯讀的 `SELECT` 讀取，`-wal`／`-shm`／`-journal` 也不會出現。外來的 WAL 模式 SQLite 也一樣：`open_writer` 的讀寫連線是該檔案的最後一個連線，關閉時 SQLite 會移除自己建立的 `-wal`／`-shm`，主檔位元組不變，測試以 `foreign_wal_sqlite_without_meta` 固定這一點。只有唯讀的 `open_reader` 沒有這個性質（見 Task 9 差異第 6 點）。版本無法讀取時，`message` 寫出 DB 的絕對路徑，並說明「無法確認是本工具建立的索引；確認後請手動移除這個檔案再執行 rebuild」。工具無法判斷那個檔案是不是本來就屬於我們，所以不自動刪除或覆蓋（`_unreadable_index_message`，Task 8、9 的 `deferred` 結果共用）。
+
+#### 7.1　`DuplicateSourceRootIdError` 與唯一性檢查移到 pipeline
+
+骨架規定：`plan_run` 在 return 前強制檢查所有 `SourcePlan.source_root_id` 唯一，例外類別與泛用的 id 檢查移到 `pipeline`，`inventory` 與 CLI 改 import 同一份。既有的 `tests/test_inventory.py`（用 monkeypatch `pipeline.scan_root_error_source_root_id` 製造重複 id）與 `tests/test_cli.py`（exit 3）斷言**完全不變**——`inventory` 重新 import 同一個例外類別，所以 `inventory_module.DuplicateSourceRootIdError` 仍然解析得到。
+
+- [ ] **Step 1：在 `tests/test_pipeline.py` 新增失敗測試**
+
+兩處修改：import 區塊加入 `DuplicateSourceRootIdError`／`check_unique_source_root_ids`；在第一個測試之後加入兩個新測試（既有測試一個字都不動）。
+
+**找到（1/2）：**
+
+<!-- replace-old: tests/test_pipeline.py -->
+````python
+    EnumerationResult,
+    FailedDocument,
+    IngestedDocument,
+    SourcePlan,
+````
+
+**改成（1/2）：**
+
+<!-- replace-new: tests/test_pipeline.py -->
+````python
+    DuplicateSourceRootIdError,
+    EnumerationResult,
+    FailedDocument,
+    IngestedDocument,
+    SourcePlan,
+    check_unique_source_root_ids,
+````
+
+
+**找到（2/2）：**
+
+<!-- replace-old: tests/test_pipeline.py -->
+````python
+    assert run.ownership_complete is True
+````
+
+**改成（2/2）：**
+
+<!-- replace-new: tests/test_pipeline.py -->
+````python
+    assert run.ownership_complete is True
+
+
+def test_plan_run_raises_duplicate_source_root_id_error_for_colliding_static_roots(tmp_path):
+    # Part B Task 7: plan_run() must reject a duplicate source_root_id BEFORE returning a
+    # PlannedRun -- every downstream consumer (inventory, rebuild/reconcile/index --paths)
+    # relies on (source_root_id, relative_path) being a unique document identity (spec 5.1);
+    # two SourcePlan rows sharing an id would make every document identity derived from them
+    # ambiguous.
+    root_a = SourceRoot(source_root_id="dup", kind="approved_memory", path=tmp_path / "a", canonical=True, required=False)
+    root_b = SourceRoot(source_root_id="dup", kind="approved_memory", path=tmp_path / "b", canonical=True, required=False)
+    config = _config(tmp_path, roots=[root_a, root_b])
+
+    with pytest.raises(DuplicateSourceRootIdError) as excinfo:
+        plan_run(config)
+
+    assert excinfo.value.duplicate_ids == ["dup"]
+
+
+def test_check_unique_source_root_ids_is_the_generic_id_check_pipeline_and_inventory_share(tmp_path):
+    check_unique_source_root_ids(["a", "b", "c"])  # no error on distinct ids
+
+    with pytest.raises(DuplicateSourceRootIdError) as excinfo:
+        check_unique_source_root_ids(["a", "b", "a", "c", "b"])
+
+    assert excinfo.value.duplicate_ids == ["a", "b"]
+````
+
+
+- [ ] **Step 2：執行測試確認失敗**
+
+<!-- run: {"expect": "fail", "contains": ["cannot import name 'DuplicateSourceRootIdError'"], "key": null} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_pipeline.py
+````
+
+Expected: FAIL（collection error）：
+
+```text
+ImportError: cannot import name 'DuplicateSourceRootIdError' from 'agent_context.pipeline'
+```
+
+- [ ] **Step 3：最小骨架——只新增例外類別與檢查函式，`plan_run` 還不呼叫它**
+
+**找到（1/2）：**
+
+<!-- replace-old: src/agent_context/pipeline.py -->
+````python
+from collections.abc import Mapping, Sequence
+````
+
+**改成（1/2）：**
+
+<!-- replace-new: src/agent_context/pipeline.py -->
+````python
+from collections.abc import Iterable, Mapping, Sequence
+````
+
+
+**找到（2/2）：**
+
+<!-- replace-old: src/agent_context/pipeline.py -->
+````python
+from agent_context.ownership.slug import SlugIndexError, build_slug_index, canonical_path
+````
+
+**改成（2/2）：**
+
+<!-- replace-new: src/agent_context/pipeline.py -->
+````python
+from agent_context.ownership.slug import SlugIndexError, build_slug_index, canonical_path
+
+
+class DuplicateSourceRootIdError(RuntimeError):
+    """Raised by plan_run() when two SourcePlan rows would share one source_root_id, and
+    by inventory.run_inventory() (via check_unique_source_root_ids(), defense in depth) if
+    its own report rows ever did -- moved here from inventory (Part B Task 7) because
+    rebuild/reconcile/index --paths rely on the same invariant: every (source_root_id,
+    relative_path) pair is a unique document identity (spec 5.1), so two SourcePlan rows
+    sharing an id would make every document identity derived from them ambiguous."""
+
+    def __init__(self, duplicate_ids: list[str]) -> None:
+        self.duplicate_ids = duplicate_ids
+        super().__init__(f"duplicate source_root_id(s): {duplicate_ids}")
+
+
+def check_unique_source_root_ids(source_root_ids: Iterable[str]) -> None:
+    """Generic id-uniqueness check shared by plan_run() (over SourcePlan.source_root_id)
+    and inventory.run_inventory() (over SourceInventory.source_root_id) -- one rule, used
+    by both layers, instead of each maintaining its own copy."""
+    seen: set[str] = set()
+    duplicates: set[str] = set()
+    for source_root_id in source_root_ids:
+        if source_root_id in seen:
+            duplicates.add(source_root_id)
+        seen.add(source_root_id)
+    if duplicates:
+        raise DuplicateSourceRootIdError(sorted(duplicates))
+````
+
+
+- [ ] **Step 4：執行測試確認因行為缺陷而失敗**
+
+<!-- run: {"expect": "fail", "contains": ["1 failed", "Failed: DID NOT RAISE DuplicateSourceRootIdError"], "key": "t7_pipe_stub"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_pipeline.py
+````
+
+Expected: 只有「`plan_run` 對重複 id 要 raise」這一個測試 FAIL——`check_unique_source_root_ids` 本身已可用（它的測試通過），但 `plan_run` 還沒呼叫它：
+
+```text
+FAILED tests/test_pipeline.py::test_plan_run_raises_duplicate_source_root_id_error_for_colliding_static_roots
+
+E       Failed: DID NOT RAISE DuplicateSourceRootIdError
+1 failed, 17 passed
+```
+
+- [ ] **Step 5：讓 `plan_run` 呼叫檢查，並把 inventory／CLI 改成 import pipeline 的同一份**
+
+**找到：**
+
+<!-- replace-old: src/agent_context/pipeline.py -->
+````python
+
+    return PlannedRun(
+````
+
+**改成：**
+
+<!-- replace-new: src/agent_context/pipeline.py -->
+````python
+
+    check_unique_source_root_ids(s.source_root_id for s in sources)
+    return PlannedRun(
+````
+
+
+**找到（1/5）：**
+
+<!-- replace-old: src/agent_context/inventory.py -->
+````python
+from collections.abc import Iterable, Mapping
+````
+
+**改成（1/5）：**
+
+<!-- replace-new: src/agent_context/inventory.py -->
+````python
+from collections.abc import Mapping
+````
+
+
+**找到（2/5）：**
+
+<!-- replace-old: src/agent_context/inventory.py -->
+````python
+from agent_context.pipeline import FailedDocument, PlannedRun, SourcePlan, enumerate_source, ingest_snapshot, plan_run
+````
+
+**改成（2/5）：**
+
+<!-- replace-new: src/agent_context/inventory.py -->
+````python
+from agent_context.pipeline import (
+    DuplicateSourceRootIdError,
+    FailedDocument,
+    PlannedRun,
+    SourcePlan,
+    check_unique_source_root_ids,
+    enumerate_source,
+    ingest_snapshot,
+    plan_run,
+)
+````
+
+
+**找到（3/5）：**
+
+<!-- replace-old: src/agent_context/inventory.py -->
+````python
+    occurrence_count: int
+
+
+class DuplicateSourceRootIdError(RuntimeError):
+    """Raised by run_inventory() when two report rows share one source_root_id (wave 4 W1
+    defense in depth). The id families are disjoint by construction (see
+    discovery.repo_source_root_id()), so this firing means an internal invariant broke;
+    the inventory fails loudly instead of returning a report whose rows -- and every
+    (source_root_id, relative_path) document identity derived from them -- are ambiguous."""
+
+    def __init__(self, duplicate_ids: list[str]) -> None:
+        self.duplicate_ids = duplicate_ids
+        super().__init__(f"duplicate source_root_id(s) in inventory report: {duplicate_ids}")
+````
+
+**改成（3/5）：**
+
+<!-- replace-new: src/agent_context/inventory.py -->
+````python
+    occurrence_count: int
+````
+
+
+**找到（4/5）：**
+
+<!-- replace-old: src/agent_context/inventory.py -->
+````python
+
+def _check_unique_source_root_ids(sources: Iterable[SourceInventory]) -> None:
+    seen: set[str] = set()
+    duplicates: set[str] = set()
+    for source in sources:
+        if source.source_root_id in seen:
+            duplicates.add(source.source_root_id)
+        seen.add(source.source_root_id)
+    if duplicates:
+        raise DuplicateSourceRootIdError(sorted(duplicates))
+
+
+````
+
+**改成（4/5）：**
+
+<!-- replace-new: src/agent_context/inventory.py -->
+````python
+
+````
+
+
+**找到（5/5）：**
+
+<!-- replace-old: src/agent_context/inventory.py -->
+````python
+    _check_unique_source_root_ids(sources)
+````
+
+**改成（5/5）：**
+
+<!-- replace-new: src/agent_context/inventory.py -->
+````python
+    check_unique_source_root_ids(s.source_root_id for s in sources)
+````
+
+
+**找到：**
+
+<!-- replace-old: src/agent_context/cli.py -->
+````python
+    from agent_context.inventory import DuplicateSourceRootIdError
+````
+
+**改成：**
+
+<!-- replace-new: src/agent_context/cli.py -->
+````python
+    from agent_context.pipeline import DuplicateSourceRootIdError
+````
+
+
+- [ ] **Step 6：執行測試確認通過（含既有的 inventory／CLI 測試，斷言未改）**
+
+<!-- run: {"expect": "pass", "contains": ["passed"], "key": null} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q -W error tests/test_pipeline.py tests/test_inventory.py tests/test_cli.py
+````
+
+Expected: PASS。
+
+#### 7.2　`rebuild_locked`／`rebuild`
+
+**設計摘要（實作以此為準）：**
+
+- 規劃、列舉、ingest 全部在不開交易的情況下完成（spec 5.5 第 2 步）；之後才依「DB 是否存在」分流。
+- 乾淨與否：`discovery_complete` 與 `ownership_complete` 為真，且每個 source 的 `EnumerationResult.error is None`。`enumerate_source` 已把「必要但不存在的 root」「ambiguous／git_error repo」「scan root 錯誤」都回報為 `error`（只有「`required=False` 且不存在」是 `optional_missing=True`、`error=None`），所以只檢查 `.error` 就涵蓋所有 `planned_error`。
+- 寫入共用 `_rewrite_all`：`drop_fts_triggers` → 清空 → 寫入 → FTS `'rebuild'` → `create_fts_triggers` → `update_repos(complete=True)` → `upsert_source_root` → `bump_generation` → `last_clean_generation`／`last_reconcile_*`。已存在的 DB 在 `open_writer(allow_older_for_rebuild=True)` 取得的連線上單一 `BEGIN IMMEDIATE` 完成；較舊 schema（只讀 `schema_version` 判斷，見差異第 6 點）先 `drop_all` + `create_schema`；較新 schema 與無法讀取版本的 schema 都由 `open_writer` 擋下，DB 不動：版本可讀且大於現行版本才回報 `schema_newer`，其餘（缺欄位、缺列、值不是整數、`meta` 為不同結構）回報 `schema_mismatch`（見差異第 8 點）。首次建置走 `create_temp_database` → 寫入 → `wal_checkpoint(TRUNCATE)`、關閉 → `publish_temp_database`，任何失敗都 `discard_temp_database`。
+- 重複 `source_root_id` 與 `RepoIdentityCollisionError` 在 `plan_run` 內拋出，這裡映射成 `failed`／`identity_collision`，不碰 DB。
+- 開啟既有 DB 時，任意非 SQLite 的 bytes、空檔、沒有 `meta` 表的外來 SQLite（journal 為 DELETE 或 WAL）都是 `SchemaMismatchError(found=None)`：回報 `failed`／`schema_mismatch`，`message` 含 DB 的絕對路徑與人工移除的指示，檔案位元組不變（差異第 9 點）。
+- 寫入交易的任何例外都映射成 `failed`／`transaction_failed`。既有 DB 的整個重建在單一交易內，失敗時完整 rollback，回報 DB 當下的 `index_generation`（`_current_generation`；讀不到時為 `None`，例如舊版 `meta` 根本沒有這個欄位）；首次建置失敗則丟棄暫存 DB。
+
+- [ ] **Step 7：寫 `tests/store/test_sync_rebuild.py`（新檔案，完整內容）**
+
+涵蓋骨架點名的全部情境：首次建置、不乾淨時不發布且無正式檔、只有單一文件錯誤時發布為 `completed_with_errors` 並設 `last_clean_generation`、首次建置寫入失敗時清掉暫存 DB、既有 DB 重建遞增 generation、既有 DB 遇不乾淨執行時 DB 不變、較舊 schema 經 rebuild 恢復（含只有 `schema_version`、`created_at` 兩欄且舊版 `documents` 結構不同的真正舊版 `meta`）、既有 DB 與舊版 `meta` 的寫入交易失敗時 rollback 並回報 `failed`／`transaction_failed`、不乾淨的 scan root（沒有任何 source 引用的壞 scan root、slug index 錯誤）讓 rebuild 以 `incomplete_run` 中止、較新 schema fail closed 且 DB 不動、版本無法讀取（`meta` 為 key／value 結構、`schema_version` 不是數字、`meta` 沒有任何一列）時回報 `failed`／`schema_mismatch`（不是 `schema_newer`）且 DB 不動、任意 bytes、空檔、沒有 `meta` 表的外來 SQLite（journal 為 DELETE 與 WAL 各一）四種檔案都回報受控的 `failed`／`schema_mismatch`，`message` 含 DB 的絕對路徑與人工移除再 rebuild 的指示，檔案位元組（含 `-wal`／`-shm`／`-journal` 是否存在）不變、偽造／路徑不符／過期三種 lease 傳入 `rebuild_locked` 都 `InvalidLease` 且不建 DB、以真實 subprocess 持鎖時 `rebuild()` 回報 `deferred`／`lock_busy`、重複 `source_root_id` 與 `RepoIdentityCollisionError` 都映射成 `identity_collision`。
+
+<!-- write: tests/store/test_sync_rebuild.py -->
+````python
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from agent_context.config.models import (
+    AppConfig,
+    LocalConfig,
+    Overrides,
+    ScanRoot,
+    SourceKindPolicy,
+    SourceRoot,
+    WakeSettings,
+)
+from agent_context.metadata.enums import Authority, RetrievalPolicy, Scope
+from agent_context.ownership.identity import RepoIdentityCollisionError
+from agent_context.store import schema, sync
+from agent_context.store.dump import canonical_dump
+from agent_context.store.lock import InvalidLease, WriterLease, WriterLock
+
+
+def _approved_policy():
+    return SourceKindPolicy(
+        source_kind="approved_memory", authority_ceiling=Authority.APPROVED, default_authority=Authority.APPROVED,
+        default_scope=Scope.GLOBAL, default_policy=RetrievalPolicy.AUTO_BODY,
+        include_globs=("*.md",), exclude_globs=(), status_map={}, max_file_bytes=1_000_000, chunked=False,
+    )
+
+
+
+def _config(tmp_path, roots=(), overrides=None, scan_roots=()):
+    local = LocalConfig(
+        roots=tuple(roots), scan_roots=tuple(scan_roots), discovered_sources=(), wake=WakeSettings(),
+        state_dir=tmp_path / "state", db_path=tmp_path / "state" / "index.db",
+    )
+    return AppConfig(
+        policies={"approved_memory": _approved_policy()},
+        overrides=overrides or Overrides(documents={}, claude_slug_aliases={}),
+        local=local,
+    )
+
+
+def _one_root_config(tmp_path, *, required=True):
+    root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=required)
+    return _config(tmp_path, roots=[root])
+
+
+def _write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+def test_rebuild_first_build_creates_db_and_publishes(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nHello body.\n")
+
+    result = sync.rebuild(config)
+
+    assert result.outcome == "succeeded"
+    assert result.reason_code is None
+    assert result.documents_written == 1
+    assert result.ingest_errors == 0
+    assert result.clean is True
+    assert result.index_generation == 1
+    assert config.local.db_path.exists()
+    # No leftover temp build files beside the published DB.
+    leftovers = [p for p in config.local.db_path.parent.iterdir() if p.name.startswith(".index.db.build-")]
+    assert leftovers == []
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        meta = schema.read_meta(conn)
+    finally:
+        conn.close()
+    assert meta["last_clean_generation"] == 1
+
+
+def test_rebuild_first_build_not_clean_does_not_publish(tmp_path):
+    # Required root does not exist -> enumerate_source() returns an error, not
+    # optional_missing (required=True) -- the run is not clean, so nothing is published.
+    config = _one_root_config(tmp_path)
+
+    result = sync.rebuild(config)
+
+    assert result.outcome == "failed"
+    assert result.reason_code == "incomplete_run"
+    assert result.clean is False
+    assert result.failed_sources == ("approved-memory",)
+    assert not config.local.db_path.exists()
+
+
+def test_rebuild_first_build_single_document_error_still_completes_with_errors(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "good.md", b"---\nname: good\n---\nBody.\n")
+    _write(tmp_path / "approved" / "bad.md", b"\xff\xfe not utf-8")
+
+    result = sync.rebuild(config)
+
+    assert result.outcome == "completed_with_errors"
+    assert result.reason_code is None
+    assert result.documents_written == 1
+    assert result.ingest_errors == 1
+    assert result.clean is True
+    assert config.local.db_path.exists()
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        meta = schema.read_meta(conn)
+        dump = canonical_dump(conn)
+    finally:
+        conn.close()
+    assert meta["last_clean_generation"] == 1
+    assert len(dump["documents"]) == 1
+    assert len(dump["ingest_errors"]) == 1
+
+
+def test_rebuild_first_build_failure_discards_temp_database(tmp_path, monkeypatch):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+
+    def _boom(conn, doc, *, source_kind, normalizer):
+        raise RuntimeError("simulated apply_document failure")
+
+    monkeypatch.setattr(sync.writer, "apply_document", _boom)
+
+    result = sync.rebuild(config)
+
+    assert result.outcome == "failed"
+    assert result.reason_code == "transaction_failed"
+    assert not config.local.db_path.exists()
+    state_dir = config.local.state_dir
+    leftover_build_files = [p for p in state_dir.iterdir() if ".build-" in p.name] if state_dir.exists() else []
+    assert leftover_build_files == []
+
+
+def test_rebuild_aborts_when_an_unreferenced_scan_root_is_broken(tmp_path):
+    root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
+    broken = ScanRoot(scan_root_id="broken", path=tmp_path / "does-not-exist", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    config = _config(tmp_path, roots=[root], scan_roots=[broken])
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+
+    result = sync.rebuild(config)
+
+    assert result.outcome == "failed"
+    assert result.reason_code == "incomplete_run"
+    assert result.clean is False
+    assert not config.local.db_path.exists()
+
+
+def test_rebuild_aborts_when_slug_indexing_is_incomplete(tmp_path, monkeypatch):
+    (tmp_path / "scan" / "blocked").mkdir(parents=True)
+    root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
+    scan_root = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    config = _config(tmp_path, roots=[root], scan_roots=[scan_root])
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    real_iterdir = Path.iterdir
+
+    def _flaky_iterdir(self):
+        if self == tmp_path / "scan" / "blocked":
+            raise PermissionError("simulated permission error")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", _flaky_iterdir)
+
+    result = sync.rebuild(config)
+
+    assert result.outcome == "failed"
+    assert result.reason_code == "incomplete_run"
+    assert result.clean is False
+    assert not config.local.db_path.exists()
+
+
+def test_rebuild_existing_db_rewrites_and_bumps_generation(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody one.\n")
+    first = sync.rebuild(config)
+    assert first.outcome == "succeeded"
+    assert first.index_generation == 1
+
+    _write(tmp_path / "approved" / "b.md", b"---\nname: b\n---\nBody two.\n")
+    second = sync.rebuild(config)
+
+    assert second.outcome == "succeeded"
+    assert second.documents_written == 2
+    assert second.index_generation == 2
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        meta = schema.read_meta(conn)
+        dump = canonical_dump(conn)
+    finally:
+        conn.close()
+    assert meta["last_clean_generation"] == 2
+    assert len(dump["documents"]) == 2
+    assert {doc["relative_path"] for doc in dump["documents"]} == {"a.md", "b.md"}
+
+
+def test_rebuild_existing_db_not_clean_leaves_db_untouched(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    first = sync.rebuild(config)
+    assert first.outcome == "succeeded"
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        dump_before = canonical_dump(conn)
+        meta_before = schema.read_meta(conn)
+    finally:
+        conn.close()
+
+    # Make the root disappear out from under an existing, otherwise-successful DB.
+    shutil.rmtree(tmp_path / "approved")
+
+    result = sync.rebuild(config)
+
+    assert result.outcome == "failed"
+    assert result.reason_code == "incomplete_run"
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        dump_after = canonical_dump(conn)
+        meta_after = schema.read_meta(conn)
+    finally:
+        conn.close()
+    assert dump_after == dump_before
+    assert meta_after == meta_before
+
+
+def test_rebuild_existing_db_transaction_failure_rolls_back_and_reports_the_unchanged_generation(tmp_path, monkeypatch):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).index_generation == 1
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        dump_before = canonical_dump(conn)
+    finally:
+        conn.close()
+
+    def _boom(conn, doc, *, source_kind, normalizer):
+        raise RuntimeError("simulated apply_document failure")
+
+    monkeypatch.setattr(sync.writer, "apply_document", _boom)
+
+    result = sync.rebuild(config)
+
+    assert result.outcome == "failed"
+    assert result.reason_code == "transaction_failed"
+    assert result.documents_written == 0
+    assert result.index_generation == 1
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        assert canonical_dump(conn) == dump_before
+    finally:
+        conn.close()
+
+
+def test_rebuild_transaction_failure_on_an_older_meta_layout_rolls_back_the_recreate(tmp_path, monkeypatch):
+    config = _one_root_config(tmp_path)
+    config.local.db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(config.local.db_path), isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE meta (schema_version INTEGER NOT NULL, created_at TEXT NOT NULL)")
+    conn.execute("INSERT INTO meta VALUES (0, '2020-01-01T00:00:00+00:00')")
+    conn.close()
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+
+    def _boom(conn, doc, *, source_kind, normalizer):
+        raise RuntimeError("simulated apply_document failure")
+
+    monkeypatch.setattr(sync.writer, "apply_document", _boom)
+
+    result = sync.rebuild(config)
+
+    assert result.outcome == "failed"
+    assert result.reason_code == "transaction_failed"
+    # The old meta table has no index_generation column, so there is no generation to report.
+    assert result.index_generation is None
+    conn = sqlite3.connect(f"{config.local.db_path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        assert conn.execute("SELECT schema_version FROM meta").fetchall() == [(0,)]
+    finally:
+        conn.close()
+
+
+def test_rebuild_recovers_older_schema_in_the_same_transaction(tmp_path):
+    config = _one_root_config(tmp_path)
+    config.local.db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(config.local.db_path), isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    schema.create_schema(conn)
+    conn.execute("UPDATE meta SET schema_version = 0")
+    conn.close()
+
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+
+    result = sync.rebuild(config)
+
+    assert result.outcome == "succeeded"
+    assert result.documents_written == 1
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        meta = schema.read_meta(conn)
+    finally:
+        conn.close()
+    assert meta["schema_version"] == schema.SCHEMA_VERSION
+
+
+def test_rebuild_recovers_a_genuinely_older_meta_layout(tmp_path):
+    # A real version-0 database does not have today's meta columns, so rebuild must decide
+    # "older, recreate everything" from schema_version alone.
+    config = _one_root_config(tmp_path)
+    config.local.db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(config.local.db_path), isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE meta (schema_version INTEGER NOT NULL, created_at TEXT NOT NULL)")
+    conn.execute("INSERT INTO meta VALUES (0, '2020-01-01T00:00:00+00:00')")
+    conn.execute("CREATE TABLE documents (legacy_id TEXT)")
+    conn.execute("INSERT INTO documents VALUES ('legacy')")
+    conn.close()
+
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+
+    result = sync.rebuild(config)
+
+    assert result.outcome == "succeeded"
+    assert result.documents_written == 1
+    assert result.index_generation == 1
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        meta = schema.read_meta(conn)
+        dump = canonical_dump(conn)
+    finally:
+        conn.close()
+    assert meta["schema_version"] == schema.SCHEMA_VERSION
+    assert [doc["relative_path"] for doc in dump["documents"]] == ["a.md"]
+
+
+def test_rebuild_fails_closed_on_newer_schema_and_leaves_db_untouched(tmp_path):
+    config = _one_root_config(tmp_path)
+    config.local.db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(config.local.db_path), isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    schema.create_schema(conn)
+    conn.execute(f"UPDATE meta SET schema_version = {schema.SCHEMA_VERSION + 1}")
+    conn.close()
+
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+
+    result = sync.rebuild(config)
+
+    assert result.outcome == "failed"
+    assert result.reason_code == "schema_newer"
+
+    conn = sqlite3.connect(f"{config.local.db_path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        (version,) = conn.execute("SELECT schema_version FROM meta").fetchone()
+    finally:
+        conn.close()
+    assert version == schema.SCHEMA_VERSION + 1
+
+
+def _snapshot(db_path: Path) -> list:
+    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        objects = conn.execute("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").fetchall()
+        meta = conn.execute("SELECT * FROM meta").fetchall()
+    finally:
+        conn.close()
+    return [objects, meta]
+
+
+@pytest.mark.parametrize("kind", ["key_value_meta", "non_numeric_version", "missing_meta_row"])
+def test_rebuild_fails_closed_with_schema_mismatch_when_the_stored_version_is_unreadable(tmp_path, kind):
+    config = _one_root_config(tmp_path)
+    config.local.db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(config.local.db_path), isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    if kind == "key_value_meta":
+        conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("INSERT INTO meta VALUES ('created_at', '2020-01-01T00:00:00+00:00')")
+    else:
+        schema.create_schema(conn)
+        if kind == "non_numeric_version":
+            conn.execute("UPDATE meta SET schema_version = 'abc'")
+        else:
+            conn.execute("DELETE FROM meta")
+    conn.close()
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    before = _snapshot(config.local.db_path)
+
+    result = sync.rebuild(config)
+
+    # Nothing says this database is ours or newer, so it is neither recreated nor
+    # reported as "newer": the schema is simply not what this version can work with.
+    assert result.outcome == "failed"
+    assert result.reason_code == "schema_mismatch"
+    assert _snapshot(config.local.db_path) == before
+
+
+_UNUSABLE_INDEX_KINDS = ["arbitrary_bytes", "empty_file", "foreign_sqlite_without_meta", "foreign_wal_sqlite_without_meta"]
+
+
+def _make_unusable_index(db_path: Path, kind: str) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "arbitrary_bytes":
+        db_path.write_bytes(b"this is not an sqlite database\n" * 16)
+    elif kind == "empty_file":
+        db_path.write_bytes(b"")
+    else:
+        journal_mode = "WAL" if kind == "foreign_wal_sqlite_without_meta" else "DELETE"
+        conn = sqlite3.connect(str(db_path), isolation_level=None)
+        conn.execute(f"PRAGMA journal_mode={journal_mode}")
+        conn.execute("CREATE TABLE notes (body TEXT)")
+        conn.execute("INSERT INTO notes VALUES ('data that belongs to someone else')")
+        conn.close()
+        # Closing the last connection of a WAL database removes -wal/-shm; a foreign file
+        # at rest has no sidecars, so any sidecar a later test sees was created by the code under test.
+        assert [p.name for p in db_path.parent.glob(db_path.name + "*")] == [db_path.name]
+
+
+def _index_files(db_path: Path) -> dict[str, bytes]:
+    """Every byte of the index and of its -wal/-shm/-journal companions, so that a reader
+    which merely opened the file (and thereby created or rewrote anything) shows up."""
+    return {p.name: p.read_bytes() for p in sorted(db_path.parent.glob(db_path.name + "*"))}
+
+
+def _assert_names_the_file_and_the_manual_removal(message, db_path: Path) -> None:
+    assert message is not None
+    assert str(db_path) in message
+    assert "remove" in message
+    assert "rebuild" in message
+
+
+@pytest.mark.parametrize("kind", _UNUSABLE_INDEX_KINDS)
+def test_rebuild_reports_an_unusable_index_file_as_schema_mismatch_and_leaves_it_untouched(tmp_path, kind):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    _make_unusable_index(config.local.db_path, kind)
+    before = _index_files(config.local.db_path)
+
+    result = sync.rebuild(config)
+
+    # The tool cannot tell whether this file is one of its own indexes, so it neither
+    # replaces nor repairs it: it names the file and asks for a human decision.
+    assert result.outcome == "failed"
+    assert result.reason_code == "schema_mismatch"
+    _assert_names_the_file_and_the_manual_removal(result.message, config.local.db_path)
+    assert _index_files(config.local.db_path) == before
+
+
+def test_rebuild_locked_rejects_forged_lease_and_does_not_write_db(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    forged = object.__new__(WriterLease)
+    forged.lock_path = config.local.state_dir / "writer.lock"
+    forged._active = True
+
+    with pytest.raises(InvalidLease):
+        sync.rebuild_locked(config, forged)
+    assert not config.local.db_path.exists()
+
+
+def test_rebuild_locked_rejects_mismatched_lease_and_does_not_write_db(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+
+    with WriterLock(tmp_path / "other.lock") as lease:
+        with pytest.raises(InvalidLease):
+            sync.rebuild_locked(config, lease)
+    assert not config.local.db_path.exists()
+
+
+def test_rebuild_locked_rejects_stale_lease_and_does_not_write_db(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+
+    with WriterLock(config.local.state_dir / "writer.lock") as lease:
+        pass
+
+    with pytest.raises(InvalidLease):
+        sync.rebuild_locked(config, lease)
+    assert not config.local.db_path.exists()
+
+
+_HOLD_LOCK_SCRIPT = """
+import sys, time
+from pathlib import Path
+from agent_context.store.lock import WriterLock
+
+lock_path = Path(sys.argv[1])
+hold_seconds = float(sys.argv[2])
+with WriterLock(lock_path):
+    print("locked", flush=True)
+    time.sleep(hold_seconds)
+"""
+
+
+
+def test_rebuild_wrapper_returns_deferred_lock_busy_when_subprocess_holds_lock(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    lock_path = config.local.state_dir / "writer.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    script_path = lock_path.parent / "_hold_lock.py"
+    script_path.write_text(_HOLD_LOCK_SCRIPT, encoding="utf-8")
+    repo_src = Path(__file__).resolve().parent.parent.parent / "src"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_src)
+    holder = subprocess.Popen(
+        [sys.executable, str(script_path), str(lock_path), "1.0"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    try:
+        line = holder.stdout.readline()
+        assert line.strip() == "locked"
+
+        result = sync.rebuild(config)
+
+        assert result.outcome == "deferred"
+        assert result.reason_code == "lock_busy"
+        assert not config.local.db_path.exists()
+    finally:
+        holder.wait(timeout=5)
+        holder.stdout.close()
+        holder.stderr.close()
+        assert holder.returncode == 0
+
+
+def test_rebuild_maps_duplicate_source_root_id_to_identity_collision(tmp_path):
+    root_a = SourceRoot(source_root_id="dup", kind="approved_memory", path=tmp_path / "a", canonical=True, required=False)
+    root_b = SourceRoot(source_root_id="dup", kind="approved_memory", path=tmp_path / "b", canonical=True, required=False)
+    config = _config(tmp_path, roots=[root_a, root_b])
+
+    result = sync.rebuild(config)
+
+    assert result.outcome == "failed"
+    assert result.reason_code == "identity_collision"
+    assert not config.local.db_path.exists()
+
+
+def test_rebuild_maps_repo_identity_collision_to_identity_collision(tmp_path, monkeypatch):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+
+    import agent_context.pipeline as pipeline_module
+
+    def _boom(evidence):
+        raise RepoIdentityCollisionError("repo-local:deadbeef", [Path("/a/.git"), Path("/b/.git")])
+
+    monkeypatch.setattr(pipeline_module, "classify_repo_evidence", _boom)
+
+    result = sync.rebuild(config)
+
+    assert result.outcome == "failed"
+    assert result.reason_code == "identity_collision"
+    assert not config.local.db_path.exists()
+````
+
+
+- [ ] **Step 8：執行測試確認失敗**
+
+<!-- run: {"expect": "fail", "contains": ["cannot import name 'sync'"], "key": "t7_sync_red"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/store/test_sync_rebuild.py
+````
+
+Expected: FAIL（collection error）：
+
+```text
+ImportError: cannot import name 'sync' from 'agent_context.store'
+```
+
+- [ ] **Step 9：最小骨架 `src/agent_context/store/sync.py`（型別與進入點存在，一律回報失敗）**
+
+<!-- write: src/agent_context/store/sync.py -->
+````python
+"""Part B sync core -- skeleton only: the result types and entry points exist, nothing runs yet."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+from agent_context.config.models import AppConfig
+from agent_context.store.lock import WriterLease
+
+RunOutcome = Literal["succeeded", "completed_with_errors", "partial", "failed", "deferred"]
+ReasonCode = Literal[
+    "no_index", "schema_mismatch", "schema_newer", "lock_busy", "incomplete_run",
+    "config_error", "identity_collision", "transaction_failed",
+]
+
+
+@dataclass(frozen=True)
+class RunResult:
+    outcome: RunOutcome
+    reason_code: ReasonCode | None
+    documents_written: int
+    documents_deleted: int
+    ingest_errors: int
+    failed_sources: tuple[str, ...]
+    clean: bool
+    index_generation: int | None
+    message: str | None
+    processed: tuple[tuple[str, str], ...] = ()
+
+
+def _not_implemented() -> RunResult:
+    return RunResult(
+        outcome="failed", reason_code="transaction_failed", documents_written=0, documents_deleted=0,
+        ingest_errors=0, failed_sources=(), clean=False, index_generation=None, message="not implemented",
+    )
+
+
+def rebuild_locked(config: AppConfig, lease: WriterLease) -> RunResult:
+    return _not_implemented()
+
+
+def rebuild(config: AppConfig, *, wait_seconds: float = 0.0) -> RunResult:
+    return _not_implemented()
+````
+
+
+- [ ] **Step 10：執行測試確認因行為缺陷而失敗**
+
+<!-- run: {"expect": "fail", "contains": ["26 failed", "AssertionError: assert 'failed' == 'succeeded'"], "key": "t7_sync_stub"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/store/test_sync_rebuild.py
+````
+
+Expected: 26 個測試全部 FAIL（骨架一律回報 `failed`，結果欄位、發布與否、lease 檢查、lock busy 的行為皆不正確；需要 monkeypatch `sync.writer` 的測試在骨架上連該屬性都沒有）：
+
+```text
+FAILED tests/store/test_sync_rebuild.py::test_rebuild_first_build_creates_db_and_publishes
+FAILED tests/store/test_sync_rebuild.py::test_rebuild_first_build_not_clean_does_not_publish
+FAILED tests/store/test_sync_rebuild.py::test_rebuild_first_build_single_document_error_still_completes_with_errors
+FAILED tests/store/test_sync_rebuild.py::test_rebuild_first_build_failure_discards_temp_database
+FAILED tests/store/test_sync_rebuild.py::test_rebuild_aborts_when_an_unreferenced_scan_root_is_broken
+...（其餘 21 行略）
+
+E       AssertionError: assert 'failed' == 'succeeded'
+E
+E         - succeeded
+E         + failed
+26 failed
+```
+
+- [ ] **Step 11：完整實作——取代 `src/agent_context/store/sync.py` 全部內容，並修改 `schema._read_schema_version`**
+
+<!-- write: src/agent_context/store/sync.py -->
+````python
+"""Part B sync core (spec 5.5, 6.1, 6.5, 6.2): RunResult and the three `*_locked`
+functions (rebuild_locked, Task 7; reconcile_locked, Task 8; index_paths_locked, Task 9)
+plus their public wrappers. Every `*_locked` function requires the caller to already
+hold a WriterLease for config.local.state_dir/writer.lock -- it calls
+lease.ensure_active() first and never acquires the lock itself; only the public
+wrapper does that (Task 6), which is what lets Plan 2b wrap marker/request claiming and
+status updates in the SAME lease instead of taking the lock twice.
+
+Only the public wrappers decide `deferred` vs taking the lock; `*_locked` functions
+never return outcome="deferred" themselves (Task 9's preflight is the one exception,
+done entirely in its own wrapper before any lock is attempted).
+"""
+from __future__ import annotations
+
+import datetime
+import sqlite3
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Literal
+
+from agent_context.config.models import AppConfig
+from agent_context.ownership.identity import RepoIdentityCollisionError
+from agent_context.pipeline import (
+    DuplicateSourceRootIdError,
+    EnumerationResult,
+    FailedDocument,
+    IngestedDocument,
+    PathNormalizer,
+    PlannedRun,
+    enumerate_source,
+    ingest_document,
+    path_normalizer,
+    plan_run,
+)
+from agent_context.store import schema, writer
+from agent_context.store.lock import WriterLease, WriterLock, WriterLockBusy
+
+RunOutcome = Literal["succeeded", "completed_with_errors", "partial", "failed", "deferred"]
+ReasonCode = Literal[
+    "no_index", "schema_mismatch", "schema_newer", "lock_busy", "incomplete_run",
+    "config_error", "identity_collision", "transaction_failed",
+]
+
+
+@dataclass(frozen=True)
+class RunResult:
+    outcome: RunOutcome
+    reason_code: ReasonCode | None
+    documents_written: int
+    documents_deleted: int
+    ingest_errors: int
+    failed_sources: tuple[str, ...]
+    clean: bool
+    index_generation: int | None
+    message: str | None
+    # (source_root_id, relative_path) of every target index_paths positively finished,
+    # sorted and unique. Plan 2b deletes exactly these markers and keeps the rest, so an
+    # identity missing here must mean "not processed", never "nothing to do". Only
+    # index_paths fills it; rebuild and reconcile have no per-target claim and leave it
+    # empty, and a failed index_paths run leaves it empty because every claimed marker goes
+    # back (re-running is safe).
+    processed: tuple[tuple[str, str], ...] = ()
+
+
+def _now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _writer_lock_path(config: AppConfig) -> Path:
+    return config.local.state_dir / "writer.lock"
+
+
+def _checkpoint_best_effort(conn: sqlite3.Connection) -> None:
+    """Spec 5.5 step 6: checkpoint is best effort for an existing DB -- an existing
+    reader can legitimately make it busy, and that must never turn an already-committed
+    rebuild into a reported failure."""
+    try:
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+    except sqlite3.OperationalError:
+        pass
+
+
+@dataclass(frozen=True)
+class _GatheredRun:
+    """The output of planning + enumeration + per-document ingestion for rebuild (spec
+    5.5 step 2): done entirely before any DB write transaction is opened."""
+
+    run: PlannedRun
+    normalizer: PathNormalizer
+    enum_results: dict[str, EnumerationResult]
+    documents: dict[str, list[IngestedDocument | FailedDocument]]
+
+
+def _gather_rebuild_input(config: AppConfig) -> _GatheredRun:
+    run = plan_run(config)
+    normalizer = path_normalizer(run, config)
+    enum_results: dict[str, EnumerationResult] = {}
+    documents: dict[str, list[IngestedDocument | FailedDocument]] = {}
+    for plan in run.sources:
+        result = enumerate_source(plan)
+        enum_results[plan.source_root_id] = result
+        documents[plan.source_root_id] = [ingest_document(run, plan, f, config) for f in result.files]
+    return _GatheredRun(run=run, normalizer=normalizer, enum_results=enum_results, documents=documents)
+
+
+def _is_clean(run: PlannedRun, enum_results: dict[str, EnumerationResult]) -> bool:
+    """Global Constraints' clean-run definition: discovery and ownership both complete,
+    and every planned source enumerated without error. enumerate_source() already
+    reports a required-but-missing root, an ambiguous/git_error repo, or a scan-root
+    error as EnumerationResult.error (never as optional_missing=True, which is reserved
+    for an absent OPTIONAL static root) -- so checking `.error is None` here already
+    covers every planned_error case, with no separate check needed."""
+    if not run.discovery_complete or not run.ownership_complete:
+        return False
+    return all(result.error is None for result in enum_results.values())
+
+
+def _failed_sources(enum_results: dict[str, EnumerationResult]) -> tuple[str, ...]:
+    return tuple(sorted(sid for sid, result in enum_results.items() if result.error is not None))
+
+
+def _apply_all(conn: sqlite3.Connection, gathered: _GatheredRun) -> tuple[int, int]:
+    documents_written = 0
+    ingest_errors_count = 0
+    for plan in gathered.run.sources:
+        for doc in gathered.documents[plan.source_root_id]:
+            if isinstance(doc, FailedDocument):
+                writer.apply_failed_document(conn, doc, normalizer=gathered.normalizer)
+                ingest_errors_count += 1
+            else:
+                writer.apply_document(conn, doc, source_kind=plan.kind, normalizer=gathered.normalizer)
+                documents_written += 1
+    return documents_written, ingest_errors_count
+
+
+_WIPE_TABLES: tuple[str, ...] = ("ingest_errors", "derived_signals", "policy_adjustments", "chunks", "documents", "source_roots")
+
+
+def _wipe_all_document_tables(conn: sqlite3.Connection) -> None:
+    for table in _WIPE_TABLES:
+        conn.execute(f"DELETE FROM {table}")  # noqa: S608 -- table name is the fixed allowlist above
+
+
+def _rewrite_all(conn: sqlite3.Connection, gathered: _GatheredRun) -> tuple[int, int]:
+    """The write half of spec 5.5 shared by rebuild's existing-DB and first-build paths,
+    inside the caller's own transaction: drop the FTS sync triggers, wipe every
+    document-ish table, write everything back, FTS 'rebuild', recreate the triggers,
+    replace the repos manifest and source_roots rows, bump the generation and set the
+    meta fields spec 5.7 assigns to a successful full-scope rebuild."""
+    schema.drop_fts_triggers(conn)
+    _wipe_all_document_tables(conn)
+    documents_written, ingest_errors_count = _apply_all(conn, gathered)
+    conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES ('rebuild')")
+    schema.create_fts_triggers(conn)
+    now = _now_iso()
+    writer.update_repos(conn, gathered.run.repos, complete=True, seen_at=now)
+    for plan in gathered.run.sources:
+        status = "ok" if gathered.enum_results[plan.source_root_id].error is None else "error"
+        writer.upsert_source_root(conn, plan.source_root_id, plan.kind, status, now)
+    new_generation = writer.bump_generation(conn)
+    writer.set_meta(conn, "last_clean_generation", str(new_generation))
+    writer.set_meta(conn, "last_reconcile_started_at", now)
+    writer.set_meta(conn, "last_reconcile_completed_at", now)
+    writer.set_meta(conn, "last_reconcile_status", "succeeded" if ingest_errors_count == 0 else "completed_with_errors")
+    return documents_written, ingest_errors_count
+
+
+def _failed_result(
+    reason_code: ReasonCode,
+    message: str,
+    *,
+    documents_written: int = 0,
+    documents_deleted: int = 0,
+    ingest_errors: int = 0,
+    failed_sources: tuple[str, ...] = (),
+    index_generation: int | None = None,
+) -> RunResult:
+    return RunResult(
+        outcome="failed", reason_code=reason_code, documents_written=documents_written,
+        documents_deleted=documents_deleted, ingest_errors=ingest_errors, failed_sources=failed_sources,
+        clean=False, index_generation=index_generation, message=message,
+    )
+
+
+def _current_generation(conn: sqlite3.Connection) -> int | None:
+    """The generation the DB is at right now, for a failed run to report next to the
+    work it already committed. None when it cannot be read (e.g. a rolled-back rebuild of
+    a genuinely older schema, whose meta table has no such column)."""
+    try:
+        (generation,) = conn.execute("SELECT index_generation FROM meta").fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return int(generation)
+
+
+def _unreadable_index_message(db_path: Path, exc: Exception) -> str | None:
+    """A version we could read that merely differs is a plain version problem, and the
+    exception text already says so. A file whose version cannot be read, or that is not
+    in WAL mode, may not be an index of ours at all: the tool cannot tell, so it names the
+    file and leaves the removal to the user instead of deleting or overwriting it."""
+    if isinstance(exc, schema.SchemaMismatchError) and exc.found is not None:
+        return None
+    return (
+        f"cannot confirm that {db_path.absolute()} is an index created by this tool "
+        "(its schema version cannot be read, or it is not in WAL journal mode); "
+        "once you have confirmed that, remove the file by hand and run rebuild"
+    )
+
+
+def _stored_schema_version(conn: sqlite3.Connection) -> int:
+    """Rebuild decides "older, recreate everything" from schema_version alone: a
+    genuinely older meta table need not have any of today's other columns, so
+    schema.read_meta() would fail on exactly the databases rebuild exists to recover."""
+    (version,) = conn.execute("SELECT schema_version FROM meta").fetchone()
+    return int(version)
+
+
+def _rebuild_existing_db(config: AppConfig, gathered: _GatheredRun) -> RunResult:
+    try:
+        conn = schema.open_writer(config.local.db_path, allow_older_for_rebuild=True)
+    except schema.SchemaMismatchError as exc:
+        # allow_older_for_rebuild means only a newer or an unreadable version gets here.
+        # Only a version we could read and that is newer is "newer"; an unreadable one is
+        # not known to be ours, so it fails closed with the database left untouched.
+        newer = exc.found is not None and exc.found > schema.SCHEMA_VERSION
+        message = _unreadable_index_message(config.local.db_path, exc) or str(exc)
+        return _failed_result("schema_newer" if newer else "schema_mismatch", message)
+
+    found_version = _stored_schema_version(conn)
+    try:
+        with writer.transaction(conn):
+            if found_version < schema.SCHEMA_VERSION:
+                schema.drop_all(conn)
+                schema.create_schema(conn)
+            documents_written, ingest_errors_count = _rewrite_all(conn, gathered)
+    except Exception as exc:
+        result = _failed_result("transaction_failed", str(exc), index_generation=_current_generation(conn))
+        conn.close()
+        return result
+
+    new_generation = schema.read_meta(conn)["index_generation"]
+    _checkpoint_best_effort(conn)
+    conn.close()
+    outcome: RunOutcome = "succeeded" if ingest_errors_count == 0 else "completed_with_errors"
+    return RunResult(
+        outcome=outcome, reason_code=None, documents_written=documents_written, documents_deleted=0,
+        ingest_errors=ingest_errors_count, failed_sources=(), clean=True,
+        index_generation=new_generation, message=None,
+    )
+
+
+def _rebuild_first_build(config: AppConfig, gathered: _GatheredRun) -> RunResult:
+    temp = schema.create_temp_database(config.local.db_path)
+    try:
+        with writer.transaction(temp.conn):
+            schema.create_schema(temp.conn)
+            documents_written, ingest_errors_count = _rewrite_all(temp.conn, gathered)
+        temp.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        temp.conn.close()
+    except Exception as exc:
+        schema.discard_temp_database(temp)
+        return _failed_result("transaction_failed", str(exc))
+
+    try:
+        schema.publish_temp_database(temp, config.local.db_path)
+    except (FileExistsError, RuntimeError) as exc:
+        schema.discard_temp_database(temp)
+        return _failed_result("transaction_failed", str(exc))
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        new_generation = schema.read_meta(conn)["index_generation"]
+    finally:
+        conn.close()
+
+    outcome: RunOutcome = "succeeded" if ingest_errors_count == 0 else "completed_with_errors"
+    return RunResult(
+        outcome=outcome, reason_code=None, documents_written=documents_written, documents_deleted=0,
+        ingest_errors=ingest_errors_count, failed_sources=(), clean=True,
+        index_generation=new_generation, message=None,
+    )
+
+
+def rebuild_locked(config: AppConfig, lease: WriterLease) -> RunResult:
+    lease.ensure_active(_writer_lock_path(config))
+
+    try:
+        gathered = _gather_rebuild_input(config)
+    except (DuplicateSourceRootIdError, RepoIdentityCollisionError) as exc:
+        return _failed_result("identity_collision", str(exc))
+
+    if not _is_clean(gathered.run, gathered.enum_results):
+        result = _failed_result(
+            "incomplete_run", "rebuild aborted: run was not clean (discovery/ownership incomplete or a source failed to enumerate)"
+        )
+        return replace(result, failed_sources=_failed_sources(gathered.enum_results))
+
+    if config.local.db_path.exists():
+        return _rebuild_existing_db(config, gathered)
+    return _rebuild_first_build(config, gathered)
+
+
+def rebuild(config: AppConfig, *, wait_seconds: float = 0.0) -> RunResult:
+    lock_path = _writer_lock_path(config)
+    try:
+        with WriterLock(lock_path, wait_seconds=wait_seconds) as lease:
+            return rebuild_locked(config, lease)
+    except WriterLockBusy:
+        return RunResult(
+            outcome="deferred", reason_code="lock_busy", documents_written=0, documents_deleted=0,
+            ingest_errors=0, failed_sources=(), clean=False, index_generation=None, message="writer lock busy",
+        )
+
+````
+
+
+`schema._read_schema_version` 只接受整數，並把 `sqlite3.DatabaseError` 當作無法讀取（見差異第 8、9 點）：
+
+**找到：**
+
+<!-- replace-old: src/agent_context/store/schema.py -->
+````python
+    except sqlite3.OperationalError:
+        # No "meta" table at all: not one of our databases (or a half-created one).
+        return None
+    if row is None:
+        return None
+    return int(row[0])
+````
+
+**改成：**
+
+<!-- replace-new: src/agent_context/store/schema.py -->
+````python
+    except sqlite3.DatabaseError:
+        # No "meta" table (OperationalError), or not an SQLite database at all ("file is
+        # not a database", a malformed image): not one of our databases.
+        return None
+    if row is None:
+        return None
+    version = row[0]
+    # SQLite is dynamically typed, so a foreign or damaged meta table can hold text or a
+    # real here; anything that is not a plain integer is "unreadable", never coerced.
+    if isinstance(version, bool) or not isinstance(version, int):
+        return None
+    return version
+````
+
+
+- [ ] **Step 12：執行測試確認通過，再跑全套**
+
+<!-- run: {"expect": "pass", "contains": ["26 passed"], "key": null} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q -W error tests/store/test_sync_rebuild.py
+````
+
+Expected: `26 passed`。
+
+<!-- run: {"expect": "pass", "contains": ["passed"], "key": "t7_full"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q -W error
+````
+
+Expected: 全套 PASS（Plan 1 與 Part A 的既有測試不改即通過）。
+
+- [ ] **Step 13：Commit**
+
+<!-- exec -->
+````bash
+git add src/agent_context/pipeline.py src/agent_context/inventory.py src/agent_context/cli.py tests/test_pipeline.py src/agent_context/store/schema.py src/agent_context/store/sync.py tests/store/test_sync_rebuild.py
+git commit -q -m "Add rebuild and share the duplicate source id check" -m "rebuild_locked/rebuild implement spec 5.5: first build through a temp DB and non-overwriting publish, in-place rewrite of an existing DB, older-schema recovery, fail closed on a newer or unreadable schema. DuplicateSourceRootIdError and its generic check move to pipeline so plan_run enforces id uniqueness for every caller."
+````
+
+<!-- verify-task: 7 -->
+
+
+---
+
 ### Task 8：`reconcile`
+
+**Files：**
+- Modify: `src/agent_context/store/sync.py`
+- Test: `tests/store/test_sync_reconcile.py`
+
+**Interfaces：**
+
+- Consumes：Task 7 的 `RunResult`、`rebuild` 的輔助函式（`_failed_result`、`_current_generation`、`_checkpoint_best_effort`、`_writer_lock_path`、`_now_iso`）；Part A 的 `fingerprint.fingerprint_for(plan, f, run, config)`、`pipeline.persisted_ownership(doc, normalizer)`、`pipeline.SourcePlan`、`writer.stored_documents`／`stored_source_root_ids`／`delete_document`／`delete_source`／`update_repos`／`upsert_source_root`／`set_meta`／`bump_generation`／`transaction`、`StoredDocInfo`。
+- Produces：`reconcile_locked(config, lease, *, sources=None)`、`reconcile(config, *, sources=None, wait_seconds=0.0)`；內部的 `_TransactionFailed`、`_guarded_transaction`、`_select_reconcile_candidates`、`_unchanged_path_hint_doc`、`_apply_one_candidate`、`_delete_one_document`、`_delete_one_vanished_source`、`_run_incomplete`、`_record_observed_manifest`、`_deferred_result`、`_deferred_schema_mismatch`（Task 9 重用）。
+
+**Interfaces（骨架原文，其中 `can_remove_vanished` 一句已更正）：**
 
 ```python
 def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence[str] | None = None) -> RunResult
@@ -4781,31 +6575,5379 @@ path-hint 重算 gate（spec 3.7）：`emits_path_hints` kind 的文件即使 ha
 刪除規則：
 - `EnumerationResult.error is None` 的 source：刪除本次未列舉到的文件。
 - 有 `error`／`planned_error` 的 source：一律保留。
-- 單一全域判定 `can_remove_vanished = sources is None and discovery_complete and ownership_complete and not any(p.planned_error for p in run.sources if p.repo is not None)`。部分範圍執行（`sources` 有值）時，未選取的 DB source 不是「已消失」。
+- 單一全域判定 `can_remove_vanished = sources is None and discovery_complete and ownership_complete and 沒有任何 planned source 列舉失敗或帶 planned_error`（與 `RunResult.clean` 是同一個值；原公式只檢查 repo 的 `planned_error`，漏掉其他 source 的列舉失敗，已依審查更正，見差異第 5 點）。部分範圍執行（`sources` 有值）時，未選取的 DB source 不是「已消失」。
 - DB 有、本次規劃中沒有的 source（repo 消失或 static root 從設定移除）：只有 `can_remove_vanished` 為真才 `delete_source`；否則保留。
-- `update_repos(complete=can_remove_vanished)` 與 `delete_source` 使用同一個 gate；不完整時保留舊 repo rows，使 `index_paths` 仍能由 DB 還原 root。
+- `update_repos(complete=can_remove_vanished)` 與 `delete_source` 使用同一個 gate；不完整時保留舊 repo rows，讓 documents、source_roots、repos 三者保持一致（canonical_dump 不出現半套狀態）。
 - fault test：full reconcile 遇 git_error／ambiguous repo → documents、source_roots、舊 repos rows 全保留；partial reconcile → 未選取來源與完整 repo manifest 都保留；full clean reconcile → 三者才一起刪除。
 
-結果分類依 spec 6.6；只有完整範圍（`sources is None`）且乾淨時更新 `last_clean_generation`。
+結果分類依 spec 6.6。meta 規則（spec 5.7）：每次 reconcile 都更新 `meta.last_reconcile_*`（不遞增 `index_generation`）；只有完整範圍（`sources is None`）且乾淨時，才把 `last_clean_generation` 設為執行結束時的 `index_generation`，即使本次沒有任何寫入、generation 沒有遞增也要設定。
+
+
+**設計摘要（實作以此為準）：**
+
+- `reconcile_locked` 先 `ensure_active`，再看 DB：不存在 → `deferred`／`no_index`；`open_writer`（不允許舊版）遇到任何版本不符（較舊、較新或無法讀取，包含任意非 SQLite 的 bytes、空檔與沒有 `meta` 表的外來 SQLite，後者的 journal 為 DELETE 或 WAL）→ `deferred`／`schema_mismatch`。reconcile 不做 migration，那是 rebuild 的工作；版本無法讀取時 `message` 含 DB 的絕對路徑與人工移除再 rebuild 的指示（Task 7 差異第 9 點，`_deferred_schema_mismatch`），檔案位元組不變。這個檢查發生在**已持有 lock 之後**；「不取鎖就 deferred」的 preflight 只屬於 `index --paths`（Task 9）。
+- 之後才 `plan_run`；重複 id／`RepoIdentityCollisionError` → `failed`／`identity_collision`；`sources` 內有不存在的 `source_root_id` → `failed`／`config_error`。
+- 先對所有被選取的 source 各自 `enumerate_source`（唯讀）：有 `error` 的 source 只記入 `failed_sources`，它的既有文件**一律保留**（不計算候選、不計算 vanished），其他 source 照常處理。
+- **manifest 先於任何文件交易寫入。** 列舉完成後、第一份文件的 transaction 之前，以一個獨立交易（`_record_observed_manifest`）對實際列舉過的 source 做 `upsert_source_root`（成功記 `ok`、失敗記 `error`），並以 `update_repos(complete=False)` upsert 本次觀察到的 repo。這個交易不改變可搜尋狀態，所以不遞增 generation。理由：文件是逐筆 commit 的，若 manifest 留到最後才寫，中途失敗會留下已 commit 的文件、卻沒有對應的 `source_roots`／`repos` 列。刪除類操作（`delete_source`、`update_repos(complete=True)` 的取代）與 meta 更新仍留在最後，因為只有整個 run 確認完整才能做。
+- 候選（spec 6.5）＝新增、`(mtime_ns, size)` 變、`ingest_fingerprint` 變，加上 adapter `emits_path_hints` 的 kind 的**全部**文件。`emits_path_hints` 的文件重新 ingest 後，用 `persisted_ownership()` 與 `stored_documents()` 的 `content_hash`／`ingest_fingerprint`／三個 ownership 欄位全部比對，完全相同就不寫入、不計入 `documents_written`。
+- **每份文件各自一個 transaction，且每個 transaction 在 commit 前 `bump_generation`**（Global Constraints）。所以 generation 的增量等於實際變更的文件數，沒有任何變更時不變。
+- **所有 DB 交易的失敗都映射成同一種結果。** `_guarded_transaction` 包住每個交易區段（manifest、每份文件、刪除、最後的 meta 交易），區段內的任何例外都轉成 `_TransactionFailed`，在 `reconcile_locked` 最外層回報 `failed`／`transaction_failed`；區段外（規劃、列舉、ingest）的程式錯誤不會被吞掉。先前已 commit 的交易保持不變，失敗的那一個 rollback。失敗結果仍如實回報已 commit 的 `documents_written`／`documents_deleted`／`ingest_errors`，以及 DB 當下的 `index_generation`，讓呼叫端看到的計數與 DB 一致。
+- 兩種刪除粒度不同：**成功列舉的 source 內**「DB 有、這次沒列舉到」的文件無條件逐筆刪除；**整個 source** 已不在規劃中（repo 消失、static root 從設定移除）只在 `can_remove_vanished` 為真時 `delete_source`，且 `update_repos(complete=can_remove_vanished)` 用同一個 gate。`can_remove_vanished` 就是 `clean`（同一個變數，不另外計算），定義見下一點與差異第 5 點。
+- **`clean` 與 `can_remove_vanished` 是同一個值**（`RunResult.clean`）：完整範圍（`sources is None`）、`discovery_complete`、`ownership_complete`，且沒有任何 planned source 列舉失敗或帶 `planned_error`（`enumerate_source` 把 `planned_error` 也回報成 `error`，所以只需檢查列舉結果）。它同時決定三件事：是否更新 `last_clean_generation`、是否可以移除「已不在規劃中」的 source、是否以 `update_repos(complete=True)` 取代 repos manifest。整個 source 的刪除無法復原，只有乾淨的完整執行才有資格做（Global Constraints）；某個仍在規劃中的 root 暫時 `OSError` 時，這次執行沒有看見完整的世界，已消失的 static source、repo 與 repo manifest 一律保留。單一文件的 ingest error 不影響乾淨與否。
+- 結果分類：有 source 列舉失敗、或 `discovery_complete`／`ownership_complete` 任一為假（`_run_incomplete`）→ `partial`；否則有單一文件錯誤 → `completed_with_errors`；否則 `succeeded`。後者包含「沒有任何 source 引用的壞 scan root」與 slug index 錯誤：它們不會讓任何 source 列舉失敗，但代表這次的探索或 ownership 判斷不完整，不能回報成乾淨成功。`failed_sources` 除了列舉失敗的 source，還列出 `scan_root_errors` 的 scan root id，讓呼叫端知道是哪一個壞掉。文件照常處理（ownership 不完整時，依 Plan 1 規則降為 unknown／manual-only；fingerprint 已包含拓撲錯誤，修好之後會自動重新 ingest）。
+- 最後一個不遞增 generation 的 transaction：`can_remove_vanished` 為真時以 `update_repos(complete=True)` 取代 repos manifest，更新 `meta.last_reconcile_*`（outcome 為 `partial` 時狀態記為 `partial`），且只有 `clean` 時才把 `last_clean_generation` 設為此時的 `index_generation`（即使本次沒有任何寫入也要設定）。
+
+**與骨架的差異：**
+
+1. **`sources` 含不存在的 `source_root_id` 時回報 `failed`／`config_error`。** 骨架的 `ReasonCode` 有 `config_error` 但沒有指定何時使用；這是呼叫端指定了無效範圍，不屬於其他任何一個 reason，所以在這裡使用，CLI 對應 exit 2（Task 11）。
+2. **列舉失敗的 source，以及探索／ownership 不完整，都回報 `partial`，不是 `failed`。** spec 6.6 的結果分類表把「部分 root 列舉失敗」定義為 `partial`；spec 8.3 的 fault oracle 表「狀態」欄寫 `failed`，那一欄是 Plan 2b 的狀態檔呈現層（含 `failed_sources`），不在 Part B 的 `RunResult` 範圍。這裡採用 6.6 的分類，並在 Task 10 的 fault oracle 以 `partial` 驗證。
+3. **`RunResult.clean` 對 reconcile 的定義**見上方設計摘要：骨架沒有定義 `clean` 欄位在 reconcile 的語意；這裡定義為「完整範圍且乾淨」，也就是有資格更新 `last_clean_generation` 並移除已消失 source 的那個值（見第 5 點）。
+4. **整個 source 被移除時，`documents_deleted` 加上該 source 被刪除的 `documents` 列數**（刪除前以 `COUNT(*)` 取得），讓回報的刪除數與實際一致。
+5. **`can_remove_vanished` 的公式與骨架不同（審查缺陷修正）。** 骨架原文的公式沒有考慮「仍在規劃中的 source 列舉失敗」，與 Global Constraints「只有乾淨的完整範圍執行能刪除已消失的 source」不一致。審查者的實測：兩個 static root A、B 建好索引後，從設定移除 B，同時讓仍在設定裡的 A 無法列舉；reconcile 回報 `partial`，卻仍刪除了 B 的 document 與 `source_roots` 列（`documents_deleted=1`，generation 也前進了）。實作改為 `can_remove_vanished = clean`，上方骨架原文的公式已同步更正。回歸測試涵蓋兩種情境：已從規劃消失的 static source，以及消失的 repo 與 repo manifest，在某個仍在規劃中的 root 列舉失敗時，`documents`、`source_roots`、`repos` 三者都保持不變，`documents_deleted` 為 0。
+
+- [ ] **Step 1：寫 `tests/store/test_sync_reconcile.py`（新檔案，完整內容）**
+
+涵蓋：no_index／schema_mismatch 的 deferred；新增與刪除（generation 逐筆遞增）；連續兩次無變更 reconcile 不寫入、generation 不變；`emits_path_hints` gate（無變更時 0 寫入、hint 路徑身分改變後才重寫）；一個 root 列舉失敗 → `partial` 且該 root 既有文件保留、其他 root 照常更新；`sources` 含未知 id → `config_error`；重複 id → `identity_collision`；第二份文件寫入失敗時第一份已 commit、第二份保留舊版本；新 repo（新 source）加上第二份文件失敗時，`source_roots`／`repos` 已有新 source、結果計數與 generation 和 DB 一致；manifest 與 meta 各階段（`update_repos`、`upsert_source_root`、最後的 `update_repos`、`set_meta`）注入失敗都回報 `failed`／`transaction_failed` 且例外不外洩；沒有 source 引用的壞 scan root 與 slug index 錯誤都是 `partial`、`clean` 為假；full clean reconcile 一起刪除消失的 repo source、`source_roots`、`repos`；partial scope、不完整 discovery、以及某個仍在規劃中的 root 列舉失敗（已從設定移除的 static source，或消失的 repo 與 repo manifest）時三者都保留且 `documents_deleted` 為 0；`schema_version` 不是數字時 `deferred`／`schema_mismatch` 而不是拋出例外；任意 bytes、空檔、沒有 `meta` 表的外來 SQLite（journal 為 DELETE 與 WAL 各一）四種檔案都 `deferred`／`schema_mismatch`、`message` 含路徑與移除指示、檔案位元組不變；偽造 lease 不寫 DB；subprocess 持鎖時 `deferred`／`lock_busy`。
+
+<!-- write: tests/store/test_sync_reconcile.py -->
+````python
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from agent_context.config.models import (
+    AppConfig,
+    DiscoveredSource,
+    LocalConfig,
+    Overrides,
+    ScanRoot,
+    SourceKindPolicy,
+    SourceRoot,
+    WakeSettings,
+)
+from agent_context.metadata.enums import Authority, RetrievalPolicy, Scope
+from agent_context.store import schema, sync
+from agent_context.store.dump import canonical_dump
+from agent_context.store.lock import InvalidLease, WriterLease
+
+
+def _approved_policy():
+    return SourceKindPolicy(
+        source_kind="approved_memory", authority_ceiling=Authority.APPROVED, default_authority=Authority.APPROVED,
+        default_scope=Scope.GLOBAL, default_policy=RetrievalPolicy.AUTO_BODY,
+        include_globs=("*.md",), exclude_globs=(), status_map={}, max_file_bytes=1_000_000, chunked=False,
+    )
+
+
+
+def _codex_policy():
+    return SourceKindPolicy(
+        source_kind="codex_rollout_summaries", authority_ceiling=Authority.ARTIFACT, default_authority=Authority.ARTIFACT,
+        default_scope=Scope.PROJECT, default_policy=RetrievalPolicy.MANUAL_ONLY,
+        include_globs=("*.md",), exclude_globs=(), status_map={}, max_file_bytes=1_000_000, chunked=False,
+    )
+
+
+
+def _superpowers_policy():
+    return SourceKindPolicy(
+        source_kind="superpowers_docs", authority_ceiling=Authority.ARTIFACT, default_authority=Authority.ARTIFACT,
+        default_scope=Scope.PROJECT, default_policy=RetrievalPolicy.MANUAL_ONLY,
+        include_globs=("docs/superpowers/plans/*.md", "docs/superpowers/specs/*.md"), exclude_globs=(),
+        status_map={}, max_file_bytes=1_000_000, chunked=False,
+    )
+
+
+
+def _config(tmp_path, roots=(), scan_roots=(), discovered_sources=()):
+    policies = {
+        "approved_memory": _approved_policy(), "codex_rollout_summaries": _codex_policy(),
+        "superpowers_docs": _superpowers_policy(),
+    }
+    local = LocalConfig(
+        roots=tuple(roots), scan_roots=tuple(scan_roots), discovered_sources=tuple(discovered_sources), wake=WakeSettings(),
+        state_dir=tmp_path / "state", db_path=tmp_path / "state" / "index.db",
+    )
+    return AppConfig(policies=policies, overrides=Overrides(documents={}, claude_slug_aliases={}), local=local)
+
+
+def _one_root_config(tmp_path):
+    root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
+    return _config(tmp_path, roots=[root])
+
+
+def _write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+_HOLD_LOCK_SCRIPT = """
+import sys, time
+from pathlib import Path
+from agent_context.store.lock import WriterLock
+
+lock_path = Path(sys.argv[1])
+hold_seconds = float(sys.argv[2])
+with WriterLock(lock_path):
+    print("locked", flush=True)
+    time.sleep(hold_seconds)
+"""
+
+
+
+def test_reconcile_defers_when_no_index(tmp_path):
+    # Unlike index --paths (Task 9), reconcile_locked is itself a *_locked core that
+    # requires an already-held lease -- the no_index/schema_mismatch check happens AFTER
+    # the wrapper takes the writer lock, not instead of taking it (that "skip the lock
+    # entirely" shortcut is specific to index --paths' read-only preflight).
+    config = _one_root_config(tmp_path)
+
+    result = sync.reconcile(config)
+
+    assert result.outcome == "deferred"
+    assert result.reason_code == "no_index"
+    assert not config.local.db_path.exists()
+
+
+def test_reconcile_defers_when_schema_is_older_or_newer(tmp_path):
+    config = _one_root_config(tmp_path)
+    config.local.db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(config.local.db_path), isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    schema.create_schema(conn)
+    conn.execute("UPDATE meta SET schema_version = 0")
+    conn.close()
+
+    result = sync.reconcile(config)
+
+    assert result.outcome == "deferred"
+    assert result.reason_code == "schema_mismatch"
+
+
+def test_reconcile_defers_when_the_stored_schema_version_is_not_a_number(tmp_path):
+    config = _one_root_config(tmp_path)
+    config.local.db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(config.local.db_path), isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    schema.create_schema(conn)
+    conn.execute("UPDATE meta SET schema_version = 'abc'")
+    conn.close()
+
+    result = sync.reconcile(config)
+
+    assert result.outcome == "deferred"
+    assert result.reason_code == "schema_mismatch"
+
+
+_UNUSABLE_INDEX_KINDS = ["arbitrary_bytes", "empty_file", "foreign_sqlite_without_meta", "foreign_wal_sqlite_without_meta"]
+
+
+def _make_unusable_index(db_path: Path, kind: str) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "arbitrary_bytes":
+        db_path.write_bytes(b"this is not an sqlite database\n" * 16)
+    elif kind == "empty_file":
+        db_path.write_bytes(b"")
+    else:
+        journal_mode = "WAL" if kind == "foreign_wal_sqlite_without_meta" else "DELETE"
+        conn = sqlite3.connect(str(db_path), isolation_level=None)
+        conn.execute(f"PRAGMA journal_mode={journal_mode}")
+        conn.execute("CREATE TABLE notes (body TEXT)")
+        conn.execute("INSERT INTO notes VALUES ('data that belongs to someone else')")
+        conn.close()
+        # Closing the last connection of a WAL database removes -wal/-shm; a foreign file
+        # at rest has no sidecars, so any sidecar a later test sees was created by the code under test.
+        assert [p.name for p in db_path.parent.glob(db_path.name + "*")] == [db_path.name]
+
+
+def _index_files(db_path: Path) -> dict[str, bytes]:
+    """Every byte of the index and of its -wal/-shm/-journal companions, so that a reader
+    which merely opened the file (and thereby created or rewrote anything) shows up."""
+    return {p.name: p.read_bytes() for p in sorted(db_path.parent.glob(db_path.name + "*"))}
+
+
+def _assert_names_the_file_and_the_manual_removal(message, db_path: Path) -> None:
+    assert message is not None
+    assert str(db_path) in message
+    assert "remove" in message
+    assert "rebuild" in message
+
+
+@pytest.mark.parametrize("kind", _UNUSABLE_INDEX_KINDS)
+def test_reconcile_defers_an_unusable_index_file_as_schema_mismatch_and_leaves_it_untouched(tmp_path, kind):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    _make_unusable_index(config.local.db_path, kind)
+    before = _index_files(config.local.db_path)
+
+    result = sync.reconcile(config)
+
+    assert result.outcome == "deferred"
+    assert result.reason_code == "schema_mismatch"
+    _assert_names_the_file_and_the_manual_removal(result.message, config.local.db_path)
+    assert _index_files(config.local.db_path) == before
+
+
+def test_reconcile_writes_new_files_and_deletes_vanished(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody one.\n")
+    first = sync.rebuild(config)
+    assert first.outcome == "succeeded" and first.index_generation == 1
+
+    (tmp_path / "approved" / "a.md").unlink()
+    _write(tmp_path / "approved" / "b.md", b"---\nname: b\n---\nBody two.\n")
+
+    result = sync.reconcile(config)
+
+    assert result.outcome == "succeeded"
+    assert result.documents_written == 1
+    assert result.documents_deleted == 1
+    assert result.index_generation == 3  # one bump for the delete, one for the write
+    assert result.clean is True
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        dump = canonical_dump(conn)
+    finally:
+        conn.close()
+    assert {doc["relative_path"] for doc in dump["documents"]} == {"b.md"}
+
+
+def test_reconcile_second_run_with_no_changes_writes_nothing_and_keeps_generation(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    first = sync.rebuild(config)
+    assert first.outcome == "succeeded"
+
+    once = sync.reconcile(config)
+    assert once.outcome == "succeeded"
+    assert once.documents_written == 0
+    assert once.documents_deleted == 0
+    assert once.index_generation == 1  # unchanged: no transaction ever bumped it
+
+    twice = sync.reconcile(config)
+    assert twice.documents_written == 0
+    assert twice.index_generation == 1
+
+
+def _write_codex_rollout(path: Path, cwd: str, body: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"thread_id: t1\ncwd: {cwd}\ngit_branch: main\n\n{body}\n", encoding="utf-8")
+
+
+def test_reconcile_path_hint_kind_is_rewritten_every_run_but_skipped_when_unchanged(tmp_path, monkeypatch):
+    root = SourceRoot(source_root_id="codex-rollouts", kind="codex_rollout_summaries", path=tmp_path / "rollouts", canonical=False, required=True)
+    config = _config(tmp_path, roots=[root])
+    cwd_dir = tmp_path / "some-project"
+    cwd_dir.mkdir()
+    _write_codex_rollout(tmp_path / "rollouts" / "a.md", str(cwd_dir), "Summary body.")
+
+    first = sync.rebuild(config)
+    assert first.outcome == "succeeded"
+    assert first.index_generation == 1
+
+    # Nothing on disk changed at all -- the emits_path_hints gate re-ingests "a.md"
+    # unconditionally but must find it identical and skip the write.
+    second = sync.reconcile(config)
+    assert second.outcome == "succeeded"
+    assert second.documents_written == 0
+    assert second.index_generation == 1
+
+    # The hinted path's identity actually changes (not-a-directory -> a directory is
+    # already true above; flip it the other way: directory -> gone) -- now the
+    # recomputed ownership evidence/fingerprint differs, so it DOES get rewritten.
+    shutil.rmtree(cwd_dir)
+    third = sync.reconcile(config)
+    assert third.documents_written == 1
+    assert third.index_generation == 2
+
+
+def test_reconcile_partial_when_one_root_fails_preserves_its_documents(tmp_path):
+    root_a = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
+    root_b = SourceRoot(source_root_id="codex-rollouts", kind="codex_rollout_summaries", path=tmp_path / "rollouts", canonical=False, required=True)
+    config = _config(tmp_path, roots=[root_a, root_b])
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    _write_codex_rollout(tmp_path / "rollouts" / "r.md", str(tmp_path / "proj"), "Body.")
+    first = sync.rebuild(config)
+    assert first.outcome == "succeeded"
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        dump_before = canonical_dump(conn)
+    finally:
+        conn.close()
+
+    shutil.rmtree(tmp_path / "rollouts")
+    _write(tmp_path / "approved" / "b.md", b"---\nname: b\n---\nBody two.\n")
+
+    result = sync.reconcile(config)
+
+    assert result.outcome == "partial"
+    assert result.failed_sources == ("codex-rollouts",)
+    assert result.documents_written == 1  # approved-memory's b.md still gets written
+    assert result.clean is False
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        dump_after = canonical_dump(conn)
+    finally:
+        conn.close()
+    before_paths = {(d["source_root_id"], d["relative_path"]) for d in dump_before["documents"]}
+    after_paths = {(d["source_root_id"], d["relative_path"]) for d in dump_after["documents"]}
+    assert before_paths <= after_paths  # nothing from the failed root was removed
+    assert ("approved-memory", "b.md") in after_paths
+
+
+def test_reconcile_unknown_source_filter_is_config_error(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+
+    result = sync.reconcile(config, sources=["does-not-exist"])
+
+    assert result.outcome == "failed"
+    assert result.reason_code == "config_error"
+
+
+def test_reconcile_duplicate_source_root_id_is_identity_collision(tmp_path):
+    root_a = SourceRoot(source_root_id="dup", kind="approved_memory", path=tmp_path / "a", canonical=True, required=False)
+    root_b = SourceRoot(source_root_id="dup", kind="approved_memory", path=tmp_path / "b", canonical=True, required=False)
+    config = _config(tmp_path, roots=[root_a, root_b])
+    config.local.db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(config.local.db_path), isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    schema.create_schema(conn)
+    conn.close()
+
+    result = sync.reconcile(config)
+
+    assert result.outcome == "failed"
+    assert result.reason_code == "identity_collision"
+
+
+def test_reconcile_transaction_failure_keeps_earlier_commits_but_reports_failed(tmp_path, monkeypatch):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    _write(tmp_path / "approved" / "b.md", b"---\nname: b\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        hashes_before = dict(conn.execute("SELECT relative_path, content_hash FROM documents").fetchall())
+    finally:
+        conn.close()
+
+    (tmp_path / "approved" / "a.md").write_bytes(b"---\nname: a\n---\nChanged body one.\n")
+    (tmp_path / "approved" / "b.md").write_bytes(b"---\nname: b\n---\nChanged body two.\n")
+
+    real_apply_document = sync.writer.apply_document
+
+    def _flaky(conn, doc, *, source_kind, normalizer):
+        if doc.parsed.file.relative_path == "b.md":
+            raise RuntimeError("simulated failure on b.md")
+        return real_apply_document(conn, doc, source_kind=source_kind, normalizer=normalizer)
+
+    monkeypatch.setattr(sync.writer, "apply_document", _flaky)
+
+    result = sync.reconcile(config)
+
+    assert result.outcome == "failed"
+    assert result.reason_code == "transaction_failed"
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        hashes_after = dict(conn.execute("SELECT relative_path, content_hash FROM documents").fetchall())
+    finally:
+        conn.close()
+    # a.md's own transaction committed before b.md's raised and rolled back -- partial
+    # progress from an earlier per-document transaction is never undone by a later one's
+    # failure (each document is its own transaction, spec 6.5 point 5).
+    assert hashes_after["a.md"] != hashes_before["a.md"]
+    assert hashes_after["b.md"] == hashes_before["b.md"]
+
+
+def _fail_apply_document_for(monkeypatch, suffix):
+    real_apply_document = sync.writer.apply_document
+
+    def _flaky(conn, doc, *, source_kind, normalizer):
+        if doc.parsed.file.relative_path.endswith(suffix):
+            raise RuntimeError(f"simulated failure on {suffix}")
+        return real_apply_document(conn, doc, source_kind=source_kind, normalizer=normalizer)
+
+    monkeypatch.setattr(sync.writer, "apply_document", _flaky)
+
+
+def _new_repo_scan_config(tmp_path, gitutil):
+    """An index built before any repo exists under the scan root, then a brand-new repo
+    (and therefore a brand-new source) with two plan documents appears."""
+    scan_root = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    discovered = [DiscoveredSource(kind="superpowers_docs", scan_root_id="scan")]
+    config = _config(tmp_path, scan_roots=[scan_root], discovered_sources=discovered)
+    (tmp_path / "scan").mkdir()
+    assert sync.rebuild(config).outcome == "succeeded"
+
+    repo = tmp_path / "scan" / "repo-a"
+    gitutil.init_repo(repo)
+    _write(repo / "docs" / "superpowers" / "plans" / "1.md", b"---\nname: one\n---\nBody.\n")
+    _write(repo / "docs" / "superpowers" / "plans" / "2.md", b"---\nname: two\n---\nBody.\n")
+    return config
+
+
+def test_reconcile_failure_after_a_new_source_keeps_its_manifest_and_reports_the_commits(tmp_path, gitutil, monkeypatch):
+    config = _new_repo_scan_config(tmp_path, gitutil)
+    _fail_apply_document_for(monkeypatch, "2.md")
+
+    result = sync.reconcile(config)
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        dump = canonical_dump(conn)
+        generation = schema.read_meta(conn)["index_generation"]
+    finally:
+        conn.close()
+    assert result.outcome == "failed"
+    assert result.reason_code == "transaction_failed"
+    # 1.md committed in its own transaction before 2.md failed, so the manifest rows that
+    # describe its source and repo must already be there and the result must say so.
+    assert [d["relative_path"] for d in dump["documents"]] == ["docs/superpowers/plans/1.md"]
+    assert {r["source_root_id"] for r in dump["source_roots"]} == {d["source_root_id"] for d in dump["documents"]}
+    assert len(dump["repos"]) == 1
+    assert result.documents_written == 1
+    assert result.index_generation == generation == 2
+
+
+@pytest.mark.parametrize(
+    ("failing", "committed_documents", "generation"),
+    [
+        ("update_repos_before_documents", 0, 1),
+        ("upsert_source_root", 0, 1),
+        ("update_repos_in_final_transaction", 1, 2),
+        ("set_meta", 1, 2),
+    ],
+)
+def test_reconcile_maps_a_manifest_or_meta_transaction_failure_to_transaction_failed(
+    tmp_path, monkeypatch, failing, committed_documents, generation
+):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        hash_before = conn.execute("SELECT content_hash FROM documents").fetchone()[0]
+    finally:
+        conn.close()
+    (tmp_path / "approved" / "a.md").write_bytes(b"---\nname: a\n---\nChanged body.\n")
+
+    real_update_repos = sync.writer.update_repos
+
+    def _update_repos(conn, repos, *, complete, seen_at):
+        if failing == "update_repos_before_documents" or (failing == "update_repos_in_final_transaction" and complete):
+            raise RuntimeError("manifest-boom")
+        return real_update_repos(conn, repos, complete=complete, seen_at=seen_at)
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("manifest-boom")
+
+    monkeypatch.setattr(sync.writer, "update_repos", _update_repos)
+    if failing == "upsert_source_root":
+        monkeypatch.setattr(sync.writer, "upsert_source_root", _boom)
+    if failing == "set_meta":
+        monkeypatch.setattr(sync.writer, "set_meta", _boom)
+
+    result = sync.reconcile(config)
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        hash_after = conn.execute("SELECT content_hash FROM documents").fetchone()[0]
+        db_generation = schema.read_meta(conn)["index_generation"]
+    finally:
+        conn.close()
+    assert result.outcome == "failed"
+    assert result.reason_code == "transaction_failed"
+    assert result.documents_written == committed_documents
+    assert (hash_after != hash_before) == (committed_documents == 1)
+    assert result.index_generation == db_generation == generation
+
+
+def _block_directory(monkeypatch, blocked: Path) -> None:
+    """Makes listing `blocked` raise, so slug indexing records an error for it while every
+    source root still enumerates normally."""
+    real_iterdir = Path.iterdir
+
+    def _flaky_iterdir(self):
+        if self == blocked:
+            raise PermissionError("simulated permission error")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", _flaky_iterdir)
+
+
+def test_reconcile_with_an_unreferenced_broken_scan_root_is_partial_not_succeeded(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    broken = ScanRoot(scan_root_id="broken", path=tmp_path / "does-not-exist", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    broken_config = _config(tmp_path, roots=config.local.roots, scan_roots=[broken])
+    _write(tmp_path / "approved" / "b.md", b"---\nname: b\n---\nBody two.\n")
+
+    result = sync.reconcile(broken_config)
+
+    assert result.outcome == "partial"
+    assert result.clean is False
+    assert result.failed_sources == ("broken",)
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        paths = {d["relative_path"] for d in canonical_dump(conn)["documents"]}
+        status = schema.read_meta(conn)["last_reconcile_status"]
+    finally:
+        conn.close()
+    assert "b.md" in paths  # the documents are still processed
+    assert status == "partial"
+
+
+def test_reconcile_with_a_slug_index_error_is_partial_not_succeeded(tmp_path, monkeypatch):
+    (tmp_path / "scan" / "blocked").mkdir(parents=True)
+    scan_root = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
+    config = _config(tmp_path, roots=[root], scan_roots=[scan_root])
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _write(tmp_path / "approved" / "b.md", b"---\nname: b\n---\nBody two.\n")
+    _block_directory(monkeypatch, tmp_path / "scan" / "blocked")
+
+    result = sync.reconcile(config)
+
+    assert result.outcome == "partial"
+    assert result.clean is False
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        paths = {d["relative_path"] for d in canonical_dump(conn)["documents"]}
+    finally:
+        conn.close()
+    assert "b.md" in paths
+
+
+def test_reconcile_full_clean_removes_vanished_repo_source_and_repo_row(tmp_path, gitutil):
+    repo = tmp_path / "scan" / "repo-a"
+    gitutil.init_repo(repo)
+    _write(repo / "docs" / "superpowers" / "plans" / "p.md", b"---\nname: p\n---\nBody.\n")
+    scan_root = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    discovered = [DiscoveredSource(kind="superpowers_docs", scan_root_id="scan")]
+    config = _config(tmp_path, scan_roots=[scan_root], discovered_sources=discovered)
+
+    first = sync.rebuild(config)
+    assert first.outcome == "succeeded"
+    assert first.documents_written == 1
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        repos_before = canonical_dump(conn)["repos"]
+    finally:
+        conn.close()
+    assert len(repos_before) == 1
+
+    shutil.rmtree(repo)
+
+    result = sync.reconcile(config)
+
+    assert result.outcome == "succeeded"
+    assert result.clean is True
+    assert result.documents_deleted == 1
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        dump = canonical_dump(conn)
+        remaining_source_roots = {row["source_root_id"] for row in dump["source_roots"]}
+    finally:
+        conn.close()
+    assert dump["documents"] == []
+    assert dump["repos"] == []
+    assert remaining_source_roots == set()
+
+
+def test_reconcile_partial_scope_never_removes_a_vanished_source(tmp_path, gitutil):
+    repo = tmp_path / "scan" / "repo-a"
+    gitutil.init_repo(repo)
+    _write(repo / "docs" / "superpowers" / "plans" / "p.md", b"---\nname: p\n---\nBody.\n")
+    scan_root = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    discovered = [DiscoveredSource(kind="superpowers_docs", scan_root_id="scan")]
+    static_root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
+    config = _config(tmp_path, roots=[static_root], scan_roots=[scan_root], discovered_sources=discovered)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+
+    first = sync.rebuild(config)
+    assert first.outcome == "succeeded"
+
+    shutil.rmtree(repo)
+    _write(tmp_path / "approved" / "b.md", b"---\nname: b\n---\nBody two.\n")
+
+    result = sync.reconcile(config, sources=["approved-memory"])
+
+    assert result.outcome == "succeeded"
+    assert result.clean is False  # partial scope is never "clean" (never updates last_clean_generation)
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        dump = canonical_dump(conn)
+    finally:
+        conn.close()
+    # The vanished repo source's document is untouched: can_remove_vanished requires
+    # sources is None, which a partial (--source) reconcile never satisfies.
+    repo_docs = [d for d in dump["documents"] if d["relative_path"] == "docs/superpowers/plans/p.md"]
+    assert len(repo_docs) == 1
+
+
+def test_reconcile_incomplete_discovery_never_removes_a_vanished_source(tmp_path, gitutil):
+    repo = tmp_path / "scan" / "repo-a"
+    gitutil.init_repo(repo)
+    _write(repo / "docs" / "superpowers" / "plans" / "p.md", b"---\nname: p\n---\nBody.\n")
+    good_scan_root = ScanRoot(scan_root_id="good", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    broken_scan_root = ScanRoot(scan_root_id="broken", path=tmp_path / "does-not-exist", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    discovered = [
+        DiscoveredSource(kind="superpowers_docs", scan_root_id="good"),
+        DiscoveredSource(kind="superpowers_docs", scan_root_id="broken"),
+    ]
+    config = _config(tmp_path, scan_roots=[good_scan_root, broken_scan_root], discovered_sources=discovered)
+
+    first = sync.rebuild(config)
+    assert first.outcome == "failed"  # rebuild itself refuses: discovery_complete is False
+
+    # Build the DB a different way: create it, then reconcile under the same broken
+    # scan root config (discovery_complete False throughout) to prove reconcile also
+    # refuses to treat anything as removable while discovery is incomplete.
+    config_clean = _config(tmp_path, scan_roots=[good_scan_root], discovered_sources=[DiscoveredSource(kind="superpowers_docs", scan_root_id="good")])
+    assert sync.rebuild(config_clean).outcome == "succeeded"
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        dump_before = canonical_dump(conn)
+    finally:
+        conn.close()
+
+    shutil.rmtree(repo)
+
+    result = sync.reconcile(config)  # now using the config with the broken scan root
+
+    assert result.outcome == "partial"
+    assert result.clean is False
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        dump = canonical_dump(conn)
+    finally:
+        conn.close()
+    # Nothing removed: discovery_complete is False for this run, so can_remove_vanished
+    # is False even though the repo is gone and the scope is full (sources=None).
+    assert dump_before["documents"] != []
+    assert dump["documents"] == dump_before["documents"]
+    assert dump["repos"] == dump_before["repos"]
+
+
+def _dump(config) -> dict:
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        return canonical_dump(conn)
+    finally:
+        conn.close()
+
+
+def test_reconcile_with_a_failing_listed_root_never_removes_a_static_source_dropped_from_config(tmp_path):
+    root_a = SourceRoot(source_root_id="root-a", kind="approved_memory", path=tmp_path / "a", canonical=True, required=True)
+    root_b = SourceRoot(source_root_id="root-b", kind="approved_memory", path=tmp_path / "b", canonical=True, required=True)
+    _write(tmp_path / "a" / "a.md", b"---\nname: a\n---\nBody.\n")
+    _write(tmp_path / "b" / "b.md", b"---\nname: b\n---\nBody.\n")
+    assert sync.rebuild(_config(tmp_path, roots=[root_a, root_b])).outcome == "succeeded"
+    before = _dump(_config(tmp_path, roots=[root_a, root_b]))
+
+    # root-b leaves the config while root-a, which is still configured, can no longer be
+    # listed: without a complete listing nothing proves root-b's documents are gone.
+    shutil.rmtree(tmp_path / "a")
+    config = _config(tmp_path, roots=[root_a])
+
+    result = sync.reconcile(config)
+
+    assert result.outcome == "partial"
+    assert result.failed_sources == ("root-a",)
+    assert result.clean is False
+    assert result.documents_deleted == 0
+    after = _dump(config)
+    assert after["documents"] == before["documents"]
+    assert {row["source_root_id"] for row in after["source_roots"]} == {"root-a", "root-b"}
+    assert after["repos"] == before["repos"]
+
+
+def test_reconcile_with_a_failing_listed_root_never_removes_a_vanished_repo_or_its_manifest(tmp_path, gitutil):
+    repo = tmp_path / "scan" / "repo-a"
+    gitutil.init_repo(repo)
+    _write(repo / "docs" / "superpowers" / "plans" / "p.md", b"---\nname: p\n---\nBody.\n")
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    scan_root = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    discovered = [DiscoveredSource(kind="superpowers_docs", scan_root_id="scan")]
+    static_root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
+    config = _config(tmp_path, roots=[static_root], scan_roots=[scan_root], discovered_sources=discovered)
+    assert sync.rebuild(config).outcome == "succeeded"
+    before = _dump(config)
+    assert len(before["repos"]) == 1
+
+    shutil.rmtree(repo)
+    shutil.rmtree(tmp_path / "approved")
+
+    result = sync.reconcile(config)
+
+    assert result.outcome == "partial"
+    assert result.failed_sources == ("approved-memory",)
+    assert result.documents_deleted == 0
+    after = _dump(config)
+    assert after["documents"] == before["documents"]
+    assert {row["source_root_id"] for row in after["source_roots"]} == {row["source_root_id"] for row in before["source_roots"]}
+    assert after["repos"] == before["repos"]
+
+
+def test_reconcile_locked_rejects_forged_lease_and_does_not_write_db(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    forged = object.__new__(WriterLease)
+    forged.lock_path = config.local.state_dir / "writer.lock"
+    forged._active = True
+
+    with pytest.raises(InvalidLease):
+        sync.reconcile_locked(config, forged)
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        meta = schema.read_meta(conn)
+    finally:
+        conn.close()
+    assert meta["index_generation"] == 1
+
+
+def test_reconcile_wrapper_returns_deferred_lock_busy_when_subprocess_holds_lock(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+
+    lock_path = config.local.state_dir / "writer.lock"
+    script_path = lock_path.parent / "_hold_lock.py"
+    script_path.write_text(_HOLD_LOCK_SCRIPT, encoding="utf-8")
+    repo_src = Path(__file__).resolve().parent.parent.parent / "src"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_src)
+    holder = subprocess.Popen(
+        [sys.executable, str(script_path), str(lock_path), "1.0"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    try:
+        line = holder.stdout.readline()
+        assert line.strip() == "locked"
+
+        result = sync.reconcile(config)
+
+        assert result.outcome == "deferred"
+        assert result.reason_code == "lock_busy"
+    finally:
+        holder.wait(timeout=5)
+        holder.stdout.close()
+        holder.stderr.close()
+        assert holder.returncode == 0
+````
+
+
+- [ ] **Step 2：執行測試確認失敗**
+
+<!-- run: {"expect": "fail", "contains": ["28 failed", "AttributeError: module 'agent_context.store.sync' has no attribute 're"], "key": "t8_red"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/store/test_sync_reconcile.py
+````
+
+Expected: FAIL（此時 `sync.reconcile` 尚不存在，屬「新函式在舊程式碼上本來就不存在」的可接受第一個失敗）：
+
+```text
+FAILED tests/store/test_sync_reconcile.py::test_reconcile_defers_when_no_index
+FAILED tests/store/test_sync_reconcile.py::test_reconcile_defers_when_schema_is_older_or_newer
+FAILED tests/store/test_sync_reconcile.py::test_reconcile_defers_when_the_stored_schema_version_is_not_a_number
+FAILED tests/store/test_sync_reconcile.py::test_reconcile_defers_an_unusable_index_file_as_schema_mismatch_and_leaves_it_untouched[arbitrary_bytes]
+FAILED tests/store/test_sync_reconcile.py::test_reconcile_defers_an_unusable_index_file_as_schema_mismatch_and_leaves_it_untouched[empty_file]
+...（其餘 23 行略）
+
+E       AttributeError: module 'agent_context.store.sync' has no attribute 'reconcile'
+E           AttributeError: module 'agent_context.store.sync' has no attribute 'reconcile_locked'. Did you mean: 'rebuild_locked'?
+E           AttributeError: module 'agent_context.store.sync' has no attribute 'reconcile'
+28 failed
+```
+
+- [ ] **Step 3：最小骨架——`reconcile_locked`／`reconcile` 一律回報 `deferred`／`no_index`**
+
+**找到（1/2）：**
+
+<!-- replace-old: src/agent_context/store/sync.py -->
+````python
+import sqlite3
+````
+
+**改成（1/2）：**
+
+<!-- replace-new: src/agent_context/store/sync.py | transient -->
+````python
+import sqlite3
+from collections.abc import Sequence
+````
+
+
+**找到（2/2）：**
+
+<!-- replace-old: src/agent_context/store/sync.py -->
+````python
+        )
+
+````
+
+**改成（2/2）：**
+
+<!-- replace-new: src/agent_context/store/sync.py | transient -->
+````python
+        )
+
+
+
+def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence[str] | None = None) -> RunResult:
+    return RunResult(
+        outcome="deferred", reason_code="no_index", documents_written=0, documents_deleted=0,
+        ingest_errors=0, failed_sources=(), clean=False, index_generation=None, message="not implemented",
+    )
+
+
+def reconcile(config: AppConfig, *, sources: Sequence[str] | None = None, wait_seconds: float = 0.0) -> RunResult:
+    return RunResult(
+        outcome="deferred", reason_code="no_index", documents_written=0, documents_deleted=0,
+        ingest_errors=0, failed_sources=(), clean=False, index_generation=None, message="not implemented",
+    )
+````
+
+
+- [ ] **Step 4：執行測試確認因行為缺陷而失敗**
+
+<!-- run: {"expect": "fail", "contains": ["27 failed", "AssertionError: assert 'no_index' == 'schema_mismatch'"], "key": "t8_stub"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/store/test_sync_reconcile.py
+````
+
+Expected: 只有碰巧與骨架行為一致的「無 index 時 deferred」測試 PASS，其餘 FAIL，原因是結果欄位與資料狀態不符（不是 `AttributeError`）：
+
+```text
+FAILED tests/store/test_sync_reconcile.py::test_reconcile_defers_when_schema_is_older_or_newer
+FAILED tests/store/test_sync_reconcile.py::test_reconcile_defers_when_the_stored_schema_version_is_not_a_number
+FAILED tests/store/test_sync_reconcile.py::test_reconcile_defers_an_unusable_index_file_as_schema_mismatch_and_leaves_it_untouched[arbitrary_bytes]
+FAILED tests/store/test_sync_reconcile.py::test_reconcile_defers_an_unusable_index_file_as_schema_mismatch_and_leaves_it_untouched[empty_file]
+FAILED tests/store/test_sync_reconcile.py::test_reconcile_defers_an_unusable_index_file_as_schema_mismatch_and_leaves_it_untouched[foreign_sqlite_without_meta]
+...（其餘 22 行略）
+
+E       AssertionError: assert 'no_index' == 'schema_mismatch'
+E
+E         - schema_mismatch
+E         + no_index
+27 failed, 1 passed
+```
+
+- [ ] **Step 5：完整實作——補上 import 並以完整的 reconcile 取代骨架**
+
+**找到（1/3）：**
+
+<!-- replace-old: src/agent_context/store/sync.py -->
+````python
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Literal
+
+from agent_context.config.models import AppConfig
+````
+
+**改成（1/3）：**
+
+<!-- replace-new: src/agent_context/store/sync.py -->
+````python
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Literal
+
+from agent_context.adapters.base import SourceFile
+from agent_context.config.models import AppConfig
+from agent_context.fingerprint import fingerprint_for
+````
+
+
+**找到（2/3）：**
+
+<!-- replace-old: src/agent_context/store/sync.py -->
+````python
+    enumerate_source,
+    ingest_document,
+    path_normalizer,
+    plan_run,
+)
+from agent_context.store import schema, writer
+from agent_context.store.lock import WriterLease, WriterLock, WriterLockBusy
+````
+
+**改成（2/3）：**
+
+<!-- replace-new: src/agent_context/store/sync.py -->
+````python
+    SourcePlan,
+    enumerate_source,
+    ingest_document,
+    path_normalizer,
+    persisted_ownership,
+    plan_run,
+)
+from agent_context.store import schema, writer
+from agent_context.store.lock import WriterLease, WriterLock, WriterLockBusy
+from agent_context.store.writer import StoredDocInfo
+````
+
+
+**找到（3/3）：**
+
+<!-- replace-old: src/agent_context/store/sync.py -->
+````python
+
+def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence[str] | None = None) -> RunResult:
+    return RunResult(
+        outcome="deferred", reason_code="no_index", documents_written=0, documents_deleted=0,
+        ingest_errors=0, failed_sources=(), clean=False, index_generation=None, message="not implemented",
+    )
+
+
+def reconcile(config: AppConfig, *, sources: Sequence[str] | None = None, wait_seconds: float = 0.0) -> RunResult:
+    return RunResult(
+        outcome="deferred", reason_code="no_index", documents_written=0, documents_deleted=0,
+        ingest_errors=0, failed_sources=(), clean=False, index_generation=None, message="not implemented",
+    )
+````
+
+**改成（3/3）：**
+
+<!-- replace-new: src/agent_context/store/sync.py -->
+````python
+class _TransactionFailed(RuntimeError):
+    """Internal signal: one of reconcile's or index_paths' own transactions raised.
+    Caught once at the top of reconcile_locked / index_paths_locked and mapped to
+    outcome=failed/transaction_failed -- transactions already committed earlier in the
+    same run stay committed (spec 6.5 point 5: each document is its own transaction),
+    only the one that actually failed rolled back."""
+
+
+@contextmanager
+def _guarded_transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    """writer.transaction() whose failure is always reported as _TransactionFailed.
+    Only the transaction section is wrapped: planning, enumeration and ingestion run
+    outside it, so a bug in those still surfaces as the exception it is."""
+    try:
+        with writer.transaction(conn):
+            yield
+    except _TransactionFailed:
+        raise
+    except Exception as exc:
+        raise _TransactionFailed(str(exc)) from exc
+
+
+def _deferred_result(reason_code: ReasonCode, message: str | None = None) -> RunResult:
+    return RunResult(
+        outcome="deferred", reason_code=reason_code, documents_written=0, documents_deleted=0,
+        ingest_errors=0, failed_sources=(), clean=False, index_generation=None, message=message,
+    )
+
+
+def _deferred_schema_mismatch(db_path: Path, exc: Exception) -> RunResult:
+    """reconcile and the incremental runs never migrate or replace an index: any version
+    or journal mismatch, or an unreadable file, is deferred to rebuild (spec 6.2 point 4)."""
+    return _deferred_result("schema_mismatch", _unreadable_index_message(db_path, exc))
+
+
+def _select_reconcile_candidates(
+    plan: SourcePlan, files: tuple[SourceFile, ...], stored: dict[str, StoredDocInfo], run: PlannedRun, config: AppConfig
+) -> tuple[list[SourceFile], frozenset[str]]:
+    """spec 6.5 step 3 candidate selection for one cleanly-enumerated source: new, or
+    (mtime_ns, size) changed, or ingest_fingerprint changed, OR (spec 3.7's path-hint
+    recompute gate) the adapter emits_path_hints -- that last group is unconditional,
+    independent of mtime/size/fingerprint, so the gate below can compare its actual
+    re-ingested result against what is stored. Vanished = stored but not in `files`;
+    deleting those is unconditional for a cleanly-enumerated source (spec 6.5 point 6),
+    never gated by can_remove_vanished -- that gate is about REMOVING A WHOLE SOURCE
+    whose SourcePlan itself vanished, a different granularity entirely."""
+    candidates: list[SourceFile] = []
+    current_paths: set[str] = set()
+    for f in files:
+        current_paths.add(f.relative_path)
+        if plan.adapter.emits_path_hints:
+            candidates.append(f)
+            continue
+        info = stored.get(f.relative_path)
+        if info is None or info.size != f.size or info.mtime_ns != f.mtime_ns:
+            candidates.append(f)
+            continue
+        if info.ingest_fingerprint != fingerprint_for(plan, f, run, config):
+            candidates.append(f)
+    vanished = frozenset(stored) - current_paths
+    return candidates, vanished
+
+
+def _unchanged_path_hint_doc(doc: IngestedDocument, info: StoredDocInfo | None, normalizer: PathNormalizer) -> bool:
+    """spec 3.7's write-skip half of the path-hint recompute gate: a freshly re-ingested
+    emits_path_hints document is "unchanged" only if content_hash, ingest_fingerprint AND
+    all three persisted_ownership() fields exactly match what's already stored --
+    comparison must go through the SAME shared normalization writer.apply_document()
+    uses, never a second, independently-drifting comparison rule."""
+    if info is None:
+        return False
+    persisted = persisted_ownership(doc, normalizer)
+    return (
+        info.content_hash == doc.parsed.content_hash
+        and info.ingest_fingerprint == doc.ingest_fingerprint
+        and info.project_id == persisted.project_id
+        and info.ownership_status == persisted.ownership_status
+        and info.ownership_evidence == persisted.ownership_evidence
+    )
+
+
+def _apply_one_candidate(conn: sqlite3.Connection, doc: IngestedDocument | FailedDocument, plan: SourcePlan, normalizer: PathNormalizer) -> Literal["written", "error"]:
+    """One document, one transaction, one generation bump (Global Constraints: every
+    transaction that changes documents/chunks/policy_adjustments/derived_signals/
+    ingest_errors bumps meta.index_generation before commit)."""
+    with _guarded_transaction(conn):
+        if isinstance(doc, FailedDocument):
+            writer.apply_failed_document(conn, doc, normalizer=normalizer)
+            writer.bump_generation(conn)
+            return "error"
+        writer.apply_document(conn, doc, source_kind=plan.kind, normalizer=normalizer)
+        writer.bump_generation(conn)
+        return "written"
+
+
+def _delete_one_document(conn: sqlite3.Connection, source_root_id: str, relative_path: str) -> None:
+    with _guarded_transaction(conn):
+        writer.delete_document(conn, source_root_id, relative_path)
+        writer.bump_generation(conn)
+
+
+def _delete_one_vanished_source(conn: sqlite3.Connection, source_root_id: str) -> int:
+    with _guarded_transaction(conn):
+        (removed,) = conn.execute("SELECT COUNT(*) FROM documents WHERE source_root_id = ?", (source_root_id,)).fetchone()
+        writer.delete_source(conn, source_root_id)
+        writer.bump_generation(conn)
+        return removed
+
+
+def _run_incomplete(run: PlannedRun) -> bool:
+    """Discovery or ownership resolution did not cover everything this run needed: the
+    run can never be reported as a clean success, even when no enumerated source failed
+    (e.g. a broken scan root that no discovered source happens to reference)."""
+    return not run.discovery_complete or not run.ownership_complete
+
+
+def _record_observed_manifest(
+    conn: sqlite3.Connection, run: PlannedRun, plans: Sequence[SourcePlan], enum_results: dict[str, EnumerationResult]
+) -> None:
+    """Writes the manifest rows (source_roots for every source this run actually
+    enumerated, and the repos it observed) in a transaction of their own BEFORE the first
+    document transaction. They do not change searchable state, so they never bump the
+    generation; writing them first means a later per-document failure cannot leave
+    committed documents whose source or repo row is missing. Upsert only -- removals wait
+    for the run's final transaction, once the whole run is known to be complete."""
+    now = _now_iso()
+    with _guarded_transaction(conn):
+        writer.update_repos(conn, run.repos, complete=False, seen_at=now)
+        for plan in plans:
+            status = "ok" if enum_results[plan.source_root_id].error is None else "error"
+            writer.upsert_source_root(conn, plan.source_root_id, plan.kind, status, now)
+
+
+def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence[str] | None = None) -> RunResult:
+    lease.ensure_active(_writer_lock_path(config))
+
+    db_path = config.local.db_path
+    if not db_path.exists():
+        return RunResult(
+            outcome="deferred", reason_code="no_index", documents_written=0, documents_deleted=0,
+            ingest_errors=0, failed_sources=(), clean=False, index_generation=None, message=None,
+        )
+    try:
+        # reconcile never migrates a schema (only rebuild does) -- allow_older_for_rebuild
+        # stays False, so EITHER an older or a newer on-disk schema defers here.
+        conn = schema.open_writer(db_path)
+    except schema.SchemaMismatchError as exc:
+        return _deferred_schema_mismatch(db_path, exc)
+
+    started_at = _now_iso()
+    documents_written = 0
+    documents_deleted = 0
+    ingest_errors_count = 0
+    failed_sources: tuple[str, ...] = ()
+    try:
+        try:
+            run = plan_run(config)
+        except (DuplicateSourceRootIdError, RepoIdentityCollisionError) as exc:
+            conn.close()
+            return _failed_result("identity_collision", str(exc))
+
+        known_ids = {plan.source_root_id for plan in run.sources}
+        if sources is not None:
+            unknown = sorted(set(sources) - known_ids)
+            if unknown:
+                conn.close()
+                return _failed_result("config_error", f"unknown source_root_id(s) requested: {unknown}")
+            selected = [plan for plan in run.sources if plan.source_root_id in set(sources)]
+        else:
+            selected = list(run.sources)
+
+        normalizer = path_normalizer(run, config)
+
+        enum_results = {plan.source_root_id: enumerate_source(plan) for plan in selected}
+        failed_source_ids = [sid for sid, result in enum_results.items() if result.error is not None]
+        failed_sources = tuple(sorted({*failed_source_ids, *run.scan_root_errors}))
+        _record_observed_manifest(conn, run, selected, enum_results)
+
+        for plan in selected:
+            enum_result = enum_results[plan.source_root_id]
+            if enum_result.error is not None:
+                continue
+
+            stored = writer.stored_documents(conn, plan.source_root_id)
+            candidates, vanished = _select_reconcile_candidates(plan, enum_result.files, stored, run, config)
+
+            for f in candidates:
+                doc = ingest_document(run, plan, f, config)
+                if isinstance(doc, IngestedDocument) and plan.adapter.emits_path_hints and _unchanged_path_hint_doc(doc, stored.get(f.relative_path), normalizer):
+                    continue
+                kind = _apply_one_candidate(conn, doc, plan, normalizer)
+                if kind == "written":
+                    documents_written += 1
+                else:
+                    ingest_errors_count += 1
+
+            for relative_path in sorted(vanished):
+                _delete_one_document(conn, plan.source_root_id, relative_path)
+                documents_deleted += 1
+
+        incomplete = bool(failed_source_ids) or _run_incomplete(run)
+        clean = sources is None and not incomplete
+        # One definition on purpose: a source that is merely absent from this run's plan
+        # is only provably gone when every other source was enumerated, so any listing
+        # failure (not just discovery or repo errors) must keep removals off.
+        can_remove_vanished = clean
+
+        if can_remove_vanished:
+            planned_ids = {plan.source_root_id for plan in run.sources}
+            for stale_id in sorted(writer.stored_source_root_ids(conn) - planned_ids):
+                documents_deleted += _delete_one_vanished_source(conn, stale_id)
+
+        now = _now_iso()
+        with _guarded_transaction(conn):
+            if can_remove_vanished:
+                writer.update_repos(conn, run.repos, complete=True, seen_at=now)
+            if clean:
+                current_generation = conn.execute("SELECT index_generation FROM meta").fetchone()[0]
+                writer.set_meta(conn, "last_clean_generation", str(current_generation))
+            writer.set_meta(conn, "last_reconcile_started_at", started_at)
+            writer.set_meta(conn, "last_reconcile_completed_at", now)
+            status_value = "succeeded" if not incomplete and ingest_errors_count == 0 else (
+                "partial" if incomplete else "completed_with_errors"
+            )
+            writer.set_meta(conn, "last_reconcile_status", status_value)
+    except _TransactionFailed as exc:
+        result = _failed_result(
+            "transaction_failed", str(exc), documents_written=documents_written, documents_deleted=documents_deleted,
+            ingest_errors=ingest_errors_count, failed_sources=failed_sources, index_generation=_current_generation(conn),
+        )
+        conn.close()
+        return result
+    except Exception:
+        conn.close()
+        raise
+
+    new_generation = schema.read_meta(conn)["index_generation"]
+    _checkpoint_best_effort(conn)
+    conn.close()
+
+    if incomplete:
+        outcome: RunOutcome = "partial"
+    elif ingest_errors_count > 0:
+        outcome = "completed_with_errors"
+    else:
+        outcome = "succeeded"
+
+    return RunResult(
+        outcome=outcome, reason_code=None, documents_written=documents_written, documents_deleted=documents_deleted,
+        ingest_errors=ingest_errors_count, failed_sources=failed_sources, clean=clean,
+        index_generation=new_generation, message=None,
+    )
+
+
+def reconcile(config: AppConfig, *, sources: Sequence[str] | None = None, wait_seconds: float = 0.0) -> RunResult:
+    lock_path = _writer_lock_path(config)
+    try:
+        with WriterLock(lock_path, wait_seconds=wait_seconds) as lease:
+            return reconcile_locked(config, lease, sources=sources)
+    except WriterLockBusy:
+        return RunResult(
+            outcome="deferred", reason_code="lock_busy", documents_written=0, documents_deleted=0,
+            ingest_errors=0, failed_sources=(), clean=False, index_generation=None, message="writer lock busy",
+        )
+
+````
+
+
+- [ ] **Step 6：執行測試確認通過**
+
+<!-- run: {"expect": "pass", "contains": ["54 passed"], "key": null} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q -W error tests/store/test_sync_reconcile.py tests/store/test_sync_rebuild.py
+````
+
+Expected: `54 passed`（28 個 reconcile + Task 7 的 26 個 rebuild 測試仍通過）。
+
+- [ ] **Step 7：Commit**
+
+<!-- exec -->
+````bash
+git add src/agent_context/store/sync.py tests/store/test_sync_reconcile.py
+git commit -q -m "Add reconcile" -m "reconcile_locked/reconcile implement spec 6.5-6.6: per-document transactions that each bump the index generation, the emits_path_hints recompute gate, isolated per-source failures reported as partial, and whole-source removal gated by can_remove_vanished."
+````
+
+<!-- verify-task: 8 -->
+
+
+---
 
 ### Task 9：`index --paths`
+
+**Files：**
+- Modify: `src/agent_context/store/sync.py`
+- Modify: `src/agent_context/store/schema.py`（`open_reader` 先以 immutable 連線確認主檔身分，再以一般唯讀連線讀 `schema_version` 與 journal mode，並新增 `JournalModeError`）
+- Test: `tests/store/test_sync_index_paths.py`
+
+**Interfaces：**
+
+- Consumes：Task 8 的 `_TransactionFailed`、`_apply_one_candidate`、`_delete_one_document`、`_unchanged_path_hint_doc`、`_record_observed_manifest`、`_deferred_result`、`_deferred_schema_mismatch`；Part A 的 `ownership.slug.canonical_path(path, strict=...)`、`pipeline.enumerate_source`、`schema.open_reader`（preflight）。
+- Produces：兩層進入點，共用同一個處理核心。
+  - raw path 層（hook 與手動 CLI）：`index_paths_locked(config, lease, paths, *, cwd)`、`index_paths(config, paths, *, cwd, wait_seconds=0.0)`；內部的 `_resolve_target_path(path, cwd)`、`_claim_raw_paths`。
+  - identity 層（Plan 2b 處理已認領的 marker）：`index_identities_locked(config, lease, identities)`、`index_identities(config, identities, *, wait_seconds=0.0)`，`identities` 是 `Sequence[tuple[str, str]]`（`(source_root_id, relative_path)`）；內部的 `_claim_identities`。本計畫**不**新增對應的 CLI 子命令，Plan 2b 在程式內呼叫。
+  - 共用：`_index_claim_locked`（處理核心）、`_preflight_existing_index`、`_index_with_preflight`；填寫 Task 7 新增的 `RunResult.processed`（兩個進入點都會填，結果分類見設計摘要與差異第 3 點）。
+  - `schema.JournalModeError`（`RuntimeError` 的子類別；`open_reader` 在版本相符但 journal 不是 WAL 時 raise）。`schema.open_reader` 的兩階段開檔（差異第 6 點）。
+
+**Interfaces（骨架原文）：**
 
 ```python
 def index_paths_locked(config: AppConfig, lease: WriterLease, paths: Sequence[Path], *, cwd: Path) -> RunResult
 def index_paths(config: AppConfig, paths: Sequence[Path], *, cwd: Path, wait_seconds: float = 0.0) -> RunResult
 ```
 
-wrapper 先做唯讀 preflight（spec 6.2）：DB 不存在 → deferred／`no_index`、schema 不符 → deferred／`schema_mismatch`，兩者都**不嘗試取得 writer lock**；preflight 通過才取 lock。相對路徑依 `cwd` 解析（不使用 process cwd）。存在的路徑以 strict canonical 定位；不存在的路徑往上找最近一個仍存在、可 strict canonical 的祖先，再接回缺少的路徑段，之後才做 containment 與 glob 判定；任何一步無法驗證 → fail closed（不寫入、該路徑記為未處理，整體仍 exit 0）。來源對應：static root 或 DB `repos` 表中 ok repo 的主要 checkout（由 `scan_root_paths` 與 `main_checkout_relative` 還原）；必須位於 root 內，且相對路徑符合該 kind 的 include 且不符合 exclude（segment-aware）。不屬於任何來源 → succeeded、0 寫入。lock busy（wrapper）→ deferred／`lock_busy`。測試涵蓋：整個父目錄已刪除的路徑、symlink 祖先、root 外路徑、exclude 命中、preflight 不取鎖（以 subprocess 持鎖仍得到 no_index／schema_mismatch 而非 lock_busy）。檔案不存在且所屬 root 可正常列舉 → 刪除；root 不可列舉 → 不刪。
+wrapper 先做唯讀 preflight（spec 6.2）：DB 不存在 → deferred／`no_index`、schema 不符 → deferred／`schema_mismatch`，兩者都**不嘗試取得 writer lock**；preflight 通過才取 lock。相對路徑依 `cwd` 解析（不使用 process cwd）。存在的路徑以 strict canonical 定位；不存在的路徑往上找最近一個仍存在、可 strict canonical 的祖先，再接回缺少的路徑段，之後才做 containment 與 glob 判定；任何一步無法驗證 → fail closed（不寫入、該路徑記為未處理，整體仍 exit 0）。來源對應：依本次 `plan_run` 的 `run.sources` 判定（包含 static root 與本次 discovery 到的 repo source），不從 DB 的 `repos` 表還原。一個路徑可能同時屬於多個 `SourcePlan`（例如兩個 static root 指向同一路徑或互相巢狀，或 static root 與 discovered repo 重疊）；document identity 是 `(source_root_id, relative_path)`（spec 5.1），所以必須處理**所有**符合條件的 `SourcePlan`，各自更新或刪除自己的 document，不得任選一個。符合條件：位於該 source 的 root 內，且相對路徑符合該 kind 的 include、不符合 exclude（segment-aware）。所屬 source 有 `planned_error` 或列舉錯誤 → 該 source 的這個路徑 fail closed（不寫入、不刪除，留給 reconcile），其他符合的 source 照常處理。
+
+`index --paths` 的 meta 規則（spec 5.7）：不更新 `meta.last_reconcile_*`，也永遠不更新 `last_clean_generation`。不屬於任何來源 → succeeded、0 寫入。lock busy（wrapper）→ deferred／`lock_busy`。測試涵蓋：整個父目錄已刪除的路徑、symlink 祖先、root 外路徑、exclude 命中、同一路徑命中多個 source（兩個 static root 指向同一路徑、巢狀 root、static root 與 repo 重疊，各自的 document 都要更新或刪除）、preflight 不取鎖（以 subprocess 持鎖仍得到 no_index／schema_mismatch 而非 lock_busy）。檔案不存在且所屬 root 可正常列舉 → 刪除；root 不可列舉 → 不刪。
+
+
+**設計摘要（實作以此為準）：**
+
+- **兩層契約（Round 4 審查結論，spec 6.2 第 2 步與 6.6）。** Round 3 把「root 外的 raw path 一律回 `partial`、exit 1」，混淆了兩件事：還沒建立 marker 的輸入，與已經認領的 marker identity。審查者實測：一個 static root 與一個 discovered repo 都涵蓋同一個檔案，正常 rebuild 之後破壞 repo 的 HEAD，repo 的 plan 變成 `planned_error` 且 `root_path=None`；同一路徑仍由 static root 處理，`index_paths` 回 `succeeded`、`processed` 只有 static 的 identity、`failed_sources` 為空。如果 repo 的 marker 在破壞前就已被認領，這次執行回報 `succeeded` 等於替 repo 的 marker 重設了 incremental failure。兩層各自的規則：
+  - **raw path 層（`index_paths`，hook 與手動 CLI）**：輸入是還沒有 marker 的原始路徑。spec 6.2 第 2 步規定，路徑不在 root 內、不符合白名單、或前置驗證無法解析時，hook 在建立 marker 之前就直接 exit 0；所以這一層同樣把它們當作 no-op：outcome `succeeded`、不列入 `processed`、CLI exit 0（恢復骨架原本的契約，取代 Round 3 的 `partial`）。只有「能對應到本次 plan 某個 source 的 identity」的路徑才成為處理目標，也就是這一層的 claimed 集合。
+  - **identity 層（`index_identities`，Plan 2b 使用）**：輸入是呼叫端已經認領的 `(source_root_id, relative_path)`，claimed 集合由呼叫端決定。`partial` 若且唯若 `claimed − processed` 不為空：source 不在目前 plan、帶有 `planned_error`、`root_path` 為 `None`、或列舉失敗，該 identity 都不列入 `processed`；即使同一個實體路徑已經由另一個重疊的 source 成功處理，未完成的 claimed identity 仍然讓結果成為 `partial`，造成未處理的 `source_root_id` 記在 `failed_sources`。全部 claimed 都已處理就是 `succeeded`；DB 交易失敗是 `failed` 且 `processed` 為空。
+  - **共用同一個處理核心 `_index_claim_locked`**：兩層只負責把輸入換成 claimed 集合（`_claim_raw_paths`、`_claim_identities`），列舉、寫入、刪除、manifest、交易失敗映射、`processed` 與 outcome 的判定都在核心裡，沒有第二份判定邏輯。
+- 公開 wrapper 先做唯讀 preflight（`_preflight_existing_index`）：DB 不存在 → `deferred`／`no_index`；`schema.open_reader` 遇到 `SchemaMismatchError` 或 `JournalModeError` → `deferred`／`schema_mismatch`（版本無法讀取或不是 WAL 時，`message` 依 Task 7 差異第 9 點寫出檔案絕對路徑與人工移除指示）。兩者**都在建立 `WriterLock` 之前**回傳（鎖檔甚至不會被建立）。通過後才取鎖；`WriterLockBusy` → `deferred`／`lock_busy`。取鎖之後 DB 仍可能被別的程序換掉，所以 `*_locked` 核心開啟 DB 時同樣把「檔案消失」與 `SchemaMismatchError` 轉成 `deferred`（`no_index`／`schema_mismatch`），不是往外拋。`*_locked` 本身只在取得 lease 之後才會被呼叫，lease 檢查不通過依然直接 raise。
+- `_resolve_target_path`：相對路徑以呼叫端的 `cwd` 解析；存在的路徑以 `canonical_path(strict=True)` 定位；不存在的路徑往上找最近仍存在的祖先，嚴格 canonical 後接回缺少的路徑段；每一步都無法驗證（直到檔案系統根目錄都不存在、或祖先無法 canonical）→ 回傳 `None`，該路徑不產生任何 claimed identity（raw path 層的 no-op）。
+- raw path 層的來源對應依本次 `plan_run` 的 `run.sources`，**不是第一個符合就停**：對每個 `root_path` 不為 `None` 且路徑位於其 canonical root 內的 `SourcePlan` 各自認領一個 identity（兩個 static root 指向同一路徑、巢狀 root、static root 與 discovered repo 重疊，各自更新或刪除自己的 document）。有 `planned_error`（且 `root_path` 不為 `None`）→ 該 identity 已認領但無法處理，所屬 source 列入 `failed_sources`，結果為 `partial`，其餘符合的 source 照常。實際管線產生的 `planned_error` 計畫（git_error／ambiguous repo、scan root 錯誤）沒有 `root_path`，路徑對應不到它們，所以在 raw path 層是 no-op；真正帶 `root_path` 的 `planned_error` 以測試中替換 `plan_run` 結果的方式涵蓋。
+- identity 層的 claimed 集合直接來自輸入（重複的 identity 只算一次）。核心以 `relative_path` 查 adapter 的列舉結果，不需要實際組出絕對路徑；`root_path` 在這一層只用來判斷「這個 source 能不能由目前的 plan 還原」（`None` 代表不能）。
+- **依 document identity 去重。** 每個路徑解析成 canonical 之後對應到 `(source_root_id, relative_path)`，以這個 identity 為 key 收集目標；同一路徑重複輸入、或以 symlink 拼法與實際路徑各輸入一次，每個 identity 都只處理一次（只寫一份、只遞增一次 generation，刪除也只計一次）。兩個不同的 source 命中同一個實體檔案是不同的 identity，仍各自處理。
+- include／exclude 不在 sync 層重做一份：對每個目標 source 以 `enumerate_source` 取得**該 adapter 認定**的檔案清單（同一 invocation 內以 `source_root_id` 快取，多個目標不重複列舉），再用相對路徑查表。找得到 → ingest 並套用（`emits_path_hints` 沿用 Task 8 的 gate）；找不到且 DB 有該列 → 刪除；列舉出錯 → fail closed、不寫不刪。找不到、DB 也沒有該列時分兩種：raw path 在磁碟上存在（exclude 命中、include 不符，或不是一般檔案）→ 白名單外，沒有 document identity，不列入 `processed`（spec 6.2 第 2 步）；磁碟上不存在（已刪除的檔案或目錄）→ 沒有事可做，列入 `processed`。identity 層沒有「白名單外」的概念：已認領的 marker 必須能被關閉，所以同樣的狀態一律視為已處理。
+- 先收集所有目標、對命中的 source 列舉，再以 Task 8 的 `_record_observed_manifest` 在**第一份文件的 transaction 之前**，用一個獨立交易對**實際列舉過**的 source `upsert_source_root`（列舉失敗記為 `error`，沒列舉就不寫），並 `update_repos(complete=False)` upsert 本次觀察到的 repo；完全沒有可列舉的目標時不寫任何東西。不更新 `meta.last_reconcile_*`，永遠不更新 `last_clean_generation`，`clean` 恆為假。每份文件的 transaction 與 Task 8 相同（逐筆 bump generation），任何交易失敗都映射成 `failed`／`transaction_failed`，並回報已 commit 的計數與 DB 當下的 `index_generation`。
+- **結果分類只依 claimed identity 判定（spec 6.6 incremental 的契約）。** 「已處理」＝這次確定完成、可以放心清掉 marker：內容未變而不寫入（`emits_path_hints` gate 判定相同，或沒有事可做）、刪除、寫入成功、寫入 `ingest_errors` 都算。所有 claimed 都已處理 → `succeeded`（單一文件的 ingest error 照實計入 `ingest_errors`，但 outcome 不是 `completed_with_errors`）。有任何 claimed 沒有處理 → `partial`：所屬 source 列舉失敗、帶 `planned_error`、`root_path` 為 `None`、或不在目前 plan（這些 source 列入 `failed_sources`）；`message` 說明有幾個 claimed 文件未處理。DB 交易失敗 → `failed`／`transaction_failed`，`processed` 為空 tuple（本次認領的 marker 全部放回，重跑是安全的），計數仍如實回報已 commit 的部分。
+- **`processed` 欄位**：依 identity 排序、不重複的 `(source_root_id, relative_path)`，只列確定處理完成的 identity。兩個 source 命中同一路徑時各自獨立判定：一個成功、一個列舉失敗時，只有成功的 identity 在 `processed`，失敗的 source 在 `failed_sources`。與 claimed 無關的全域 `discovery_complete`／`ownership_complete` 不完整（沒有被任何目標引用的壞 scan root、slug index 錯誤）屬於 reconcile 的責任，不影響 outcome，也不列入 `failed_sources`；被指定的文件仍照常處理（ownership 不完整時依 Plan 1 規則降為 unknown／manual-only，fingerprint 已包含拓撲錯誤，修好之後會自動重新 ingest）。
+- 效能：目前每次呼叫都對命中的 source 做一次完整 `enumerate_source`。依前置文件第 5 項，量測之前不做任何最佳化；是否需要 invocation-local 快取待 Task 11 的量測後由 owner 決定。
+
+**與骨架的差異：**
+
+1. **「檔案不存在且所屬 root 可正常列舉 → 刪除；root 不可列舉 → 不刪」以「這次對該 source 的 `enumerate_source` 是否成功」判定。** 骨架另有「`planned_error` 或列舉錯誤」兩種寫法，兩者在實作中分別對應 `plan.planned_error`（列舉前就知道的錯誤）與 `enumerate_source(...).error`（列舉時發生的錯誤）。沒有另外的檔案系統存在性檢查來決定刪除，因為 adapter 的列舉結果同時已經反映 include／exclude 與檔案是否存在。
+2. **include／exclude 判定交給 adapter 的列舉結果，而不是 sync 層另寫 glob 比對。** 結果與骨架描述的「位於 root 內、符合 include、不符合 exclude（segment-aware）」一致，且避免兩份 glob 規則漂移。唯一用到檔案系統存在性的地方是 raw path 的「白名單外」判定（見設計摘要），它只決定要不要把 identity 列入 `processed`，不影響寫入與刪除。
+3. **結果分類改為兩層契約，取代骨架中的三句話、Round 2 與 Round 3 的做法（審查結論）。** 骨架寫「任何一步無法驗證 → fail closed（……整體仍 exit 0）」與「不屬於任何來源 → succeeded、0 寫入」；Round 2 為了避免全域不完整被當成成功，讓 `index_paths` 在 `discovery_complete`／`ownership_complete` 為假時回報 `partial`；Round 3 依 spec 6.6 新增的 incremental `partial` 列，把「路徑無法解析、不屬於任何 source」也改成 `partial`。Round 4 的審查結論指出 Round 3 混淆了還沒建立 marker 的輸入與已認領的 marker identity：
+   - **raw path 層回到骨架原本的契約**（依 spec 6.2 第 2 步：路徑在 root 外、不符合白名單、或前置驗證無法解析時，hook 在建立 marker 之前就以 exit 0 結束）：這些路徑是 no-op，`succeeded`、不列入 `processed`、CLI exit 0。Round 3 對應的測試（root 外路徑、git_error repo 底下的路徑、無法解析的路徑）已改回新契約，並把 exclude 命中與 include 不符分開驗證；既有的 raw path 契約測試（新增／修改／刪除、父目錄不存在、symlink 祖先、同一路徑命中多個 source、`planned_error`、列舉失敗、path-hint 未變、ingest error、交易失敗、重複路徑去重）不變。
+   - **identity 層承接 spec 6.6 的 incremental `partial` 契約**：source 不在目前 plan、帶有 `planned_error`、`root_path` 為 `None`、列舉失敗的 claimed identity，都不列入 `processed` 並讓結果成為 `partial`（`claimed − processed` 不為空），即使同一個實體路徑已由另一個重疊的 source 處理成功。
+   - 與目標無關的全域不完整不影響 outcome（推翻 Round 2 第 4 點中對 `index_paths` 的部分，reconcile 維持 `partial`）；單一文件的 ingest error 不是 `completed_with_errors`（已寫入 `ingest_errors` 就算處理完成）。
+4. **`processed` 只是執行結果的一部分；marker 的認領、刪除與放回屬於 Plan 2b。** sync 層只負責誠實列出已處理的 identity，並在 `failed` 時回傳空 tuple；Plan 2b 以 `index_identities` 傳入它認領的 identity，對照 `processed` 處理 marker，沒有列出的一律保留。本計畫沒有為 identity 層新增 CLI 子命令。
+5. **`*_locked` 核心開啟 DB 失敗時回報 `deferred`，不再 raise。** 骨架與先前版本寫「違反前提時 `open_writer` 的例外往外拋」。wrapper 的 preflight 與取鎖之間，DB 可能被別的程序換掉（取鎖之前它不受保護），Plan 2b 又會直接呼叫 `*_locked`，所以把「檔案已消失」與 `SchemaMismatchError` 轉成 `deferred`（`no_index`／`schema_mismatch`）。lease 檢查仍是直接 raise。
+6. **修改 Part A 檔案 `schema.py` 的 `open_reader`。** 原本先檢查 journal mode，再讀版本：任意非 SQLite 的檔案在 `PRAGMA journal_mode` 就拋 `sqlite3.DatabaseError`；空檔與沒有 meta 表的外來 SQLite（journal 為 DELETE）則拋 `RuntimeError`，讓 `index --paths` 在 preflight 就崩潰。改成先讀 `schema_version`（Task 7 已讓 `_read_schema_version` 把 `DatabaseError` 當作無法讀取），版本不符或無法讀取一律 `SchemaMismatchError`；版本相符才檢查 journal mode，不是 WAL 時 raise `JournalModeError`（仍是 `RuntimeError` 的子類別，Part A 既有的 `test_open_reader_verifies_wal_journal_mode` 不用改）。選擇「先讀版本」而不是「把 journal 不符一律當作 schema_mismatch」：前者保留 Part A 對「我們的 DB 卻不是 WAL」的獨立例外，也讓外來檔案先被認出是外來的；兩個步驟都只是讀取，reader 不改寫 DB。preflight 同時接住兩種例外。
+
+   **第二個修正：外來的 WAL 模式 SQLite 不得留下 sidecar（Round 5 審查結論）。** 審查者在 `8f5a44d` 實測：沒有 `meta` 表的外來 WAL 模式 SQLite（建立端關閉後目錄裡只有 8192 bytes 的 `index.db`）經過 `open_reader` 會正確拋出 `SchemaMismatchError`，目錄卻多出 `index.db-shm`（32768 bytes）與 `index.db-wal`（0 bytes）；`index_paths` 與 `index_identities` 的 preflight 走同一條路徑，回傳 `deferred`／`schema_mismatch` 之後一樣留下這兩個檔案。依 SQLite 官方文件（<https://www.sqlite.org/wal.html>），唯讀的 WAL 連線在目錄可寫時仍會建立 `-shm`／`-wal`；只有 `immutable=1` 不會（<https://www.sqlite.org/uri.html>）。這違反 `open_reader` 唯讀與 preflight 不改動檔案的契約。但 immutable 不能用在一般 reader：它會忽略 WAL，審查者實測，對有效的 DB 做未 checkpoint 的 WAL 更新後，immutable 讀到的是主檔的舊 `schema_version`，只有 `mode=ro` 才讀得到 WAL 裡的新值。所以 `open_reader` 改成兩階段：
+   1. **身分檢查（immutable）。** 以 `mode=ro&immutable=1` 開一個連線，只確認主檔的 `meta.schema_version` 能否讀成整數（沿用 `_read_schema_version` 的規則，任何 `sqlite3.DatabaseError` 也算讀不出來）。讀不出來就關閉連線並 raise `SchemaMismatchError(found=None)`，這條路徑從頭到尾不以一般模式開啟，外來檔案不會多出任何檔案。這一步只比對「是不是我們的資料庫」，不比對版本值，所以主檔版本較舊、WAL 裡已經重建為新版的 DB 仍會進入第二階段。
+   2. **正式讀取（`mode=ro`）。** 身分成立後關閉 immutable 連線，改以一般的 `mode=ro` 開啟，重新讀取 `schema_version` 與 journal mode，套用上面的規則（版本不符 → `SchemaMismatchError`，較新者由呼叫端判定為 `schema_newer`；不是 WAL → `JournalModeError`），並回傳這條一般連線，讓呼叫端讀得到尚未 checkpoint 的 WAL。immutable 連線永遠不會被回傳。
+
+   取捨：身分只看主檔，所以一個資料全在 WAL、主檔還沒有 `meta` 的資料庫會被判成外來檔案；從 `create_temp_database`／`publish_temp_database` 的流程判斷，我們的寫入端不會產生這種狀態（首次建置先 checkpoint，且 WAL 檔還在就拒絕發布），這是依程式碼的推論，沒有另外的測試。另外，immutable 連線讀取時不持有任何鎖；推測若同一時間有 checkpoint 正在改寫主檔，可能讀到不一致的頁面而被誤判為讀不出來，後果是 preflight 多回報一次 `deferred`／`schema_mismatch`，下一次執行會恢復，這個情境沒有實測。writer 端已逐一檢查（`open_writer`、rebuild 讀版用的 `open_writer(..., allow_older_for_rebuild=True)`、reconcile 與 `*_locked` 核心）：它們都是讀寫連線，在外來 WAL 檔上讀完版本後關閉，SQLite 會移除自己建立的 `-wal`／`-shm`、主檔位元組不變，所以不需要改動，測試只新增 `foreign_wal_sqlite_without_meta` 這個檔案種類固定。
+
+- [ ] **Step 1：寫 `tests/store/test_sync_index_paths.py`（新檔案，完整內容）**
+
+涵蓋骨架點名的全部情境與兩層契約。
+
+**raw path 層（`index_paths`）：** preflight 的 `no_index`／`schema_mismatch` 且不建立鎖檔；**以 subprocess 持鎖時 preflight 仍得到 `no_index`（不是 `lock_busy`）**；DB 存在時 subprocess 持鎖 → `lock_busy`；新增／修改／刪除單一路徑且 `last_reconcile_*`、`last_clean_generation` 不變；整個父目錄已刪除的路徑（不崩潰，沒有東西可更新，仍算已處理）；經 symlink 祖先定位；root 外路徑是 no-op（`succeeded`、不在 `processed`、generation 不變，spec 6.2 第 2 步）；exclude 命中與 include 不符都是白名單外的 no-op，已索引文件因設定新增 exclude 而成為 stale row 時則刪除並列入 `processed`；同一路徑命中多個 source 的三種設定（兩個 static root 指向同一路徑、巢狀 root、static root 與 repo 重疊）；git_error repo 底下的路徑（plan 沒有 `root_path`）與無法解析的路徑（`canonical_path(strict=True)` 失敗）都是 no-op，同一次呼叫的其他路徑照常處理；static root 與 repo 重疊、repo 被破壞後，raw path 由 static root 處理（`succeeded`、`processed` 只有 static 的 identity）；帶 `root_path` 的 `planned_error` 與目標 source 列舉失敗時 `partial`、既有文件保留；兩個重疊 source 一個列舉失敗時依 identity 分開；內容未變的 path-hint 文件不寫入但列在 `processed`；已索引文件改成 invalid UTF-8 後 `succeeded`、`ingest_errors=1`、該 identity 在 `processed`；新 repo（新 source）加上第二份文件失敗時 manifest 已寫入、計數與 generation 和 DB 一致；manifest 交易（`update_repos`、`upsert_source_root`）注入失敗都回報 `failed`／`transaction_failed`；部分文件已 commit 之後交易失敗時 `failed` 且 `processed` 為空；沒有 source 引用的壞 scan root 與 slug index 錯誤都不影響結果；`schema_version` 不是數字時 preflight 回報 `deferred`／`schema_mismatch`；同一路徑重複輸入、以 symlink 拼法與實際路徑各輸入一次、已消失的路徑重複輸入，都只處理一次；偽造 lease 不寫 DB。
+
+**identity 層（`index_identities`）：** static root 與 repo 重疊，先正常 rebuild，再破壞 repo 的 HEAD 並修改檔案，傳入兩個 identity：static 的在 `processed`、repo 的不在、`partial`、`failed_sources` 含 repo 的 `source_root_id`、repo 的既有文件保留；no-op、刪除、寫入、`ingest_errors` 都列入 `processed` 且 `succeeded`；白名單外但存在的檔案在 identity 層仍算已處理；重複 identity 只處理一次；空輸入 `succeeded` 不寫入；source 不在目前 plan、source 列舉失敗、plan 帶 `planned_error` 或 `root_path` 為 `None`（參數化）都是 `partial` 且該 identity 不在 `processed`；部分文件已 commit 後交易失敗時 `failed` 且 `processed` 為空；no_index 時不取鎖就 `deferred`、持鎖時 `lock_busy`、偽造 lease 不寫 DB。
+
+**無法讀取或不屬於我們的 DB（兩個進入點）：** 任意 bytes、空檔、沒有 meta 表的外來 SQLite（journal 為 DELETE 與 WAL 各一）四種情況乘上 `index_paths`／`index_identities`，都回報受控的 `deferred`／`schema_mismatch`、`message` 含 DB 的絕對路徑與「手動移除再 rebuild」的指示、檔案位元組（含 `-wal`／`-shm`／`-journal` 是否存在）不變、不建立鎖檔；版本相符但 journal 不是 WAL 同樣處理；`*_locked` 核心在 preflight 之後才發現 DB 不可用時，回報 `deferred` 而不是 raise。
+
+**`open_reader` 本身（兩階段開檔）：** 四種外來檔案各自 raise `SchemaMismatchError(found=None)`，且 `index.db*` 的檔案集合與每個檔案的位元組不變（外來 WAL 檔的 fixture 在建立端關閉後確認沒有 sidecar）；有效 DB 的主檔 `index_generation` 是舊值、未 checkpoint 的 WAL 裡是新值（writer 連線保持開啟，且關閉自動 checkpoint）時，回傳的 reader 讀到新值，證明它不是 immutable 連線；同樣的情境把 `schema_version` 在 WAL 裡改成 `SCHEMA_VERSION + 1`，`open_reader` 以 WAL 的值判定為版本不符（`found == SCHEMA_VERSION + 1`），而不是用主檔的值放行。後兩個測試在兩階段修正之前就會通過（Part A 的 `open_reader` 本來就是一般 `mode=ro`），它們的作用是擋住「把整個 reader 改成 immutable」這種修法，有效性由 Task 10 的 M7 證明。
+
+<!-- write: tests/store/test_sync_index_paths.py -->
+````python
+import dataclasses
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from agent_context.config.models import (
+    AppConfig,
+    DiscoveredSource,
+    LocalConfig,
+    Overrides,
+    ScanRoot,
+    SourceKindPolicy,
+    SourceRoot,
+    WakeSettings,
+)
+from agent_context.metadata.enums import Authority, RetrievalPolicy, Scope
+from agent_context.pipeline import EnumerationResult
+from agent_context.store import schema, sync
+from agent_context.store.dump import canonical_dump
+from agent_context.store.lock import InvalidLease, WriterLease, WriterLock
+
+
+def _approved_policy():
+    return SourceKindPolicy(
+        source_kind="approved_memory", authority_ceiling=Authority.APPROVED, default_authority=Authority.APPROVED,
+        default_scope=Scope.GLOBAL, default_policy=RetrievalPolicy.AUTO_BODY,
+        include_globs=("*.md",), exclude_globs=("drafts/**",), status_map={}, max_file_bytes=1_000_000, chunked=False,
+    )
+
+
+def _superpowers_policy():
+    return SourceKindPolicy(
+        source_kind="superpowers_docs", authority_ceiling=Authority.ARTIFACT, default_authority=Authority.ARTIFACT,
+        default_scope=Scope.PROJECT, default_policy=RetrievalPolicy.MANUAL_ONLY,
+        include_globs=("docs/superpowers/plans/*.md", "docs/superpowers/specs/*.md"), exclude_globs=(),
+        status_map={}, max_file_bytes=1_000_000, chunked=False,
+    )
+
+
+def _codex_policy():
+    return SourceKindPolicy(
+        source_kind="codex_rollout_summaries", authority_ceiling=Authority.ARTIFACT, default_authority=Authority.ARTIFACT,
+        default_scope=Scope.PROJECT, default_policy=RetrievalPolicy.MANUAL_ONLY,
+        include_globs=("*.md",), exclude_globs=(), status_map={}, max_file_bytes=1_000_000, chunked=False,
+    )
+
+
+def _config(tmp_path, roots=(), scan_roots=(), discovered_sources=(), policy_overrides=None):
+    policies = {
+        "approved_memory": _approved_policy(), "superpowers_docs": _superpowers_policy(),
+        "codex_rollout_summaries": _codex_policy(),
+    }
+    policies.update(policy_overrides or {})
+    local = LocalConfig(
+        roots=tuple(roots), scan_roots=tuple(scan_roots), discovered_sources=tuple(discovered_sources), wake=WakeSettings(),
+        state_dir=tmp_path / "state", db_path=tmp_path / "state" / "index.db",
+    )
+    return AppConfig(policies=policies, overrides=Overrides(documents={}, claude_slug_aliases={}), local=local)
+
+
+def _one_root_config(tmp_path, *, source_root_id="approved-memory", root_dir="approved"):
+    root = SourceRoot(source_root_id=source_root_id, kind="approved_memory", path=tmp_path / root_dir, canonical=True, required=True)
+    return _config(tmp_path, roots=[root])
+
+
+def _write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+def _dump_documents(db_path: Path) -> list[dict]:
+    conn = schema.open_reader(db_path)
+    try:
+        return canonical_dump(conn)["documents"]
+    finally:
+        conn.close()
+
+
+def _meta(db_path: Path) -> dict:
+    conn = schema.open_reader(db_path)
+    try:
+        return dict(schema.read_meta(conn))
+    finally:
+        conn.close()
+
+
+def test_index_paths_defers_without_lock_when_no_index(tmp_path):
+    config = _one_root_config(tmp_path)
+    lock_path = config.local.state_dir / "writer.lock"
+
+    result = sync.index_paths(config, [tmp_path / "approved" / "a.md"], cwd=tmp_path)
+
+    assert result.outcome == "deferred"
+    assert result.reason_code == "no_index"
+    # The read-only preflight never even calls WriterLock -- the lock file is never
+    # created by a deferred-before-locking call (spec 6.2 point 4).
+    assert not lock_path.exists()
+
+
+def test_index_paths_defers_without_lock_when_schema_mismatch(tmp_path):
+    config = _one_root_config(tmp_path)
+    config.local.db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(config.local.db_path), isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    schema.create_schema(conn)
+    conn.execute("UPDATE meta SET schema_version = 0")
+    conn.close()
+    lock_path = config.local.state_dir / "writer.lock"
+
+    result = sync.index_paths(config, [tmp_path / "approved" / "a.md"], cwd=tmp_path)
+
+    assert result.outcome == "deferred"
+    assert result.reason_code == "schema_mismatch"
+    assert not lock_path.exists()
+
+
+def test_index_paths_defers_when_the_stored_schema_version_is_not_a_number(tmp_path):
+    config = _one_root_config(tmp_path)
+    config.local.db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(config.local.db_path), isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    schema.create_schema(conn)
+    conn.execute("UPDATE meta SET schema_version = 'abc'")
+    conn.close()
+
+    result = sync.index_paths(config, [tmp_path / "approved" / "a.md"], cwd=tmp_path)
+
+    assert result.outcome == "deferred"
+    assert result.reason_code == "schema_mismatch"
+
+
+_UNUSABLE_INDEX_KINDS = ["arbitrary_bytes", "empty_file", "foreign_sqlite_without_meta", "foreign_wal_sqlite_without_meta"]
+
+
+def _make_unusable_index(db_path: Path, kind: str) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "arbitrary_bytes":
+        db_path.write_bytes(b"this is not an sqlite database\n" * 16)
+    elif kind == "empty_file":
+        db_path.write_bytes(b"")
+    else:
+        journal_mode = "WAL" if kind == "foreign_wal_sqlite_without_meta" else "DELETE"
+        conn = sqlite3.connect(str(db_path), isolation_level=None)
+        conn.execute(f"PRAGMA journal_mode={journal_mode}")
+        conn.execute("CREATE TABLE notes (body TEXT)")
+        conn.execute("INSERT INTO notes VALUES ('data that belongs to someone else')")
+        conn.close()
+        # Closing the last connection of a WAL database removes -wal/-shm; a foreign file
+        # at rest has no sidecars, so any sidecar a later test sees was created by the code under test.
+        assert [p.name for p in db_path.parent.glob(db_path.name + "*")] == [db_path.name]
+
+
+def _index_files(db_path: Path) -> dict[str, bytes]:
+    """Every byte of the index and of its -wal/-shm/-journal companions, so that a reader
+    which merely opened the file (and thereby created or rewrote anything) shows up."""
+    return {p.name: p.read_bytes() for p in sorted(db_path.parent.glob(db_path.name + "*"))}
+
+
+def _assert_names_the_file_and_the_manual_removal(message, db_path: Path) -> None:
+    assert message is not None
+    assert str(db_path) in message
+    assert "remove" in message
+    assert "rebuild" in message
+
+
+def _incremental_call(entry: str, config, tmp_path):
+    if entry == "index_paths":
+        return sync.index_paths(config, [tmp_path / "approved" / "a.md"], cwd=tmp_path)
+    return sync.index_identities(config, [("approved-memory", "a.md")])
+
+
+@pytest.mark.parametrize("entry", ["index_paths", "index_identities"])
+@pytest.mark.parametrize("kind", _UNUSABLE_INDEX_KINDS)
+def test_incremental_run_defers_an_unusable_index_file_as_schema_mismatch_and_leaves_it_untouched(tmp_path, kind, entry):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    _make_unusable_index(config.local.db_path, kind)
+    before = _index_files(config.local.db_path)
+
+    result = _incremental_call(entry, config, tmp_path)
+
+    assert result.outcome == "deferred"
+    assert result.reason_code == "schema_mismatch"
+    _assert_names_the_file_and_the_manual_removal(result.message, config.local.db_path)
+    assert _index_files(config.local.db_path) == before
+    assert not (config.local.state_dir / "writer.lock").exists()
+
+
+@pytest.mark.parametrize("entry", ["index_paths", "index_identities"])
+def test_incremental_run_defers_a_non_wal_index_that_carries_our_schema_version(tmp_path, entry):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    config.local.db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(config.local.db_path), isolation_level=None)
+    conn.execute("PRAGMA journal_mode=DELETE")
+    schema.create_schema(conn)
+    conn.close()
+    before = _index_files(config.local.db_path)
+
+    result = _incremental_call(entry, config, tmp_path)
+
+    assert result.outcome == "deferred"
+    assert result.reason_code == "schema_mismatch"
+    _assert_names_the_file_and_the_manual_removal(result.message, config.local.db_path)
+    assert _index_files(config.local.db_path) == before
+
+
+@pytest.mark.parametrize("kind", _UNUSABLE_INDEX_KINDS)
+def test_incremental_locked_entry_points_defer_instead_of_raising_when_the_index_became_unusable(tmp_path, kind):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    _make_unusable_index(config.local.db_path, kind)
+    before = _index_files(config.local.db_path)
+
+    # The wrapper's preflight ran earlier; the file may have been swapped before the lock.
+    with WriterLock(config.local.state_dir / "writer.lock") as lease:
+        by_path = sync.index_paths_locked(config, lease, [tmp_path / "approved" / "a.md"], cwd=tmp_path)
+        by_identity = sync.index_identities_locked(config, lease, [("approved-memory", "a.md")])
+
+    for result in (by_path, by_identity):
+        assert result.outcome == "deferred"
+        assert result.reason_code == "schema_mismatch"
+        _assert_names_the_file_and_the_manual_removal(result.message, config.local.db_path)
+    assert _index_files(config.local.db_path) == before
+
+
+@pytest.mark.parametrize("kind", _UNUSABLE_INDEX_KINDS)
+def test_open_reader_rejects_a_foreign_file_without_creating_or_changing_anything(tmp_path, kind):
+    db_path = tmp_path / "state" / "index.db"
+    _make_unusable_index(db_path, kind)
+    before = _index_files(db_path)
+
+    with pytest.raises(schema.SchemaMismatchError) as excinfo:
+        schema.open_reader(db_path)
+
+    assert excinfo.value.found is None
+    assert _index_files(db_path) == before
+
+
+def _open_index_whose_wal_is_ahead_of_its_main_image(db_path: Path) -> sqlite3.Connection:
+    """A valid index with every later change left in the WAL: the returned writer connection
+    must stay open, because closing the last connection would checkpoint the WAL away."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    writer = sqlite3.connect(str(db_path), isolation_level=None)
+    writer.execute("PRAGMA journal_mode=WAL")
+    schema.create_schema(writer)
+    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    writer.execute("PRAGMA wal_autocheckpoint=0")
+    return writer
+
+
+def _main_image_meta(db_path: Path, column: str):
+    """Reads the database file alone, as an immutable connection does: the WAL is ignored."""
+    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+    try:
+        return conn.execute(f"SELECT {column} FROM meta").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def test_open_reader_returns_a_reader_that_sees_changes_still_in_the_wal(tmp_path):
+    db_path = tmp_path / "state" / "index.db"
+    writer = _open_index_whose_wal_is_ahead_of_its_main_image(db_path)
+    try:
+        writer.execute("UPDATE meta SET index_generation = 41")
+        assert _main_image_meta(db_path, "index_generation") == 0
+
+        reader = schema.open_reader(db_path)
+        try:
+            assert schema.read_meta(reader)["index_generation"] == 41
+        finally:
+            reader.close()
+    finally:
+        writer.close()
+
+
+def test_open_reader_judges_the_schema_version_by_the_wal_not_by_the_main_image(tmp_path):
+    db_path = tmp_path / "state" / "index.db"
+    writer = _open_index_whose_wal_is_ahead_of_its_main_image(db_path)
+    try:
+        writer.execute("UPDATE meta SET schema_version = ?", (schema.SCHEMA_VERSION + 1,))
+        assert _main_image_meta(db_path, "schema_version") == schema.SCHEMA_VERSION
+
+        with pytest.raises(schema.SchemaMismatchError) as excinfo:
+            schema.open_reader(db_path)
+
+        assert excinfo.value.found == schema.SCHEMA_VERSION + 1
+    finally:
+        writer.close()
+
+
+_HOLD_LOCK_SCRIPT = """
+import sys, time
+from pathlib import Path
+from agent_context.store.lock import WriterLock
+
+lock_path = Path(sys.argv[1])
+hold_seconds = float(sys.argv[2])
+with WriterLock(lock_path):
+    print("locked", flush=True)
+    time.sleep(hold_seconds)
+"""
+
+
+def _spawn_lock_holder(lock_path: Path, hold_seconds: float) -> subprocess.Popen:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    script_path = lock_path.parent / "_hold_lock.py"
+    script_path.write_text(_HOLD_LOCK_SCRIPT, encoding="utf-8")
+    repo_src = Path(__file__).resolve().parent.parent.parent / "src"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_src)
+    proc = subprocess.Popen(
+        [sys.executable, str(script_path), str(lock_path), str(hold_seconds)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    line = proc.stdout.readline()
+    assert line.strip() == "locked"
+    return proc
+
+
+def _reap(holder: subprocess.Popen) -> None:
+    holder.wait(timeout=5)
+    holder.stdout.close()
+    holder.stderr.close()
+    assert holder.returncode == 0
+
+
+def test_index_paths_preflight_ignores_lock_contention_when_no_index(tmp_path):
+    # Task 9's required test: preflight must defer on no_index/schema_mismatch WITHOUT
+    # ever attempting the lock -- proven here by holding the lock in a subprocess and
+    # confirming the result is still no_index (not lock_busy), and returns immediately.
+    config = _one_root_config(tmp_path)
+    lock_path = config.local.state_dir / "writer.lock"
+    holder = _spawn_lock_holder(lock_path, hold_seconds=2.0)
+    try:
+        result = sync.index_paths(config, [tmp_path / "approved" / "a.md"], cwd=tmp_path)
+        assert result.outcome == "deferred"
+        assert result.reason_code == "no_index"
+    finally:
+        _reap(holder)
+
+
+def test_index_paths_wrapper_returns_lock_busy_when_db_exists_and_subprocess_holds_lock(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+
+    lock_path = config.local.state_dir / "writer.lock"
+    holder = _spawn_lock_holder(lock_path, hold_seconds=1.0)
+    try:
+        result = sync.index_paths(config, [tmp_path / "approved" / "a.md"], cwd=tmp_path)
+        assert result.outcome == "deferred"
+        assert result.reason_code == "lock_busy"
+    finally:
+        _reap(holder)
+
+
+def test_index_paths_writes_a_new_file_updates_an_existing_one_and_deletes_a_vanished_one(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody one.\n")
+    _write(tmp_path / "approved" / "b.md", b"---\nname: b\n---\nBody two.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    meta_after_rebuild = _meta(config.local.db_path)
+
+    # New file.
+    _write(tmp_path / "approved" / "c.md", b"---\nname: c\n---\nBody three.\n")
+    result_new = sync.index_paths(config, [tmp_path / "approved" / "c.md"], cwd=tmp_path)
+    assert result_new.outcome == "succeeded"
+    assert result_new.documents_written == 1
+    assert result_new.processed == (("approved-memory", "c.md"),)
+    assert {d["relative_path"] for d in _dump_documents(config.local.db_path)} == {"a.md", "b.md", "c.md"}
+
+    # Updated file.
+    (tmp_path / "approved" / "a.md").write_bytes(b"---\nname: a\n---\nChanged body.\n")
+    result_update = sync.index_paths(config, [tmp_path / "approved" / "a.md"], cwd=tmp_path)
+    assert result_update.outcome == "succeeded"
+    assert result_update.documents_written == 1
+    assert result_update.processed == (("approved-memory", "a.md"),)
+
+    # Vanished file: deleted because its root (approved-memory) enumerates cleanly.
+    (tmp_path / "approved" / "b.md").unlink()
+    result_delete = sync.index_paths(config, [tmp_path / "approved" / "b.md"], cwd=tmp_path)
+    assert result_delete.outcome == "succeeded"
+    assert result_delete.documents_deleted == 1
+    assert result_delete.processed == (("approved-memory", "b.md"),)
+    assert {d["relative_path"] for d in _dump_documents(config.local.db_path)} == {"a.md", "c.md"}
+
+    # index --paths never touches last_reconcile_*/last_clean_generation: all three
+    # index_paths calls above must leave them exactly as the initial rebuild left them.
+    meta = _meta(config.local.db_path)
+    assert meta["last_reconcile_started_at"] == meta_after_rebuild["last_reconcile_started_at"]
+    assert meta["last_reconcile_completed_at"] == meta_after_rebuild["last_reconcile_completed_at"]
+    assert meta["last_clean_generation"] == meta_after_rebuild["last_clean_generation"] == 1
+
+
+def test_index_paths_missing_parent_directory_is_fail_closed_not_a_crash(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+
+    # The whole subdirectory the path would have lived under was removed.
+    result = sync.index_paths(config, [tmp_path / "approved" / "gone-dir" / "gone.md"], cwd=tmp_path)
+
+    assert result.outcome == "succeeded"
+    assert result.documents_written == 0
+    assert result.documents_deleted == 0
+    assert result.processed == (("approved-memory", "gone-dir/gone.md"),)  # nothing stored, nothing to do
+
+
+def test_index_paths_resolves_through_a_symlinked_ancestor(tmp_path):
+    # The configured root itself stays a real directory (Part A's secure dir-fd walker
+    # opens the root with O_NOFOLLOW and rejects a symlinked root outright -- unrelated
+    # to Task 9). What Task 9 must get right is resolving a HOOK-supplied path that
+    # addresses the same file through a DIFFERENT, symlinked ancestor.
+    real_root = tmp_path / "approved"
+    real_root.mkdir()
+    _write(real_root / "a.md", b"---\nname: a\n---\nBody.\n")
+    alias = tmp_path / "alias-to-approved"
+    alias.symlink_to(real_root, target_is_directory=True)
+
+    config = _one_root_config(tmp_path)
+    assert sync.rebuild(config).outcome == "succeeded"
+
+    _write(real_root / "b.md", b"---\nname: b\n---\nBody two.\n")
+    # Address the new file THROUGH the symlinked alias -- canonical resolution must
+    # still land it inside the real, configured root.
+    result = sync.index_paths(config, [alias / "b.md"], cwd=tmp_path)
+
+    assert result.outcome == "succeeded"
+    assert result.documents_written == 1
+    assert {d["relative_path"] for d in _dump_documents(config.local.db_path)} == {"a.md", "b.md"}
+
+
+def test_index_paths_writes_a_document_once_when_the_same_path_is_given_twice(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).index_generation == 1
+    (tmp_path / "approved" / "a.md").write_bytes(b"---\nname: a\n---\nChanged body.\n")
+
+    result = sync.index_paths(config, [tmp_path / "approved" / "a.md", tmp_path / "approved" / "a.md"], cwd=tmp_path)
+
+    assert result.outcome == "succeeded"
+    assert result.documents_written == 1
+    assert result.index_generation == 2
+
+
+def test_index_paths_writes_a_document_once_when_a_symlink_spelling_names_the_same_file(tmp_path):
+    real_root = tmp_path / "approved"
+    _write(real_root / "a.md", b"---\nname: a\n---\nBody.\n")
+    alias = tmp_path / "alias-to-approved"
+    alias.symlink_to(real_root, target_is_directory=True)
+    config = _one_root_config(tmp_path)
+    assert sync.rebuild(config).index_generation == 1
+    (real_root / "a.md").write_bytes(b"---\nname: a\n---\nChanged body.\n")
+
+    result = sync.index_paths(config, [real_root / "a.md", alias / "a.md"], cwd=tmp_path)
+
+    assert result.outcome == "succeeded"
+    assert result.documents_written == 1
+    assert result.index_generation == 2
+
+
+def test_index_paths_deletes_a_vanished_document_once_when_the_same_path_is_given_twice(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).index_generation == 1
+    (tmp_path / "approved" / "a.md").unlink()
+
+    result = sync.index_paths(config, [tmp_path / "approved" / "a.md", tmp_path / "approved" / "a.md"], cwd=tmp_path)
+
+    assert result.documents_deleted == 1
+    assert result.index_generation == 2
+
+
+def test_index_paths_path_outside_any_root_is_a_no_op(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+
+    outside = tmp_path / "elsewhere" / "x.md"
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    outside.write_bytes(b"---\nname: x\n---\nBody.\n")
+
+    result = sync.index_paths(config, [outside], cwd=tmp_path)
+
+    # spec 6.2 point 2: the hook ends with exit 0 for a path outside every root before any
+    # marker exists, so there is no claimed identity that could be left unprocessed.
+    assert result.outcome == "succeeded"
+    assert result.documents_written == 0
+    assert result.documents_deleted == 0
+    assert result.processed == ()
+    assert result.failed_sources == ()
+    assert result.message is None
+    assert result.index_generation == 1
+
+
+def test_index_paths_exclude_glob_hit_is_a_no_op_outside_the_whitelist(tmp_path):
+    root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
+    excluding = dataclasses.replace(_recursive_approved_policy(), exclude_globs=("drafts/**",))
+    config = _config(tmp_path, roots=[root], policy_overrides={"approved_memory": excluding})
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    excluded = tmp_path / "approved" / "drafts" / "wip.md"
+    _write(excluded, b"---\nname: wip\n---\nBody.\n")
+
+    result = sync.index_paths(config, [excluded], cwd=tmp_path)
+
+    assert result.outcome == "succeeded"
+    assert result.documents_written == 0
+    assert result.processed == ()
+    assert result.failed_sources == ()
+    assert {d["relative_path"] for d in _dump_documents(config.local.db_path)} == {"a.md"}
+    assert result.index_generation == 1
+
+
+def test_index_paths_include_mismatch_is_a_no_op_outside_the_whitelist(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    not_markdown = tmp_path / "approved" / "notes.txt"
+    _write(not_markdown, b"plain text\n")
+
+    result = sync.index_paths(config, [not_markdown], cwd=tmp_path)
+
+    assert result.outcome == "succeeded"
+    assert result.documents_written == 0
+    assert result.processed == ()
+    assert {d["relative_path"] for d in _dump_documents(config.local.db_path)} == {"a.md"}
+    assert result.index_generation == 1
+
+
+def test_index_paths_removes_a_stale_row_when_the_path_is_now_excluded(tmp_path):
+    root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
+    including_drafts = _config(tmp_path, roots=[root], policy_overrides={"approved_memory": _recursive_approved_policy()})
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    _write(tmp_path / "approved" / "drafts" / "wip.md", b"---\nname: wip\n---\nBody.\n")
+    assert sync.rebuild(including_drafts).outcome == "succeeded"
+    excluding = dataclasses.replace(_recursive_approved_policy(), exclude_globs=("drafts/**",))
+    config = _config(tmp_path, roots=[root], policy_overrides={"approved_memory": excluding})
+
+    result = sync.index_paths(config, [tmp_path / "approved" / "drafts" / "wip.md"], cwd=tmp_path)
+
+    assert result.outcome == "succeeded"
+    assert result.documents_deleted == 1
+    assert result.processed == (("approved-memory", "drafts/wip.md"),)
+    assert {d["relative_path"] for d in _dump_documents(config.local.db_path)} == {"a.md"}
+
+
+def test_index_paths_same_path_hits_two_equal_static_roots(tmp_path):
+    shared_dir = tmp_path / "shared"
+    root_a = SourceRoot(source_root_id="root-a", kind="approved_memory", path=shared_dir, canonical=True, required=True)
+    root_b = SourceRoot(source_root_id="root-b", kind="approved_memory", path=shared_dir, canonical=True, required=True)
+    config = _config(tmp_path, roots=[root_a, root_b])
+    _write(shared_dir / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+
+    _write(shared_dir / "b.md", b"---\nname: b\n---\nBody two.\n")
+    result = sync.index_paths(config, [shared_dir / "b.md"], cwd=tmp_path)
+
+    assert result.outcome == "succeeded"
+    assert result.documents_written == 2  # one per matching SourcePlan
+    assert result.processed == (("root-a", "b.md"), ("root-b", "b.md"))
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        rows = conn.execute("SELECT source_root_id, relative_path FROM documents WHERE relative_path = 'b.md'").fetchall()
+    finally:
+        conn.close()
+    assert set(rows) == {("root-a", "b.md"), ("root-b", "b.md")}
+
+
+def _recursive_approved_policy():
+    return SourceKindPolicy(
+        source_kind="approved_memory", authority_ceiling=Authority.APPROVED, default_authority=Authority.APPROVED,
+        default_scope=Scope.GLOBAL, default_policy=RetrievalPolicy.AUTO_BODY,
+        include_globs=("**/*.md",), exclude_globs=(), status_map={}, max_file_bytes=1_000_000, chunked=False,
+    )
+
+
+def test_index_paths_same_path_hits_a_nested_root_pair(tmp_path):
+    outer_dir = tmp_path / "outer"
+    inner_dir = outer_dir / "inner"
+    outer_root = SourceRoot(source_root_id="outer", kind="approved_memory", path=outer_dir, canonical=True, required=True)
+    inner_root = SourceRoot(source_root_id="inner", kind="approved_memory", path=inner_dir, canonical=True, required=True)
+    config = _config(tmp_path, roots=[outer_root, inner_root], policy_overrides={"approved_memory": _recursive_approved_policy()})
+    _write(outer_dir / "top.md", b"---\nname: top\n---\nBody.\n")
+    _write(inner_dir / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+
+    _write(inner_dir / "b.md", b"---\nname: b\n---\nBody two.\n")
+    result = sync.index_paths(config, [inner_dir / "b.md"], cwd=tmp_path)
+
+    assert result.outcome == "succeeded"
+    # "inner/b.md" is inside BOTH roots (outer's relative path is "inner/b.md",
+    # inner's relative path is "b.md") -- both must get their own document row.
+    assert result.documents_written == 2
+    assert result.processed == (("inner", "b.md"), ("outer", "inner/b.md"))
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        rows = conn.execute("SELECT source_root_id, relative_path FROM documents ORDER BY source_root_id").fetchall()
+    finally:
+        conn.close()
+    assert ("inner", "b.md") in rows
+    assert ("outer", "inner/b.md") in rows
+
+
+def test_index_paths_same_path_hits_a_static_root_overlapping_a_discovered_repo(tmp_path, gitutil):
+    repo = tmp_path / "scan" / "repo-a"
+    gitutil.init_repo(repo)
+    _write(repo / "docs" / "superpowers" / "plans" / "p.md", b"---\nname: p\n---\nBody.\n")
+    scan_root = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    discovered = [DiscoveredSource(kind="superpowers_docs", scan_root_id="scan")]
+    # approved_memory (a plain static-root kind, unlike superpowers_docs which asserts
+    # ctx.repo is not None) configured to recursively cover the SAME directory a repo is
+    # ALSO discovered under -- a path inside it is claimed by both SourcePlans at once.
+    static_root = SourceRoot(source_root_id="static-over-repo", kind="approved_memory", path=repo, canonical=False, required=True)
+    config = _config(
+        tmp_path, roots=[static_root], scan_roots=[scan_root], discovered_sources=discovered,
+        policy_overrides={"approved_memory": _recursive_approved_policy()},
+    )
+
+    first = sync.rebuild(config)
+    assert first.outcome == "succeeded"
+    assert first.documents_written == 2  # once via the static root, once via the discovered repo
+
+    _write(repo / "docs" / "superpowers" / "specs" / "s.md", b"---\nname: s\n---\nBody.\n")
+    result = sync.index_paths(config, [repo / "docs" / "superpowers" / "specs" / "s.md"], cwd=tmp_path)
+
+    assert result.outcome == "succeeded"
+    assert result.documents_written == 2
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        rows = conn.execute(
+            "SELECT source_root_id, relative_path FROM documents WHERE relative_path = 'docs/superpowers/specs/s.md'"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert len(rows) == 2
+    assert {r[0] for r in rows} == {"static-over-repo"} | {sid for sid, _ in rows if sid != "static-over-repo"}
+    # One row is the static root; the other is whatever repo_source_root_id() the
+    # discovery layer assigned -- just confirm it is NOT the static root's own id twice.
+    assert len({r[0] for r in rows}) == 2
+
+
+def test_index_paths_ignores_a_path_under_a_git_error_repo_and_processes_the_others(tmp_path, gitutil, monkeypatch):
+    repo = tmp_path / "scan" / "repo-a"
+    gitutil.init_repo(repo)
+    _write(repo / "docs" / "superpowers" / "plans" / "p.md", b"---\nname: p\n---\nBody.\n")
+    scan_root = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    discovered = [DiscoveredSource(kind="superpowers_docs", scan_root_id="scan")]
+    static_root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
+    config = _config(tmp_path, roots=[static_root], scan_roots=[scan_root], discovered_sources=discovered)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+
+    # Corrupt the repo's HEAD so git itself refuses to recognize it -> discovery
+    # classifies it "git_error", which plan_run() turns into a SourcePlan.planned_error.
+    (repo / ".git" / "HEAD").write_text("not a valid HEAD\n", encoding="utf-8")
+
+    _write(tmp_path / "approved" / "b.md", b"---\nname: b\n---\nBody two.\n")
+    result = sync.index_paths(
+        config,
+        [repo / "docs" / "superpowers" / "plans" / "new.md", tmp_path / "approved" / "b.md"],
+        cwd=tmp_path,
+    )
+
+    # A git_error repo plan has no root path, so the repo's file maps to no identity of this
+    # plan and the raw path layer ignores it (spec 6.2 point 2); the other target is processed.
+    assert result.outcome == "succeeded"
+    assert result.processed == (("approved-memory", "b.md"),)
+    assert result.documents_written == 1  # only approved-memory's b.md
+    assert "b.md" in {d["relative_path"] for d in _dump_documents(config.local.db_path)}
+    assert "docs/superpowers/plans/new.md" not in {d["relative_path"] for d in _dump_documents(config.local.db_path)}
+
+
+def test_index_paths_failure_after_a_new_source_keeps_its_manifest_and_reports_the_commits(tmp_path, gitutil, monkeypatch):
+    scan_root = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    discovered = [DiscoveredSource(kind="superpowers_docs", scan_root_id="scan")]
+    config = _config(tmp_path, scan_roots=[scan_root], discovered_sources=discovered)
+    (tmp_path / "scan").mkdir()
+    assert sync.rebuild(config).outcome == "succeeded"
+    repo = tmp_path / "scan" / "repo-a"
+    gitutil.init_repo(repo)
+    plans = repo / "docs" / "superpowers" / "plans"
+    _write(plans / "1.md", b"---\nname: one\n---\nBody.\n")
+    _write(plans / "2.md", b"---\nname: two\n---\nBody.\n")
+
+    real_apply_document = sync.writer.apply_document
+
+    def _flaky(conn, doc, *, source_kind, normalizer):
+        if doc.parsed.file.relative_path.endswith("2.md"):
+            raise RuntimeError("simulated failure on 2.md")
+        return real_apply_document(conn, doc, source_kind=source_kind, normalizer=normalizer)
+
+    monkeypatch.setattr(sync.writer, "apply_document", _flaky)
+
+    result = sync.index_paths(config, [plans / "1.md", plans / "2.md"], cwd=tmp_path)
+
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        dump = canonical_dump(conn)
+        generation = schema.read_meta(conn)["index_generation"]
+    finally:
+        conn.close()
+    assert result.outcome == "failed"
+    assert result.reason_code == "transaction_failed"
+    assert [d["relative_path"] for d in dump["documents"]] == ["docs/superpowers/plans/1.md"]
+    assert {r["source_root_id"] for r in dump["source_roots"]} == {d["source_root_id"] for d in dump["documents"]}
+    assert len(dump["repos"]) == 1
+    assert result.documents_written == 1
+    assert result.index_generation == generation == 2
+    assert result.processed == ()
+
+
+@pytest.mark.parametrize("failing", ["update_repos", "upsert_source_root"])
+def test_index_paths_maps_a_manifest_transaction_failure_to_transaction_failed(tmp_path, monkeypatch, failing):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    hash_before = _dump_documents(config.local.db_path)[0]["content_hash"]
+    (tmp_path / "approved" / "a.md").write_bytes(b"---\nname: a\n---\nChanged body.\n")
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("manifest-boom")
+
+    monkeypatch.setattr(sync.writer, failing, _boom)
+
+    result = sync.index_paths(config, [tmp_path / "approved" / "a.md"], cwd=tmp_path)
+
+    assert result.outcome == "failed"
+    assert result.reason_code == "transaction_failed"
+    assert result.documents_written == 0
+    assert result.processed == ()
+    assert _dump_documents(config.local.db_path)[0]["content_hash"] == hash_before
+    assert result.index_generation == _meta(config.local.db_path)["index_generation"] == 1
+
+
+def test_index_paths_ignores_an_unreferenced_broken_scan_root_when_every_target_is_processed(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    broken = ScanRoot(scan_root_id="broken", path=tmp_path / "does-not-exist", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    broken_config = _config(tmp_path, roots=config.local.roots, scan_roots=[broken])
+    _write(tmp_path / "approved" / "b.md", b"---\nname: b\n---\nBody two.\n")
+
+    result = sync.index_paths(broken_config, [tmp_path / "approved" / "b.md"], cwd=tmp_path)
+
+    # Discovery is incomplete, but not for this target: that is reconcile's job to report.
+    assert result.outcome == "succeeded"
+    assert result.clean is False
+    assert result.failed_sources == ()
+    assert result.processed == (("approved-memory", "b.md"),)
+    assert result.documents_written == 1
+    assert "b.md" in {d["relative_path"] for d in _dump_documents(config.local.db_path)}
+
+
+def test_index_paths_ignores_a_slug_index_error_when_every_target_is_processed(tmp_path, monkeypatch):
+    (tmp_path / "scan" / "blocked").mkdir(parents=True)
+    scan_root = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
+    config = _config(tmp_path, roots=[root], scan_roots=[scan_root])
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _write(tmp_path / "approved" / "b.md", b"---\nname: b\n---\nBody two.\n")
+    real_iterdir = Path.iterdir
+
+    def _flaky_iterdir(self):
+        if self == tmp_path / "scan" / "blocked":
+            raise PermissionError("simulated permission error")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", _flaky_iterdir)
+
+    result = sync.index_paths(config, [tmp_path / "approved" / "b.md"], cwd=tmp_path)
+
+    assert result.outcome == "succeeded"
+    assert result.clean is False
+    assert result.processed == (("approved-memory", "b.md"),)
+    assert "b.md" in {d["relative_path"] for d in _dump_documents(config.local.db_path)}
+
+
+def _codex_rollout_config(tmp_path):
+    root = SourceRoot(source_root_id="codex-rollouts", kind="codex_rollout_summaries", path=tmp_path / "rollouts", canonical=False, required=True)
+    return _config(tmp_path, roots=[root])
+
+
+def test_index_paths_lists_an_unchanged_path_hint_document_as_processed_without_writing(tmp_path):
+    config = _codex_rollout_config(tmp_path)
+    cwd_dir = tmp_path / "some-project"
+    cwd_dir.mkdir()
+    _write(tmp_path / "rollouts" / "a.md", f"thread_id: t1\ncwd: {cwd_dir}\ngit_branch: main\n\nSummary.\n".encode())
+    assert sync.rebuild(config).index_generation == 1
+
+    result = sync.index_paths(config, [tmp_path / "rollouts" / "a.md"], cwd=tmp_path)
+
+    assert result.outcome == "succeeded"
+    assert result.documents_written == 0
+    assert result.index_generation == 1
+    assert result.processed == (("codex-rollouts", "a.md"),)
+
+
+def test_index_paths_counts_a_document_that_became_invalid_utf8_as_processed(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    (tmp_path / "approved" / "a.md").write_bytes(b"---\nname: a\n---\nBroken \xff\xfe bytes.\n")
+
+    result = sync.index_paths(config, [tmp_path / "approved" / "a.md"], cwd=tmp_path)
+
+    # The error is recorded in ingest_errors, so the target is done: not completed_with_errors.
+    assert result.outcome == "succeeded"
+    assert result.ingest_errors == 1
+    assert result.documents_written == 0
+    assert result.processed == (("approved-memory", "a.md"),)
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        rows = conn.execute("SELECT source_root_id, relative_path, error_kind FROM ingest_errors").fetchall()
+    finally:
+        conn.close()
+    assert rows == [("approved-memory", "a.md", "utf8_decode")]
+
+
+def test_index_paths_leaves_a_target_unprocessed_when_its_source_cannot_be_listed(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    shutil.rmtree(tmp_path / "approved")
+
+    result = sync.index_paths(config, [tmp_path / "approved" / "a.md"], cwd=tmp_path)
+
+    assert result.outcome == "partial"
+    assert result.failed_sources == ("approved-memory",)
+    assert result.processed == ()
+    assert result.documents_deleted == 0
+    assert {d["relative_path"] for d in _dump_documents(config.local.db_path)} == {"a.md"}
+
+
+def test_index_paths_reports_a_source_with_a_planned_error_as_unprocessed(tmp_path, monkeypatch):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    hash_before = _dump_documents(config.local.db_path)[0]["content_hash"]
+    (tmp_path / "approved" / "a.md").write_bytes(b"---\nname: a\n---\nChanged body.\n")
+    real_plan_run = sync.plan_run
+
+    def _plan_run_with_a_planned_error(cfg):
+        run = real_plan_run(cfg)
+        sources = tuple(dataclasses.replace(plan, planned_error="simulated planned_error") for plan in run.sources)
+        return dataclasses.replace(run, sources=sources)
+
+    monkeypatch.setattr(sync, "plan_run", _plan_run_with_a_planned_error)
+
+    result = sync.index_paths(config, [tmp_path / "approved" / "a.md"], cwd=tmp_path)
+
+    assert result.outcome == "partial"
+    assert result.failed_sources == ("approved-memory",)
+    assert result.processed == ()
+    assert result.documents_written == 0
+    assert _dump_documents(config.local.db_path)[0]["content_hash"] == hash_before
+
+
+def test_index_paths_separates_overlapping_sources_by_identity_when_one_cannot_be_listed(tmp_path, monkeypatch):
+    shared_dir = tmp_path / "shared"
+    root_a = SourceRoot(source_root_id="root-a", kind="approved_memory", path=shared_dir, canonical=True, required=True)
+    root_b = SourceRoot(source_root_id="root-b", kind="approved_memory", path=shared_dir, canonical=True, required=True)
+    config = _config(tmp_path, roots=[root_a, root_b])
+    _write(shared_dir / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _write(shared_dir / "b.md", b"---\nname: b\n---\nBody two.\n")
+    real_enumerate = sync.enumerate_source
+
+    def _enumerate(plan):
+        if plan.source_root_id == "root-b":
+            return EnumerationResult(files=(), error="simulated listing failure", optional_missing=False)
+        return real_enumerate(plan)
+
+    monkeypatch.setattr(sync, "enumerate_source", _enumerate)
+
+    result = sync.index_paths(config, [shared_dir / "b.md"], cwd=tmp_path)
+
+    assert result.outcome == "partial"
+    assert result.processed == (("root-a", "b.md"),)
+    assert result.failed_sources == ("root-b",)
+    assert result.documents_written == 1
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        rows = conn.execute("SELECT source_root_id FROM documents WHERE relative_path = 'b.md'").fetchall()
+    finally:
+        conn.close()
+    assert rows == [("root-a",)]
+
+
+def test_index_paths_treats_an_unresolvable_path_as_a_no_op_and_still_processes_the_others(tmp_path, monkeypatch):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    (tmp_path / "approved" / "locked").mkdir()
+    assert sync.rebuild(config).outcome == "succeeded"
+    _write(tmp_path / "approved" / "b.md", b"---\nname: b\n---\nBody two.\n")
+    real_canonical = sync.canonical_path
+
+    def _canonical(path, *, strict=False):
+        if strict and Path(path).name == "locked":
+            raise OSError("simulated: ancestor cannot be resolved")
+        return real_canonical(path, strict=strict)
+
+    monkeypatch.setattr(sync, "canonical_path", _canonical)
+
+    result = sync.index_paths(config, [tmp_path / "approved" / "locked" / "x.md", tmp_path / "approved" / "b.md"], cwd=tmp_path)
+
+    # An unresolvable path never maps to an identity, so nothing was claimed for it.
+    assert result.outcome == "succeeded"
+    assert result.processed == (("approved-memory", "b.md"),)
+    assert result.failed_sources == ()
+
+
+def test_index_paths_failure_after_a_partial_commit_reports_no_processed_identity(tmp_path, monkeypatch):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    (tmp_path / "approved" / "a.md").write_bytes(b"---\nname: a\n---\nChanged body.\n")
+    _write(tmp_path / "approved" / "b.md", b"---\nname: b\n---\nBody two.\n")
+    real_apply_document = sync.writer.apply_document
+
+    def _flaky(conn, doc, *, source_kind, normalizer):
+        if doc.parsed.file.relative_path == "b.md":
+            raise RuntimeError("simulated failure on b.md")
+        return real_apply_document(conn, doc, source_kind=source_kind, normalizer=normalizer)
+
+    monkeypatch.setattr(sync.writer, "apply_document", _flaky)
+
+    result = sync.index_paths(config, [tmp_path / "approved" / "a.md", tmp_path / "approved" / "b.md"], cwd=tmp_path)
+
+    # a.md really was committed, yet nothing is reported as processed: the caller puts every
+    # claimed marker back, and re-running is safe.
+    assert result.outcome == "failed"
+    assert result.reason_code == "transaction_failed"
+    assert result.documents_written == 1
+    assert result.processed == ()
+
+
+def test_index_paths_rejects_forged_lease_and_does_not_write_db(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    forged = object.__new__(WriterLease)
+    forged.lock_path = config.local.state_dir / "writer.lock"
+    forged._active = True
+
+    with pytest.raises(InvalidLease):
+        sync.index_paths_locked(config, forged, [tmp_path / "approved" / "a.md"], cwd=tmp_path)
+
+    assert _meta(config.local.db_path)["index_generation"] == 1
+
+
+def _static_over_repo_config(tmp_path, gitutil):
+    repo = tmp_path / "scan" / "repo-a"
+    gitutil.init_repo(repo)
+    _write(repo / "docs" / "superpowers" / "plans" / "p.md", b"---\nname: p\n---\nBody.\n")
+    scan_root = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    discovered = [DiscoveredSource(kind="superpowers_docs", scan_root_id="scan")]
+    static_root = SourceRoot(source_root_id="static-over-repo", kind="approved_memory", path=repo, canonical=False, required=True)
+    config = _config(
+        tmp_path, roots=[static_root], scan_roots=[scan_root], discovered_sources=discovered,
+        policy_overrides={"approved_memory": _recursive_approved_policy()},
+    )
+    return config, repo
+
+
+def _repo_source_root_id(db_path: Path) -> str:
+    conn = schema.open_reader(db_path)
+    try:
+        (source_root_id,) = conn.execute("SELECT source_root_id FROM source_roots WHERE source_root_id != 'static-over-repo'").fetchone()
+    finally:
+        conn.close()
+    return source_root_id
+
+
+def test_index_identities_keeps_a_claimed_repo_identity_unprocessed_while_the_static_root_covers_the_same_file(tmp_path, gitutil):
+    config, repo = _static_over_repo_config(tmp_path, gitutil)
+    assert sync.rebuild(config).outcome == "succeeded"
+    repo_id = _repo_source_root_id(config.local.db_path)
+    relative = "docs/superpowers/plans/p.md"
+    # Break the repo after the normal rebuild: its plan becomes a planned_error without a
+    # root_path, yet the static root still lists the very same file.
+    (repo / ".git" / "HEAD").write_text("not a valid HEAD\n", encoding="utf-8")
+    (repo / relative).write_bytes(b"---\nname: p\n---\nChanged body.\n")
+
+    result = sync.index_identities(config, [("static-over-repo", relative), (repo_id, relative)])
+
+    assert result.outcome == "partial"
+    assert result.processed == (("static-over-repo", relative),)
+    assert result.failed_sources == (repo_id,)
+    assert result.documents_written == 1
+    assert (repo_id, relative) in {(d["source_root_id"], d["relative_path"]) for d in _dump_documents(config.local.db_path)}
+
+
+def test_index_paths_lets_the_static_root_handle_a_path_whose_overlapping_repo_is_broken(tmp_path, gitutil):
+    config, repo = _static_over_repo_config(tmp_path, gitutil)
+    assert sync.rebuild(config).outcome == "succeeded"
+    relative = "docs/superpowers/plans/p.md"
+    (repo / ".git" / "HEAD").write_text("not a valid HEAD\n", encoding="utf-8")
+    (repo / relative).write_bytes(b"---\nname: p\n---\nChanged body.\n")
+
+    result = sync.index_paths(config, [repo / relative], cwd=tmp_path)
+
+    # The raw path layer only claims identities the current plan can name (spec 6.2 point
+    # 2); the broken repo no longer names one, so this is a clean run for the static root.
+    # Whoever claimed the repo's identity must use index_identities to see it stay open.
+    assert result.outcome == "succeeded"
+    assert result.processed == (("static-over-repo", relative),)
+    assert result.failed_sources == ()
+
+
+def test_index_identities_reports_noop_delete_write_and_ingest_error_as_processed(tmp_path):
+    config = _one_root_config(tmp_path)
+    for name in ("a", "b", "c"):
+        _write(tmp_path / "approved" / f"{name}.md", f"---\nname: {name}\n---\nBody.\n".encode())
+    assert sync.rebuild(config).outcome == "succeeded"
+    (tmp_path / "approved" / "a.md").write_bytes(b"---\nname: a\n---\nChanged body.\n")
+    (tmp_path / "approved" / "b.md").unlink()
+    (tmp_path / "approved" / "c.md").write_bytes(b"---\nname: c\n---\nBroken \xff\xfe bytes.\n")
+    claimed = [("approved-memory", name) for name in ("a.md", "b.md", "c.md", "never-existed.md")]
+
+    result = sync.index_identities(config, claimed)
+
+    assert result.outcome == "succeeded"
+    assert result.documents_written == 1
+    assert result.documents_deleted == 1
+    assert result.ingest_errors == 1
+    assert result.processed == tuple(claimed)
+    assert result.failed_sources == ()
+    assert result.clean is False
+
+
+def test_index_identities_counts_a_claimed_identity_outside_the_whitelist_as_processed(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _write(tmp_path / "approved" / "notes.txt", b"plain text\n")
+
+    result = sync.index_identities(config, [("approved-memory", "notes.txt")])
+
+    # Unlike a raw path, a claimed marker must be closable: the file is not a document of
+    # this source, so there is nothing left to do and the identity is listed as processed.
+    assert result.outcome == "succeeded"
+    assert result.processed == (("approved-memory", "notes.txt"),)
+    assert result.documents_written == 0
+
+
+def test_index_identities_counts_a_repeated_identity_once(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    (tmp_path / "approved" / "a.md").write_bytes(b"---\nname: a\n---\nChanged body.\n")
+
+    result = sync.index_identities(config, [("approved-memory", "a.md"), ["approved-memory", "a.md"]])
+
+    assert result.outcome == "succeeded"
+    assert result.documents_written == 1
+    assert result.index_generation == 2
+    assert result.processed == (("approved-memory", "a.md"),)
+
+
+def test_index_identities_with_nothing_claimed_succeeds_without_writing(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+
+    result = sync.index_identities(config, [])
+
+    assert result.outcome == "succeeded"
+    assert result.processed == ()
+    assert result.index_generation == 1
+
+
+def test_index_identities_leaves_an_identity_unprocessed_when_its_source_is_not_in_the_plan(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _write(tmp_path / "approved" / "b.md", b"---\nname: b\n---\nBody two.\n")
+
+    result = sync.index_identities(config, [("removed-source", "x.md"), ("approved-memory", "b.md")])
+
+    assert result.outcome == "partial"
+    assert result.processed == (("approved-memory", "b.md"),)
+    assert result.failed_sources == ("removed-source",)
+    assert result.documents_written == 1
+
+
+def test_index_identities_leaves_an_identity_unprocessed_when_its_source_cannot_be_listed(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    shutil.rmtree(tmp_path / "approved")
+
+    result = sync.index_identities(config, [("approved-memory", "a.md")])
+
+    assert result.outcome == "partial"
+    assert result.processed == ()
+    assert result.failed_sources == ("approved-memory",)
+    assert result.documents_deleted == 0
+    assert {d["relative_path"] for d in _dump_documents(config.local.db_path)} == {"a.md"}
+
+
+@pytest.mark.parametrize("damage", ["planned_error", "no_root_path"])
+def test_index_identities_leaves_an_identity_unprocessed_when_its_plan_cannot_restore_it(tmp_path, monkeypatch, damage):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    (tmp_path / "approved" / "a.md").write_bytes(b"---\nname: a\n---\nChanged body.\n")
+    real_plan_run = sync.plan_run
+    change = {"planned_error": {"planned_error": "simulated planned_error"}, "no_root_path": {"root_path": None}}[damage]
+
+    def _plan_run_with_a_damaged_plan(cfg):
+        run = real_plan_run(cfg)
+        return dataclasses.replace(run, sources=tuple(dataclasses.replace(plan, **change) for plan in run.sources))
+
+    monkeypatch.setattr(sync, "plan_run", _plan_run_with_a_damaged_plan)
+
+    result = sync.index_identities(config, [("approved-memory", "a.md")])
+
+    assert result.outcome == "partial"
+    assert result.processed == ()
+    assert result.failed_sources == ("approved-memory",)
+    assert result.documents_written == 0
+
+
+def test_index_identities_failure_after_a_partial_commit_reports_no_processed_identity(tmp_path, monkeypatch):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    (tmp_path / "approved" / "a.md").write_bytes(b"---\nname: a\n---\nChanged body.\n")
+    _write(tmp_path / "approved" / "b.md", b"---\nname: b\n---\nBody two.\n")
+    real_apply_document = sync.writer.apply_document
+
+    def _flaky(conn, doc, *, source_kind, normalizer):
+        if doc.parsed.file.relative_path == "b.md":
+            raise RuntimeError("simulated failure on b.md")
+        return real_apply_document(conn, doc, source_kind=source_kind, normalizer=normalizer)
+
+    monkeypatch.setattr(sync.writer, "apply_document", _flaky)
+
+    result = sync.index_identities(config, [("approved-memory", "a.md"), ("approved-memory", "b.md")])
+
+    assert result.outcome == "failed"
+    assert result.reason_code == "transaction_failed"
+    assert result.documents_written == 1
+    assert result.processed == ()
+
+
+def test_index_identities_defers_without_lock_when_no_index(tmp_path):
+    config = _one_root_config(tmp_path)
+
+    result = sync.index_identities(config, [("approved-memory", "a.md")])
+
+    assert result.outcome == "deferred"
+    assert result.reason_code == "no_index"
+    assert not (config.local.state_dir / "writer.lock").exists()
+
+
+def test_index_identities_wrapper_returns_lock_busy_when_db_exists_and_subprocess_holds_lock(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+
+    holder = _spawn_lock_holder(config.local.state_dir / "writer.lock", hold_seconds=1.0)
+    try:
+        result = sync.index_identities(config, [("approved-memory", "a.md")])
+        assert result.outcome == "deferred"
+        assert result.reason_code == "lock_busy"
+    finally:
+        _reap(holder)
+
+
+def test_index_identities_rejects_forged_lease_and_does_not_write_db(tmp_path):
+    config = _one_root_config(tmp_path)
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    (tmp_path / "approved" / "a.md").write_bytes(b"---\nname: a\n---\nChanged body.\n")
+    forged = object.__new__(WriterLease)
+    forged.lock_path = config.local.state_dir / "writer.lock"
+    forged._active = True
+
+    with pytest.raises(InvalidLease):
+        sync.index_identities_locked(config, forged, [("approved-memory", "a.md")])
+
+    assert _meta(config.local.db_path)["index_generation"] == 1
+````
+
+
+- [ ] **Step 2：執行測試確認失敗**
+
+<!-- run: {"expect": "fail", "contains": ["64 failed", "AttributeError: module 'agent_context.store.sync' has no attribute 'in"], "key": "t9_red"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/store/test_sync_index_paths.py
+````
+
+Expected: FAIL（`sync.index_paths` 尚不存在）：
+
+```text
+FAILED tests/store/test_sync_index_paths.py::test_index_paths_defers_without_lock_when_no_index
+FAILED tests/store/test_sync_index_paths.py::test_index_paths_defers_without_lock_when_schema_mismatch
+FAILED tests/store/test_sync_index_paths.py::test_index_paths_defers_when_the_stored_schema_version_is_not_a_number
+FAILED tests/store/test_sync_index_paths.py::test_incremental_run_defers_an_unusable_index_file_as_schema_mismatch_and_leaves_it_untouched[arbitrary_bytes-index_paths]
+FAILED tests/store/test_sync_index_paths.py::test_incremental_run_defers_an_unusable_index_file_as_schema_mismatch_and_leaves_it_untouched[arbitrary_bytes-index_identities]
+...（其餘 59 行略）
+
+E       AttributeError: module 'agent_context.store.sync' has no attribute 'index_paths'
+E           AttributeError: module 'agent_context.store.sync' has no attribute 'index_paths'
+E       AttributeError: module 'agent_context.store.sync' has no attribute 'index_identities'
+E           AttributeError: module 'agent_context.store.sync' has no attribute 'index_paths_locked'
+64 failed, 2 passed
+```
+
+- [ ] **Step 3：最小骨架——兩個進入點一律回報 `succeeded` 且 0 寫入**
+
+**找到：**
+
+<!-- replace-old: src/agent_context/store/sync.py -->
+````python
+            return reconcile_locked(config, lease, sources=sources)
+    except WriterLockBusy:
+        return RunResult(
+            outcome="deferred", reason_code="lock_busy", documents_written=0, documents_deleted=0,
+            ingest_errors=0, failed_sources=(), clean=False, index_generation=None, message="writer lock busy",
+        )
+
+````
+
+**改成：**
+
+<!-- replace-new: src/agent_context/store/sync.py | transient -->
+````python
+            return reconcile_locked(config, lease, sources=sources)
+    except WriterLockBusy:
+        return RunResult(
+            outcome="deferred", reason_code="lock_busy", documents_written=0, documents_deleted=0,
+            ingest_errors=0, failed_sources=(), clean=False, index_generation=None, message="writer lock busy",
+        )
+
+
+
+def index_paths_locked(config: AppConfig, lease: WriterLease, paths: Sequence[Path], *, cwd: Path) -> RunResult:
+    return RunResult(
+        outcome="succeeded", reason_code=None, documents_written=0, documents_deleted=0,
+        ingest_errors=0, failed_sources=(), clean=False, index_generation=None, message="not implemented",
+    )
+
+
+def index_paths(config: AppConfig, paths: Sequence[Path], *, cwd: Path, wait_seconds: float = 0.0) -> RunResult:
+    return RunResult(
+        outcome="succeeded", reason_code=None, documents_written=0, documents_deleted=0,
+        ingest_errors=0, failed_sources=(), clean=False, index_generation=None, message="not implemented",
+    )
+
+
+def index_identities_locked(config: AppConfig, lease: WriterLease, identities: Sequence[tuple[str, str]]) -> RunResult:
+    return RunResult(
+        outcome="succeeded", reason_code=None, documents_written=0, documents_deleted=0,
+        ingest_errors=0, failed_sources=(), clean=False, index_generation=None, message="not implemented",
+    )
+
+
+def index_identities(config: AppConfig, identities: Sequence[tuple[str, str]], *, wait_seconds: float = 0.0) -> RunResult:
+    return RunResult(
+        outcome="succeeded", reason_code=None, documents_written=0, documents_deleted=0,
+        ingest_errors=0, failed_sources=(), clean=False, index_generation=None, message="not implemented",
+    )
+````
+
+
+- [ ] **Step 4：執行測試確認因行為缺陷而失敗**
+
+<!-- run: {"expect": "fail", "contains": ["64 failed", "AssertionError: assert 'succeeded' == 'deferred'"], "key": "t9_stub"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/store/test_sync_index_paths.py
+````
+
+Expected: 66 個測試中 64 個 FAIL、2 個通過。骨架永遠回報 `succeeded`、`processed` 為空、不寫也不刪，所以 preflight、寫入、刪除、多 source 命中、結果分類、`processed` 內容、lease 檢查等行為測試都因語意不符而失敗（沒有任何一個 sync 行為測試碰巧與骨架一致）。通過的 2 個是 `open_reader` 的 WAL 可見性測試：此時 `schema.py` 還是 Part A 的一般 `mode=ro` 版本，本來就讀得到 WAL；它們存在是為了擋住改成 immutable 的修法，見 Task 10 的 M7。外來 WAL 檔的 `open_reader` 測試則因多出 `index.db-shm`／`index.db-wal` 而失敗。失敗的測試中有一個例外是需要 monkeypatch `sync.canonical_path` 的那一個測試：骨架階段 `sync` 還沒有 import 這個名稱，所以是 `AttributeError`，完整實作補上 import 後才有語意上的斷言：
+
+```text
+FAILED tests/store/test_sync_index_paths.py::test_index_paths_defers_without_lock_when_no_index
+FAILED tests/store/test_sync_index_paths.py::test_index_paths_defers_without_lock_when_schema_mismatch
+FAILED tests/store/test_sync_index_paths.py::test_index_paths_defers_when_the_stored_schema_version_is_not_a_number
+FAILED tests/store/test_sync_index_paths.py::test_incremental_run_defers_an_unusable_index_file_as_schema_mismatch_and_leaves_it_untouched[arbitrary_bytes-index_paths]
+FAILED tests/store/test_sync_index_paths.py::test_incremental_run_defers_an_unusable_index_file_as_schema_mismatch_and_leaves_it_untouched[arbitrary_bytes-index_identities]
+...（其餘 59 行略）
+
+E       AssertionError: assert 'succeeded' == 'deferred'
+E
+E         - deferred
+E         + succeeded
+64 failed, 2 passed
+```
+
+- [ ] **Step 5：完整實作——補上 import 並以完整的兩層進入點取代骨架，並修改 `schema.open_reader`**
+
+**找到（1/3）：**
+
+<!-- replace-old: src/agent_context/store/sync.py -->
+````python
+from collections.abc import Iterator, Sequence
+````
+
+**改成（1/3）：**
+
+<!-- replace-new: src/agent_context/store/sync.py -->
+````python
+from collections.abc import Callable, Iterator, Sequence
+````
+
+
+**找到（2/3）：**
+
+<!-- replace-old: src/agent_context/store/sync.py -->
+````python
+from agent_context.ownership.identity import RepoIdentityCollisionError
+````
+
+**改成（2/3）：**
+
+<!-- replace-new: src/agent_context/store/sync.py -->
+````python
+from agent_context.ownership.identity import RepoIdentityCollisionError
+from agent_context.ownership.slug import canonical_path
+````
+
+
+**找到（3/3）：**
+
+<!-- replace-old: src/agent_context/store/sync.py -->
+````python
+
+def index_paths_locked(config: AppConfig, lease: WriterLease, paths: Sequence[Path], *, cwd: Path) -> RunResult:
+    return RunResult(
+        outcome="succeeded", reason_code=None, documents_written=0, documents_deleted=0,
+        ingest_errors=0, failed_sources=(), clean=False, index_generation=None, message="not implemented",
+    )
+
+
+def index_paths(config: AppConfig, paths: Sequence[Path], *, cwd: Path, wait_seconds: float = 0.0) -> RunResult:
+    return RunResult(
+        outcome="succeeded", reason_code=None, documents_written=0, documents_deleted=0,
+        ingest_errors=0, failed_sources=(), clean=False, index_generation=None, message="not implemented",
+    )
+
+
+def index_identities_locked(config: AppConfig, lease: WriterLease, identities: Sequence[tuple[str, str]]) -> RunResult:
+    return RunResult(
+        outcome="succeeded", reason_code=None, documents_written=0, documents_deleted=0,
+        ingest_errors=0, failed_sources=(), clean=False, index_generation=None, message="not implemented",
+    )
+
+
+def index_identities(config: AppConfig, identities: Sequence[tuple[str, str]], *, wait_seconds: float = 0.0) -> RunResult:
+    return RunResult(
+        outcome="succeeded", reason_code=None, documents_written=0, documents_deleted=0,
+        ingest_errors=0, failed_sources=(), clean=False, index_generation=None, message="not implemented",
+    )
+````
+
+**改成（3/3）：**
+
+<!-- replace-new: src/agent_context/store/sync.py -->
+````python
+def _resolve_target_path(path: Path, cwd: Path) -> Path | None:
+    """Resolves a hook-supplied path relative to the hook's OWN `cwd` (never this
+    process's cwd, spec 6.2 point 2). An existing path is located with a strict
+    canonical resolution; a path that does not exist walks up to the nearest ancestor
+    that still exists and canonicalizes THAT strictly, then reattaches the missing
+    suffix segments (spec: "依最近仍存在的祖先canonical位置接回缺少的路徑段"). Returns
+    None (fail closed) if no step can be verified -- e.g. every ancestor up to the
+    filesystem root is also missing, or an ancestor cannot be stat'd/resolved at all."""
+    absolute = path if path.is_absolute() else (cwd / path)
+    current = absolute
+    missing_segments: list[str] = []
+    while True:
+        try:
+            current.lstat()
+            break
+        except OSError:
+            parent = current.parent
+            if parent == current:
+                return None
+            missing_segments.append(current.name)
+            current = parent
+    try:
+        resolved_ancestor = canonical_path(current, strict=True)
+    except OSError:
+        return None
+    for segment in reversed(missing_segments):
+        resolved_ancestor = resolved_ancestor / segment
+    return resolved_ancestor
+
+
+Identity = tuple[str, str]
+
+
+@dataclass(frozen=True)
+class _Claim:
+    """What one incremental run is answerable for. `claimed` holds every document identity
+    the caller handed over (index_identities) or that the given paths map to under the
+    current plan (index_paths); the run is `succeeded` only when all of them end up
+    processed. `targets` are the claimed identities whose source can be enumerated this
+    run, `blocked_sources` the sources that already make a claimed identity unprocessable.
+    `found_at` is filled for raw paths only: where each identity's path really is."""
+
+    claimed: frozenset[Identity]
+    targets: dict[Identity, SourcePlan]
+    blocked_sources: frozenset[str]
+    found_at: dict[Identity, Path]
+
+
+def _claim_raw_paths(run: PlannedRun, paths: Sequence[Path], cwd: Path) -> _Claim:
+    """Raw path layer (spec 6.2 point 2): a path that cannot be resolved, or that lies
+    outside every root of this plan, claims nothing -- the hook never creates a marker for
+    it, so it is a no-op here too. Only a path that maps to an identity of the current plan
+    becomes a claim. One path can map to several sources (equal or nested roots, a static
+    root over a discovered repo); every identity is claimed once, however many spellings
+    (repeats, symlinks) name the same file."""
+    claimed: set[Identity] = set()
+    targets: dict[Identity, SourcePlan] = {}
+    blocked: set[str] = set()
+    found_at: dict[Identity, Path] = {}
+    for raw_path in paths:
+        resolved = _resolve_target_path(Path(raw_path), cwd)
+        if resolved is None:
+            continue
+        for plan in run.sources:
+            if plan.root_path is None:
+                continue
+            canonical_root = canonical_path(plan.root_path, strict=False)
+            try:
+                relative = resolved.relative_to(canonical_root).as_posix()
+            except ValueError:
+                continue  # this path is not under this plan's root at all
+            identity = (plan.source_root_id, relative)
+            claimed.add(identity)
+            found_at[identity] = resolved
+            if plan.planned_error is not None:
+                blocked.add(plan.source_root_id)  # fail closed for THIS plan only
+            else:
+                targets.setdefault(identity, plan)
+    return _Claim(frozenset(claimed), targets, frozenset(blocked), found_at)
+
+
+def _claim_identities(run: PlannedRun, identities: Sequence[Identity]) -> _Claim:
+    """Identity layer (spec 6.6): the caller already owns these identities (Plan 2b's
+    claimed markers), so every one of them is a claim, and one whose source cannot be
+    restored from the current plan -- gone, planned_error, or no root_path -- stays
+    unprocessed even when another overlapping source covers the same file on disk."""
+    plans = {plan.source_root_id: plan for plan in run.sources}
+    claimed: set[Identity] = set()
+    targets: dict[Identity, SourcePlan] = {}
+    blocked: set[str] = set()
+    for source_root_id, relative_path in identities:
+        identity = (source_root_id, relative_path)
+        claimed.add(identity)
+        plan = plans.get(source_root_id)
+        if plan is None or plan.planned_error is not None or plan.root_path is None:
+            blocked.add(source_root_id)
+        else:
+            targets[identity] = plan
+    return _Claim(frozenset(claimed), targets, frozenset(blocked), {})
+
+
+def _exists_on_disk(path: Path | None) -> bool:
+    if path is None:
+        return False
+    try:
+        path.lstat()
+    except OSError:
+        return False
+    return True
+
+
+def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callable[[PlannedRun], _Claim]) -> RunResult:
+    """The one processing core behind index_paths_locked and index_identities_locked
+    (spec 6.6, incremental). The outcome depends only on the claim: `succeeded` when every
+    claimed identity was processed -- written, deleted, left alone because nothing changed,
+    or recorded in ingest_errors -- and `partial` when some could not be (its source failed
+    to list, has a planned_error, or is not in this plan). Global discovery/ownership gaps
+    that do not touch a claim are reconcile's business and never change the outcome here.
+
+    The DB was checked by the wrapper's preflight before the lock was taken, but another
+    process may have rebuilt it in between, so a missing or unusable DB is still reported
+    as deferred instead of raising."""
+    lease.ensure_active(_writer_lock_path(config))
+    db_path = config.local.db_path
+    try:
+        conn = schema.open_writer(db_path)
+    except FileNotFoundError:
+        return _deferred_result("no_index")
+    except schema.SchemaMismatchError as exc:
+        return _deferred_schema_mismatch(db_path, exc)
+
+    documents_written = 0
+    documents_deleted = 0
+    ingest_errors_count = 0
+    try:
+        try:
+            run = plan_run(config)
+        except (DuplicateSourceRootIdError, RepoIdentityCollisionError) as exc:
+            conn.close()
+            return _failed_result("identity_collision", str(exc))
+
+        normalizer = path_normalizer(run, config)
+        claim = claim_for(run)
+
+        enum_cache: dict[str, EnumerationResult] = {}
+        plans_by_id: dict[str, SourcePlan] = {}
+        for plan in claim.targets.values():
+            if plan.source_root_id not in enum_cache:
+                enum_cache[plan.source_root_id] = enumerate_source(plan)
+                plans_by_id[plan.source_root_id] = plan
+        if enum_cache:
+            _record_observed_manifest(conn, run, list(plans_by_id.values()), enum_cache)
+
+        processed: set[Identity] = set()
+        not_a_document: set[Identity] = set()
+        unlistable_sources: set[str] = set()
+        stored_cache: dict[str, dict[str, StoredDocInfo]] = {}
+        for identity, plan in claim.targets.items():
+            _, relative = identity
+            enum_result = enum_cache[plan.source_root_id]
+            if enum_result.error is not None:
+                unlistable_sources.add(plan.source_root_id)  # fail closed: root could not be listed right now
+                continue
+
+            if plan.source_root_id not in stored_cache:
+                stored_cache[plan.source_root_id] = writer.stored_documents(conn, plan.source_root_id)
+            stored = stored_cache[plan.source_root_id]
+
+            match = next((f for f in enum_result.files if f.relative_path == relative), None)
+            if match is None:
+                if relative in stored:
+                    _delete_one_document(conn, plan.source_root_id, relative)
+                    documents_deleted += 1
+                elif _exists_on_disk(claim.found_at.get(identity)):
+                    # A raw path that is on disk but that the adapter neither lists nor
+                    # stored (exclude hit, include mismatch): outside the whitelist, so it
+                    # has no document identity to report (spec 6.2 point 2).
+                    not_a_document.add(identity)
+                    continue
+                processed.add(identity)
+                continue
+
+            doc = ingest_document(run, plan, match, config)
+            if isinstance(doc, IngestedDocument) and plan.adapter.emits_path_hints and _unchanged_path_hint_doc(doc, stored.get(relative), normalizer):
+                processed.add(identity)
+                continue
+            kind = _apply_one_candidate(conn, doc, plan, normalizer)
+            if kind == "written":
+                documents_written += 1
+            else:
+                ingest_errors_count += 1
+            processed.add(identity)
+    except _TransactionFailed as exc:
+        result = _failed_result(
+            "transaction_failed", str(exc), documents_written=documents_written, documents_deleted=documents_deleted,
+            ingest_errors=ingest_errors_count, index_generation=_current_generation(conn),
+        )
+        conn.close()
+        return result
+    except Exception:
+        conn.close()
+        raise
+
+    new_generation = schema.read_meta(conn)["index_generation"]
+    _checkpoint_best_effort(conn)
+    conn.close()
+
+    unprocessed = claim.claimed - processed - not_a_document
+    return RunResult(
+        outcome="partial" if unprocessed else "succeeded", reason_code=None,
+        documents_written=documents_written, documents_deleted=documents_deleted, ingest_errors=ingest_errors_count,
+        failed_sources=tuple(sorted(claim.blocked_sources | unlistable_sources)), clean=False, index_generation=new_generation,
+        message=f"{len(unprocessed)} claimed document(s) could not be processed" if unprocessed else None,
+        processed=tuple(sorted(processed)),
+    )
+
+
+def index_paths_locked(config: AppConfig, lease: WriterLease, paths: Sequence[Path], *, cwd: Path) -> RunResult:
+    """Raw path layer: maps hook-supplied paths to identities of the current plan, then
+    hands them to the shared core. Requires the DB to exist with a matching schema -- the
+    public wrapper's read-only preflight (spec 6.2 point 4) checks that BEFORE even
+    attempting the lock."""
+    return _index_claim_locked(config, lease, lambda run: _claim_raw_paths(run, paths, cwd))
+
+
+def index_identities_locked(config: AppConfig, lease: WriterLease, identities: Sequence[Identity]) -> RunResult:
+    """Identity layer for callers that already own claimed markers (Plan 2b): the same
+    core, but every identity handed over is a claim, so `processed` is a positive
+    statement about exactly those identities."""
+    return _index_claim_locked(config, lease, lambda run: _claim_identities(run, identities))
+
+
+def _preflight_existing_index(config: AppConfig) -> RunResult | None:
+    """Read-only check BEFORE attempting the writer lock (spec 6.2 point 4): a missing DB,
+    or one whose schema or journal mode does not match, is full-sync's job (rebuild),
+    never something an incremental run tries to fix. Returns None when the DB is usable."""
+    db_path = config.local.db_path
+    if not db_path.exists():
+        return _deferred_result("no_index")
+    try:
+        probe = schema.open_reader(db_path)
+    except (schema.SchemaMismatchError, schema.JournalModeError) as exc:
+        return _deferred_schema_mismatch(db_path, exc)
+    probe.close()
+    return None
+
+
+def _index_with_preflight(config: AppConfig, wait_seconds: float, run_locked: Callable[[WriterLease], RunResult]) -> RunResult:
+    deferred = _preflight_existing_index(config)
+    if deferred is not None:
+        return deferred
+    try:
+        with WriterLock(_writer_lock_path(config), wait_seconds=wait_seconds) as lease:
+            return run_locked(lease)
+    except WriterLockBusy:
+        return _deferred_result("lock_busy", "writer lock busy")
+
+
+def index_paths(config: AppConfig, paths: Sequence[Path], *, cwd: Path, wait_seconds: float = 0.0) -> RunResult:
+    return _index_with_preflight(config, wait_seconds, lambda lease: index_paths_locked(config, lease, paths, cwd=cwd))
+
+
+def index_identities(config: AppConfig, identities: Sequence[Identity], *, wait_seconds: float = 0.0) -> RunResult:
+    return _index_with_preflight(config, wait_seconds, lambda lease: index_identities_locked(config, lease, identities))
+````
+
+
+`schema.open_reader` 先以 immutable 連線確認主檔身分、再以一般唯讀連線讀版本並檢查 journal mode，並新增 `JournalModeError`（見差異第 6 點）：
+
+**找到（1/2）：**
+
+<!-- replace-old: src/agent_context/store/schema.py -->
+````python
+        super().__init__(f"index schema_version mismatch: found {found!r}, expected {expected}")
+````
+
+**改成（1/2）：**
+
+<!-- replace-new: src/agent_context/store/schema.py -->
+````python
+        super().__init__(f"index schema_version mismatch: found {found!r}, expected {expected}")
+
+
+class JournalModeError(RuntimeError):
+    """The database carries our schema_version but is not in WAL journal mode, so it was
+    not left in the state our writer always leaves it in."""
+````
+
+
+**找到（2/2）：**
+
+<!-- replace-old: src/agent_context/store/schema.py -->
+````python
+    Verifies the on-disk journal is WAL (writer's responsibility to have created) and that
+    schema_version matches exactly -- any mismatch, older or newer, is SchemaMismatchError;
+    this module never migrates a reader's view of the schema.
+
+    Uses the same Path.resolve().as_uri() encoding as open_writer(): db_path is never
+    interpolated into the URI string raw.
+    """
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+    conn.execute("PRAGMA query_only=ON")
+    journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    if str(journal_mode).lower() != "wal":
+        conn.close()
+        raise RuntimeError(f"index database is not in WAL journal mode (found {journal_mode!r})")
+    found = _read_schema_version(conn)
+    if found != SCHEMA_VERSION:
+        conn.close()
+        raise SchemaMismatchError(found, SCHEMA_VERSION)
+````
+
+**改成（2/2）：**
+
+<!-- replace-new: src/agent_context/store/schema.py -->
+````python
+    Verifies that schema_version matches exactly -- any mismatch, older, newer or unreadable
+    (including a file that is not an SQLite database), is SchemaMismatchError; this module
+    never migrates a reader's view of the schema. Only then does it verify the on-disk
+    journal is WAL (writer's responsibility to have created), else JournalModeError.
+
+    Opens in two phases. The first, on an immutable connection, only decides whether the
+    main database image is one of ours, so a foreign file is rejected without this module
+    leaving anything next to it. The second is the mode=ro connection that is returned.
+
+    Uses the same Path.resolve().as_uri() encoding as open_writer(): db_path is never
+    interpolated into the URI string raw.
+    """
+    base_uri = db_path.resolve().as_uri()
+    # A mode=ro connection to a WAL-mode file creates -shm and -wal beside it whenever the
+    # directory is writable, even if it only reads, and a rejected foreign file must be left
+    # exactly as found. An immutable connection never creates or consults sidecars, but it
+    # also ignores the WAL, so it can only answer "does the main image carry our meta?" --
+    # never which schema_version is current -- and is never the connection returned.
+    identity_probe = sqlite3.connect(f"{base_uri}?mode=ro&immutable=1", uri=True, isolation_level=None)
+    try:
+        carries_our_meta = _read_schema_version(identity_probe) is not None
+    finally:
+        identity_probe.close()
+    if not carries_our_meta:
+        raise SchemaMismatchError(None, SCHEMA_VERSION)
+
+    conn = sqlite3.connect(f"{base_uri}?mode=ro", uri=True, isolation_level=None)
+    conn.execute("PRAGMA query_only=ON")
+    # The version comes first: a file that is not ours must be reported as such, not as a
+    # journal problem. Neither step writes to the file.
+    found = _read_schema_version(conn)
+    if found != SCHEMA_VERSION:
+        conn.close()
+        raise SchemaMismatchError(found, SCHEMA_VERSION)
+    journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    if str(journal_mode).lower() != "wal":
+        conn.close()
+        raise JournalModeError(f"index database is not in WAL journal mode (found {journal_mode!r})")
+````
+
+
+- [ ] **Step 6：執行測試確認通過**
+
+<!-- run: {"expect": "pass", "contains": ["150 passed"], "key": null} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q -W error tests/store/test_sync_index_paths.py tests/store/test_sync_reconcile.py tests/store/test_sync_rebuild.py tests/store/test_schema.py
+````
+
+Expected: `150 passed`（66 個 index --paths／index_identities／open_reader + 54 個前面 Task 的 reconcile／rebuild 測試 + Part A 的 30 個 schema 測試，確認 `open_reader` 的修改沒有破壞 Part A 既有的斷言）。
+
+- [ ] **Step 7：Commit**
+
+<!-- exec -->
+````bash
+git add src/agent_context/store/sync.py src/agent_context/store/schema.py tests/store/test_sync_index_paths.py
+git commit -q -m "Add index --paths and index_identities" -m "index_paths implements spec 6.2: a read-only preflight that defers without touching the writer lock, hook-cwd path resolution with a nearest-existing-ancestor fallback, and per-SourcePlan handling; paths outside every root or whitelist are no-ops. index_identities shares the same core and reports partial unless every claimed identity was processed (spec 6.6). open_reader checks the main image on an immutable connection before opening mode=ro, so a foreign WAL database is rejected without leaving -shm/-wal beside it."
+````
+
+<!-- verify-task: 9 -->
+
+
+---
 
 ### Task 10：等價性與 fault oracle
 
+**Files：**
+- Test: `tests/store/test_sync_equivalence.py`
+- Test: `tests/store/test_sync_fault_oracle.py`
+
+**Interfaces：**
+
+- Consumes：Task 7–9 的 `sync.rebuild`／`reconcile`／`index_paths`／`index_identities`、`sync.RunResult`；Part A 的 `store.dump.canonical_dump`、`schema.open_reader`／`read_meta`。
+- Produces：只有測試，沒有新的正式程式碼介面。
+
+**骨架原文：**
+
 - 等價性：腳本化變更序列（新增、修改、刪除、搬移、修改 slug alias、修改 policy、修改 override、chunk 常數、adapter version、parser version、repo 消失（乾淨）、static root 移除）每一步後比對「增量（reconcile 或 index --paths）」與「從頭 rebuild」的 `canonical_dump()` 完全一致；`ingest_fingerprint` 每個組成項（spec 3.7 共 7 項，含 slug index 拓撲與 root `canonical` 設定）至少一個腳本。path hint（spec 8.2）另需三個腳本：codex rollout 的 `cwd` 由不存在變成目錄、由目錄變成 git repo、scan root 外的路徑 identity 改變（例如該目錄被 `git init` 或換成另一個 repo）；每步後增量與 rebuild 的 dump 一致。
+- 多重來源命中的等價性：equal-root、nested-root、static root 與 discovered repo 重疊三種設定，各自以 `index --paths` 修改、刪除檔案後，與 rebuild 的 dump 一致。
 - fault oracle（table-driven）：root 列舉失敗、單一文件 parse 失敗、寫入交易中途失敗、既有 DB 的 rebuild 遇不乾淨執行、首次建置遇必要 root 失敗（不發布、無正式檔）、首次建置只有單一文件錯誤（發布為 completed_with_errors 並設 last_clean）、`index --paths` 交易失敗、repo 變 ambiguous／git_error、repo 消失但 discovery 不完整（PRESERVE）、repo 乾淨消失（DELETE）、較舊 schema 經 rebuild 恢復、較新 schema fail closed。每列斷言 DB 內容、`RunResult`（outcome、reason_code、clean）、是否發布新 generation。
+
+
+**與骨架的差異：**
+
+1. **這個 Task 沒有新的實作，所以「預期 FAIL」改以 mutation 取得。** 等價性與 fault oracle 測試驗證的是 Task 7–9 已完成的行為，新增測試當下就會通過；為了證明它們不是空洞的（邏輯寫錯就會失敗），Step 4 會對 `sync.py`（M7 為 `schema.py`）暫時植入七種邏輯錯誤，逐一確認對應測試因語意缺陷而失敗，再以 `git checkout` 還原。
+2. **fault oracle 只含 Part B 擁有的欄位。** spec 8.3 表中的 request、`consecutive_failures`、狀態檔欄位屬 Plan 2b；這裡每一列斷言 DB 內容、`RunResult` 的 `outcome`／`reason_code`／`clean`，以及「是否發布新的 generation」（既有 DB：`index_generation` 是否增加；首次建置：正式檔是否存在）。
+3. **「root 列舉失敗」一列的 `outcome` 是 `partial`**（見 Task 8 差異第 2 點）。
+4. **`index --paths` 等價性的適用範圍。** `index --paths` 只刷新目標路徑所屬的文件。會改變全域 fingerprint 輸入的變更（例如在 scan root 下新增目錄而改變 slug index 拓撲、修改 alias／policy／override、版本常數）會影響其他文件的 fingerprint，這類變更只保證在下一次 reconcile 之後與 rebuild 等價；這符合 spec 6.2「PostToolUse 只是加速，完整性由 reconciliation 保證」。因此以 `index --paths` 作為增量步驟的腳本，只用於不改變全域 fingerprint 輸入的變更；改變全域輸入的腳本一律以 reconcile 作為增量步驟。
+
+**七項 `ingest_fingerprint` 組成項（spec 3.7）與對應的腳本：**
+
+| # | 組成項 | 腳本（`tests/store/test_sync_equivalence.py`） |
+|---|---|---|
+| 1 | adapter 版本 | `test_equivalence_adapter_version_change` |
+| 2 | chunker 版本與設定 | `test_equivalence_chunker_version_change`、`test_equivalence_chunk_max_chars_change` |
+| 3 | policy hash | `test_equivalence_policy_change` |
+| 4 | override hash | `test_equivalence_override_change` |
+| 5 | ownership resolver 指紋（alias 集合與 slug index 拓撲） | `test_equivalence_slug_alias_change`、`test_equivalence_repo_vanishes_cleanly`（repo 消失改變 slug index 拓撲） |
+| 6 | schema parser 版本 | `test_equivalence_parser_version_change` |
+| 7 | root `canonical` 設定 | `test_equivalence_root_canonical_flag_change` |
+
+其餘腳本：新增／修改／刪除／搬移（`test_equivalence_add_modify_delete_move`）、static root 從設定移除、path hint 三個腳本（cwd 由不存在變成目錄、由目錄變成 git repo、scan root 外的路徑 identity 改變）、「連續兩次無變更 reconcile 第二次 0 寫入且 generation 不變」的回歸測試（cwd 位於 scan root 下，使 `ownership_evidence` 真的含有會被正規化的絕對路徑）、三種多重來源命中設定（equal-root、nested-root、static root 與 discovered repo 重疊）各自以 `index --paths` 修改再刪除檔案後與 rebuild 比對。
+
+**撰寫腳本時發現的行為（已寫進測試註解）：** `build_slug_index` 會索引 scan root 下的**目錄**，所以在 scan root 底下新增一個**全新的子目錄**本身就會改變 slug index 拓撲與全域 `ownership_fingerprint`；這個變化只有完整 reconcile 會傳播到其他文件，`index --paths` 依設計只處理指定路徑（spec 6.2：「PostToolUse 只是加速，完整性由 reconciliation 保證」）。因此「static root 與 repo 重疊」腳本把新檔案放在**既有**目錄內，等價性斷言才對 `index --paths` 有意義。
+
+- [ ] **Step 1：寫 `tests/store/test_sync_equivalence.py`（新檔案，完整內容）**
+
+比對方式：每一步變更後，對同一份來源目錄另建一個全新、拋棄式的 DB 做 `rebuild`，要求它的 `canonical_dump()` 與增量更新後的 DB 完全相等。
+
+<!-- write: tests/store/test_sync_equivalence.py -->
+````python
+"""Task 10: equivalence between a from-scratch rebuild and an incremental update
+(reconcile or index --paths) after one scripted change, for every ingest_fingerprint
+component (spec 3.7, 7 items) plus the path-hint and multi-source-overlap cases spec 8.2
+calls out by name. Each step compares canonical_dump() of the incrementally-updated DB
+against a FRESH rebuild (into a separate, disposable DB) of the exact same source trees.
+"""
+from __future__ import annotations
+
+import dataclasses
+import shutil
+from pathlib import Path
+
+from agent_context.config.models import (
+    AppConfig,
+    DiscoveredSource,
+    DocumentOverride,
+    LocalConfig,
+    Overrides,
+    ScanRoot,
+    SourceKindPolicy,
+    SourceRoot,
+    WakeSettings,
+)
+from agent_context.metadata.enums import Authority, Lifecycle, RetrievalPolicy, Scope
+from agent_context.store import schema, sync
+from agent_context.store.dump import canonical_dump
+
+
+def _approved_policy(**overrides):
+    base = dict(
+        source_kind="approved_memory", authority_ceiling=Authority.APPROVED, default_authority=Authority.APPROVED,
+        default_scope=Scope.GLOBAL, default_policy=RetrievalPolicy.AUTO_BODY,
+        include_globs=("*.md",), exclude_globs=(), status_map={}, max_file_bytes=1_000_000, chunked=False,
+    )
+    base.update(overrides)
+    return SourceKindPolicy(**base)
+
+
+def _superpowers_policy():
+    return SourceKindPolicy(
+        source_kind="superpowers_docs", authority_ceiling=Authority.ARTIFACT, default_authority=Authority.ARTIFACT,
+        default_scope=Scope.PROJECT, default_policy=RetrievalPolicy.MANUAL_ONLY,
+        include_globs=("docs/superpowers/plans/*.md", "docs/superpowers/specs/*.md"), exclude_globs=(),
+        status_map={}, max_file_bytes=1_000_000, chunked=False,
+    )
+
+
+def _codex_policy():
+    return SourceKindPolicy(
+        source_kind="codex_rollout_summaries", authority_ceiling=Authority.ARTIFACT, default_authority=Authority.ARTIFACT,
+        default_scope=Scope.PROJECT, default_policy=RetrievalPolicy.MANUAL_ONLY,
+        include_globs=("*.md",), exclude_globs=(), status_map={}, max_file_bytes=1_000_000, chunked=False,
+    )
+
+
+def _config(tmp_path, *, label="main", roots=(), scan_roots=(), discovered_sources=(), overrides=None, approved_policy=None):
+    policies = {
+        "approved_memory": approved_policy or _approved_policy(), "superpowers_docs": _superpowers_policy(),
+        "codex_rollout_summaries": _codex_policy(),
+    }
+    local = LocalConfig(
+        roots=tuple(roots), scan_roots=tuple(scan_roots), discovered_sources=tuple(discovered_sources), wake=WakeSettings(),
+        state_dir=tmp_path / f"state-{label}", db_path=tmp_path / f"state-{label}" / "index.db",
+    )
+    return AppConfig(policies=policies, overrides=overrides or Overrides(documents={}, claude_slug_aliases={}), local=local)
+
+
+def _write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+def _dump(db_path: Path) -> dict:
+    conn = schema.open_reader(db_path)
+    try:
+        return canonical_dump(conn)
+    finally:
+        conn.close()
+
+
+def _assert_matches_fresh_rebuild(config: AppConfig, tmp_path: Path, step_label: str) -> None:
+    """The equivalence oracle: rebuild the SAME source trees from scratch into a brand
+    new, disposable DB, and require its canonical_dump() to equal the incrementally
+    updated one byte-for-byte (dict-for-dict -- canonical_dump() already returns
+    deterministically ordered lists)."""
+    control = dataclasses.replace(
+        config, local=dataclasses.replace(config.local, state_dir=tmp_path / f"control-{step_label}", db_path=tmp_path / f"control-{step_label}" / "index.db")
+    )
+    result = sync.rebuild(control)
+    assert result.outcome in ("succeeded", "completed_with_errors"), (step_label, result)
+    assert _dump(config.local.db_path) == _dump(control.local.db_path), step_label
+
+
+def test_equivalence_add_modify_delete_move(tmp_path):
+    config = _config(tmp_path, roots=[SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)])
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody one.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "initial")
+
+    _write(tmp_path / "approved" / "b.md", b"---\nname: b\n---\nBody two.\n")  # add
+    assert sync.reconcile(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "add")
+
+    (tmp_path / "approved" / "a.md").write_bytes(b"---\nname: a\n---\nChanged body.\n")  # modify
+    assert sync.reconcile(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "modify")
+
+    (tmp_path / "approved" / "b.md").unlink()  # delete
+    assert sync.reconcile(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "delete")
+
+    (tmp_path / "approved" / "a.md").rename(tmp_path / "approved" / "a-renamed.md")  # move = delete+add
+    assert sync.reconcile(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "move")
+
+
+def test_equivalence_slug_alias_change(tmp_path, gitutil):
+    repo = tmp_path / "scan" / "repo-a"
+    gitutil.init_repo(repo)
+    _write(repo / "docs" / "superpowers" / "plans" / "p.md", b"---\nname: p\n---\nBody.\n")
+    scan_root = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    discovered = [DiscoveredSource(kind="superpowers_docs", scan_root_id="scan")]
+    config = _config(tmp_path, scan_roots=[scan_root], discovered_sources=discovered)
+    assert sync.rebuild(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "before-alias")
+
+    config_with_alias = _config(
+        tmp_path, scan_roots=[scan_root], discovered_sources=discovered,
+        overrides=Overrides(documents={}, claude_slug_aliases={"myproject": "repo-a"}),
+    )
+    assert sync.reconcile(config_with_alias).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config_with_alias, tmp_path, "after-alias")
+
+
+def test_equivalence_policy_change(tmp_path):
+    root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
+    config = _config(tmp_path, roots=[root])
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "before-policy")
+
+    changed_config = _config(tmp_path, roots=[root], approved_policy=_approved_policy(default_scope=Scope.PROJECT))
+    assert sync.reconcile(changed_config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(changed_config, tmp_path, "after-policy")
+
+
+def test_equivalence_override_change(tmp_path):
+    root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
+    config = _config(tmp_path, roots=[root])
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "before-override")
+
+    override = DocumentOverride(source_root_id="approved-memory", relative_path="a.md", authority=Authority.APPROVED, lifecycle=Lifecycle.ACTIVE, scope=None, retrieval_policy=None)
+    overridden_config = _config(tmp_path, roots=[root], overrides=Overrides(documents={("approved-memory", "a.md"): override}, claude_slug_aliases={}))
+    assert sync.reconcile(overridden_config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(overridden_config, tmp_path, "after-override")
+
+
+def test_equivalence_chunk_max_chars_change(tmp_path, monkeypatch):
+    root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
+    config = _config(tmp_path, roots=[root])
+    _write(tmp_path / "approved" / "a.md", ("---\nname: a\n---\n" + "word " * 500 + "\n").encode())
+    assert sync.rebuild(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "before-chunkchars")
+
+    import agent_context.fingerprint as fingerprint_module
+
+    monkeypatch.setattr(fingerprint_module, "DEFAULT_CHUNK_MAX_CHARS", fingerprint_module.DEFAULT_CHUNK_MAX_CHARS // 2)
+    assert sync.reconcile(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "after-chunkchars")
+
+
+def test_equivalence_chunker_version_change(tmp_path, monkeypatch):
+    root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
+    config = _config(tmp_path, roots=[root])
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "before-chunkver")
+
+    import agent_context.fingerprint as fingerprint_module
+
+    monkeypatch.setattr(fingerprint_module, "CHUNKER_VERSION", fingerprint_module.CHUNKER_VERSION + "-test")
+    assert sync.reconcile(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "after-chunkver")
+
+
+def test_equivalence_adapter_version_change(tmp_path, monkeypatch):
+    root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
+    config = _config(tmp_path, roots=[root])
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "before-adapterver")
+
+    from agent_context.adapters import ADAPTERS
+
+    adapter = ADAPTERS["approved_memory"]
+    monkeypatch.setattr(adapter, "version", adapter.version + "-test")
+    assert sync.reconcile(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "after-adapterver")
+
+
+def test_equivalence_parser_version_change(tmp_path, monkeypatch):
+    root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
+    config = _config(tmp_path, roots=[root])
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "before-parserver")
+
+    import agent_context.fingerprint as fingerprint_module
+
+    monkeypatch.setattr(fingerprint_module, "FRONTMATTER_PARSER_VERSION", fingerprint_module.FRONTMATTER_PARSER_VERSION + "-test")
+    assert sync.reconcile(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "after-parserver")
+
+
+def test_equivalence_root_canonical_flag_change(tmp_path):
+    root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
+    config = _config(tmp_path, roots=[root])
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "before-canonical")
+
+    non_canonical_root = dataclasses.replace(root, canonical=False)
+    config_flipped = _config(tmp_path, roots=[non_canonical_root])
+    assert sync.reconcile(config_flipped).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config_flipped, tmp_path, "after-canonical")
+
+
+def test_equivalence_repo_vanishes_cleanly(tmp_path, gitutil):
+    repo = tmp_path / "scan" / "repo-a"
+    gitutil.init_repo(repo)
+    _write(repo / "docs" / "superpowers" / "plans" / "p.md", b"---\nname: p\n---\nBody.\n")
+    scan_root = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    discovered = [DiscoveredSource(kind="superpowers_docs", scan_root_id="scan")]
+    config = _config(tmp_path, scan_roots=[scan_root], discovered_sources=discovered)
+    assert sync.rebuild(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "before-repo-vanish")
+
+    shutil.rmtree(repo)
+    assert sync.reconcile(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "after-repo-vanish")
+
+
+def test_equivalence_static_root_removed_from_config(tmp_path):
+    root_a = SourceRoot(source_root_id="a", kind="approved_memory", path=tmp_path / "a", canonical=True, required=True)
+    root_b = SourceRoot(source_root_id="b", kind="approved_memory", path=tmp_path / "b", canonical=True, required=True)
+    config = _config(tmp_path, roots=[root_a, root_b])
+    _write(tmp_path / "a" / "x.md", b"---\nname: x\n---\nBody.\n")
+    _write(tmp_path / "b" / "y.md", b"---\nname: y\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "before-root-removed")
+
+    config_without_b = _config(tmp_path, roots=[root_a])
+    assert sync.reconcile(config_without_b).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config_without_b, tmp_path, "after-root-removed")
+
+
+# ---------------------------------------------------------------------------
+# Path-hint equivalence scenarios (spec 8.2)
+# ---------------------------------------------------------------------------
+
+
+def _write_codex_rollout(path: Path, cwd: str, body: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"thread_id: t1\ncwd: {cwd}\ngit_branch: main\n\n{body}\n", encoding="utf-8")
+
+
+def test_equivalence_path_hint_cwd_goes_from_missing_to_a_directory(tmp_path):
+    root = SourceRoot(source_root_id="codex-rollouts", kind="codex_rollout_summaries", path=tmp_path / "rollouts", canonical=False, required=True)
+    config = _config(tmp_path, roots=[root])
+    target_cwd = tmp_path / "project-a"
+    _write_codex_rollout(tmp_path / "rollouts" / "a.md", str(target_cwd), "Summary.")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "cwd-missing")
+
+    target_cwd.mkdir()
+    assert sync.reconcile(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "cwd-now-a-directory")
+
+
+def test_equivalence_path_hint_cwd_goes_from_directory_to_git_repo(tmp_path, gitutil):
+    root = SourceRoot(source_root_id="codex-rollouts", kind="codex_rollout_summaries", path=tmp_path / "rollouts", canonical=False, required=True)
+    config = _config(tmp_path, roots=[root])
+    target_cwd = tmp_path / "project-a"
+    target_cwd.mkdir()
+    _write_codex_rollout(tmp_path / "rollouts" / "a.md", str(target_cwd), "Summary.")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "cwd-directory")
+
+    gitutil.init_repo(target_cwd)
+    assert sync.reconcile(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "cwd-now-a-repo")
+
+
+def test_equivalence_path_hint_identity_changes_outside_any_scan_root(tmp_path, gitutil):
+    root = SourceRoot(source_root_id="codex-rollouts", kind="codex_rollout_summaries", path=tmp_path / "rollouts", canonical=False, required=True)
+    config = _config(tmp_path, roots=[root])
+    target_cwd = tmp_path / "somewhere-else"
+    gitutil.init_repo(target_cwd)
+    _write_codex_rollout(tmp_path / "rollouts" / "a.md", str(target_cwd), "Summary.")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "cwd-repo-one")
+
+    shutil.rmtree(target_cwd)
+    gitutil.init_repo(target_cwd)  # a DIFFERENT repo identity at the same path
+    assert sync.reconcile(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "cwd-repo-two")
+
+
+def test_equivalence_path_hint_two_clean_reconciles_in_a_row_do_not_rewrite(tmp_path):
+    # spec 8.2's explicit regression case: evidence containing a known absolute path
+    # (the cwd, which lives under a configured scan root so path_normalizer() actually
+    # tokenizes it in ownership_evidence) must settle after one reconcile -- a second,
+    # back-to-back reconcile with nothing changed must write 0 documents and leave
+    # index_generation untouched.
+    scan_root = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    project_cwd = tmp_path / "scan" / "project-a"
+    project_cwd.mkdir(parents=True)
+    root = SourceRoot(source_root_id="codex-rollouts", kind="codex_rollout_summaries", path=tmp_path / "rollouts", canonical=False, required=True)
+    config = _config(tmp_path, roots=[root], scan_roots=[scan_root])
+    _write_codex_rollout(tmp_path / "rollouts" / "a.md", str(project_cwd), "Summary referencing an absolute path.")
+
+    first = sync.rebuild(config)
+    assert first.outcome == "succeeded"
+    gen_after_rebuild = first.index_generation
+
+    once = sync.reconcile(config)
+    assert once.documents_written == 0
+    assert once.index_generation == gen_after_rebuild
+
+    twice = sync.reconcile(config)
+    assert twice.documents_written == 0
+    assert twice.index_generation == gen_after_rebuild
+
+
+# ---------------------------------------------------------------------------
+# Multi-source-overlap equivalence (index --paths vs. rebuild)
+# ---------------------------------------------------------------------------
+
+
+def _recursive_approved_policy():
+    return _approved_policy(include_globs=("**/*.md",))
+
+
+def test_equivalence_index_paths_equal_static_roots(tmp_path):
+    shared = tmp_path / "shared"
+    root_a = SourceRoot(source_root_id="root-a", kind="approved_memory", path=shared, canonical=True, required=True)
+    root_b = SourceRoot(source_root_id="root-b", kind="approved_memory", path=shared, canonical=True, required=True)
+    config = _config(tmp_path, roots=[root_a, root_b])
+    _write(shared / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "equalroot-initial")
+
+    _write(shared / "b.md", b"---\nname: b\n---\nBody two.\n")
+    assert sync.index_paths(config, [shared / "b.md"], cwd=tmp_path).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "equalroot-added")
+
+    (shared / "a.md").unlink()
+    assert sync.index_paths(config, [shared / "a.md"], cwd=tmp_path).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "equalroot-deleted")
+
+
+def test_equivalence_index_paths_nested_roots(tmp_path):
+    outer_dir = tmp_path / "outer"
+    inner_dir = outer_dir / "inner"
+    outer_root = SourceRoot(source_root_id="outer", kind="approved_memory", path=outer_dir, canonical=True, required=True)
+    inner_root = SourceRoot(source_root_id="inner", kind="approved_memory", path=inner_dir, canonical=True, required=True)
+    config = _config(tmp_path, roots=[outer_root, inner_root], approved_policy=_recursive_approved_policy())
+    _write(outer_dir / "top.md", b"---\nname: top\n---\nBody.\n")
+    _write(inner_dir / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "nested-initial")
+
+    _write(inner_dir / "b.md", b"---\nname: b\n---\nBody two.\n")
+    assert sync.index_paths(config, [inner_dir / "b.md"], cwd=tmp_path).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "nested-added")
+
+    (inner_dir / "a.md").unlink()
+    assert sync.index_paths(config, [inner_dir / "a.md"], cwd=tmp_path).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "nested-deleted")
+
+
+def test_equivalence_index_paths_static_root_overlapping_discovered_repo(tmp_path, gitutil):
+    repo = tmp_path / "scan" / "repo-a"
+    gitutil.init_repo(repo)
+    _write(repo / "docs" / "superpowers" / "plans" / "p.md", b"---\nname: p\n---\nBody.\n")
+    scan_root = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    discovered = [DiscoveredSource(kind="superpowers_docs", scan_root_id="scan")]
+    static_root = SourceRoot(source_root_id="static-over-repo", kind="approved_memory", path=repo, canonical=False, required=True)
+    config = _config(tmp_path, roots=[static_root], scan_roots=[scan_root], discovered_sources=discovered, approved_policy=_recursive_approved_policy())
+    assert sync.rebuild(config).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "overlap-initial")
+
+    # The new file goes into the SAME directory p.md already lives in (not a brand new
+    # subdirectory): build_slug_index() indexes DIRECTORIES under the scan root, so a new
+    # subdirectory would itself change the slug index topology -- a scan-root-wide
+    # ownership_fingerprint change that only a full reconcile (not index --paths, by
+    # design -- spec 6.2's "完整性由reconciliation保證") propagates to OTHER documents.
+    # Keeping this step inside an existing directory isolates the thing index --paths
+    # actually promises: equivalence for the one path it was given.
+    new_file = repo / "docs" / "superpowers" / "plans" / "s.md"
+    _write(new_file, b"---\nname: s\n---\nBody.\n")
+    assert sync.index_paths(config, [new_file], cwd=tmp_path).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "overlap-added")
+
+    new_file.unlink()
+    assert sync.index_paths(config, [new_file], cwd=tmp_path).outcome == "succeeded"
+    _assert_matches_fresh_rebuild(config, tmp_path, "overlap-deleted")
+````
+
+
+- [ ] **Step 2：執行測試確認通過（驗證 Task 7–9 的既有行為）**
+
+<!-- run: {"expect": "pass", "contains": ["18 passed"], "key": null} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q -W error tests/store/test_sync_equivalence.py
+````
+
+Expected: `18 passed`。
+
+- [ ] **Step 3：寫 `tests/store/test_sync_fault_oracle.py`（新檔案，完整內容）並執行**
+
+以 `_Fault` 資料列 + `pytest.mark.parametrize` 的 table-driven 形式，共 12 列：root 列舉失敗（reconcile）、單一文件 parse 失敗、reconcile 寫入交易中途失敗、既有 DB 的 rebuild 遇不乾淨執行、首次建置遇必要 root 失敗（不發布、無正式檔）、首次建置只有單一文件錯誤（發布為 `completed_with_errors` 並設 `last_clean_generation`）、`index --paths` 交易失敗、repo 變 git_error、repo 消失但 discovery 不完整（PRESERVE）、repo 乾淨消失（DELETE）、較舊 schema 經 rebuild 恢復、較新 schema fail closed。
+
+<!-- write: tests/store/test_sync_fault_oracle.py -->
+````python
+"""Task 10: table-driven fault oracle (spec 8.3, restricted to the rows Part B owns --
+request/marker/wake-token/status-file columns belong to Plan 2b). Every row declares the
+expected RunResult (outcome, reason_code, clean), whether a new index generation was
+published, and a data assertion over the DB before/after the faulty run.
+"""
+from __future__ import annotations
+
+import shutil
+import sqlite3
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from agent_context.config.models import (
+    AppConfig,
+    DiscoveredSource,
+    LocalConfig,
+    Overrides,
+    ScanRoot,
+    SourceKindPolicy,
+    SourceRoot,
+    WakeSettings,
+)
+from agent_context.metadata.enums import Authority, RetrievalPolicy, Scope
+from agent_context.store import schema, sync
+from agent_context.store.dump import canonical_dump
+
+
+def _approved_policy():
+    return SourceKindPolicy(
+        source_kind="approved_memory", authority_ceiling=Authority.APPROVED, default_authority=Authority.APPROVED,
+        default_scope=Scope.GLOBAL, default_policy=RetrievalPolicy.AUTO_BODY,
+        include_globs=("*.md",), exclude_globs=(), status_map={}, max_file_bytes=1_000_000, chunked=False,
+    )
+
+
+def _superpowers_policy():
+    return SourceKindPolicy(
+        source_kind="superpowers_docs", authority_ceiling=Authority.ARTIFACT, default_authority=Authority.ARTIFACT,
+        default_scope=Scope.PROJECT, default_policy=RetrievalPolicy.MANUAL_ONLY,
+        include_globs=("docs/superpowers/plans/*.md", "docs/superpowers/specs/*.md"), exclude_globs=(),
+        status_map={}, max_file_bytes=1_000_000, chunked=False,
+    )
+
+
+def _config(tmp_path, roots=(), scan_roots=(), discovered_sources=()):
+    local = LocalConfig(
+        roots=tuple(roots), scan_roots=tuple(scan_roots), discovered_sources=tuple(discovered_sources), wake=WakeSettings(),
+        state_dir=tmp_path / "state", db_path=tmp_path / "state" / "index.db",
+    )
+    return AppConfig(
+        policies={"approved_memory": _approved_policy(), "superpowers_docs": _superpowers_policy()},
+        overrides=Overrides(documents={}, claude_slug_aliases={}), local=local,
+    )
+
+
+def _write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+@dataclass(frozen=True)
+class _Snapshot:
+    dump: dict
+    meta: dict
+
+
+def _snapshot(db_path: Path) -> _Snapshot | None:
+    if not db_path.exists():
+        return None
+    # A plain read-only connection, not schema.open_reader(): the schema-version rows of
+    # the table must still be inspectable when the on-disk version is older or newer.
+    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        return _Snapshot(dump=canonical_dump(conn), meta=dict(schema.read_meta(conn)))
+    finally:
+        conn.close()
+
+
+@dataclass(frozen=True)
+class _Prepared:
+    config: AppConfig
+    act: Callable[[], sync.RunResult]
+    check: Callable[[_Snapshot | None, _Snapshot | None], None]
+
+
+@dataclass(frozen=True)
+class _Fault:
+    name: str
+    prepare: Callable[..., _Prepared]
+    outcome: str
+    reason_code: str | None
+    clean: bool
+    published: bool
+    """True iff the run must leave a NEW index generation visible to readers: for an
+    existing DB, meta.index_generation grew; for a first build, the DB file now exists."""
+
+
+def _approved_root(tmp_path, source_root_id="approved-memory", dirname="approved", required=True):
+    return SourceRoot(source_root_id=source_root_id, kind="approved_memory", path=tmp_path / dirname, canonical=True, required=required)
+
+
+def _repo_config(tmp_path, gitutil):
+    repo = tmp_path / "scan" / "repo-a"
+    gitutil.init_repo(repo)
+    _write(repo / "docs" / "superpowers" / "plans" / "p.md", b"---\nname: p\n---\nBody.\n")
+    scan_root = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    discovered = [DiscoveredSource(kind="superpowers_docs", scan_root_id="scan")]
+    return repo, _config(tmp_path, scan_roots=[scan_root], discovered_sources=discovered)
+
+
+def _old_schema_db(config):
+    config.local.db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(config.local.db_path), isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    schema.create_schema(conn)
+    return conn
+
+
+def _prepare_root_enumeration_failure(tmp_path, gitutil, monkeypatch):
+    config = _config(tmp_path, roots=[_approved_root(tmp_path), _approved_root(tmp_path, "second", "second")])
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    _write(tmp_path / "second" / "s.md", b"---\nname: s\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    shutil.rmtree(tmp_path / "second")
+    _write(tmp_path / "approved" / "b.md", b"---\nname: b\n---\nBody two.\n")
+
+    def check(before, after):
+        paths = {(d["source_root_id"], d["relative_path"]) for d in after.dump["documents"]}
+        assert ("second", "s.md") in paths  # the failed root's old data is kept
+        assert ("approved-memory", "b.md") in paths  # the healthy root still updates
+
+    return _Prepared(config, lambda: sync.reconcile(config), check)
+
+
+def _prepare_single_document_parse_failure(tmp_path, gitutil, monkeypatch):
+    config = _config(tmp_path, roots=[_approved_root(tmp_path)])
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _write(tmp_path / "approved" / "a.md", b"\xff\xfe not utf-8")
+
+    def check(before, after):
+        assert after.dump["documents"] == []  # the stale good version is removed
+        assert [e["relative_path"] for e in after.dump["ingest_errors"]] == ["a.md"]
+
+    return _Prepared(config, lambda: sync.reconcile(config), check)
+
+
+def _prepare_reconcile_write_transaction_failure(tmp_path, gitutil, monkeypatch):
+    config = _config(tmp_path, roots=[_approved_root(tmp_path)])
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nChanged.\n")
+
+    def _boom(conn, doc, *, source_kind, normalizer):
+        raise RuntimeError("simulated mid-transaction failure")
+
+    monkeypatch.setattr(sync.writer, "apply_document", _boom)
+
+    def check(before, after):
+        assert after.dump == before.dump  # rolled back: the old version is untouched
+
+    return _Prepared(config, lambda: sync.reconcile(config), check)
+
+
+def _prepare_rebuild_existing_db_not_clean(tmp_path, gitutil, monkeypatch):
+    config = _config(tmp_path, roots=[_approved_root(tmp_path)])
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    shutil.rmtree(tmp_path / "approved")
+
+    def check(before, after):
+        assert after.dump == before.dump
+        assert after.meta == before.meta
+
+    return _Prepared(config, lambda: sync.rebuild(config), check)
+
+
+def _prepare_first_build_required_root_failure(tmp_path, gitutil, monkeypatch):
+    config = _config(tmp_path, roots=[_approved_root(tmp_path)])
+
+    def check(before, after):
+        assert before is None and after is None  # no formal DB file was ever published
+        leftovers = [p.name for p in config.local.state_dir.iterdir() if ".build-" in p.name] if config.local.state_dir.exists() else []
+        assert leftovers == []
+
+    return _Prepared(config, lambda: sync.rebuild(config), check)
+
+
+def _prepare_first_build_single_document_error(tmp_path, gitutil, monkeypatch):
+    config = _config(tmp_path, roots=[_approved_root(tmp_path)])
+    _write(tmp_path / "approved" / "good.md", b"---\nname: good\n---\nBody.\n")
+    _write(tmp_path / "approved" / "bad.md", b"\xff\xfe not utf-8")
+
+    def check(before, after):
+        assert before is None
+        assert after.meta["last_clean_generation"] == after.meta["index_generation"]
+        assert len(after.dump["ingest_errors"]) == 1
+
+    return _Prepared(config, lambda: sync.rebuild(config), check)
+
+
+def _prepare_index_paths_transaction_failure(tmp_path, gitutil, monkeypatch):
+    config = _config(tmp_path, roots=[_approved_root(tmp_path)])
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nChanged.\n")
+
+    def _boom(conn, doc, *, source_kind, normalizer):
+        raise RuntimeError("simulated mid-transaction failure")
+
+    monkeypatch.setattr(sync.writer, "apply_document", _boom)
+
+    def check(before, after):
+        assert after.dump == before.dump
+
+    return _Prepared(config, lambda: sync.index_paths(config, [tmp_path / "approved" / "a.md"], cwd=tmp_path), check)
+
+
+def _prepare_repo_becomes_git_error(tmp_path, gitutil, monkeypatch):
+    repo, config = _repo_config(tmp_path, gitutil)
+    assert sync.rebuild(config).outcome == "succeeded"
+    (repo / ".git" / "HEAD").write_text("not a valid HEAD\n", encoding="utf-8")
+
+    def check(before, after):
+        assert after.dump["documents"] == before.dump["documents"]
+        assert {r["source_root_id"] for r in before.dump["source_roots"]} <= {r["source_root_id"] for r in after.dump["source_roots"]}
+        assert {r["repo_identity"] for r in before.dump["repos"]} <= {r["repo_identity"] for r in after.dump["repos"]}
+
+    return _Prepared(config, lambda: sync.reconcile(config), check)
+
+
+def _prepare_repo_vanishes_with_incomplete_discovery(tmp_path, gitutil, monkeypatch):
+    repo, clean_config = _repo_config(tmp_path, gitutil)
+    assert sync.rebuild(clean_config).outcome == "succeeded"
+    broken = ScanRoot(scan_root_id="broken", path=tmp_path / "does-not-exist", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    config = _config(
+        tmp_path, scan_roots=[*clean_config.local.scan_roots, broken],
+        discovered_sources=[*clean_config.local.discovered_sources, DiscoveredSource(kind="superpowers_docs", scan_root_id="broken")],
+    )
+    shutil.rmtree(repo)
+
+    def check(before, after):
+        assert after.dump["documents"] == before.dump["documents"]  # PRESERVE
+        # The broken scan root adds its own "scan-root-error" source row; every row that
+        # existed before must still be there.
+        assert all(row in after.dump["source_roots"] for row in before.dump["source_roots"])
+        assert after.dump["repos"] == before.dump["repos"]
+
+    return _Prepared(config, lambda: sync.reconcile(config), check)
+
+
+def _prepare_repo_vanishes_cleanly(tmp_path, gitutil, monkeypatch):
+    repo, config = _repo_config(tmp_path, gitutil)
+    assert sync.rebuild(config).outcome == "succeeded"
+    shutil.rmtree(repo)
+
+    def check(before, after):
+        assert before.dump["documents"] != []
+        assert after.dump["documents"] == []  # DELETE: documents, source_roots and repos go together
+        assert after.dump["source_roots"] == []
+        assert after.dump["repos"] == []
+
+    return _Prepared(config, lambda: sync.reconcile(config), check)
+
+
+def _prepare_older_schema_recovers_through_rebuild(tmp_path, gitutil, monkeypatch):
+    config = _config(tmp_path, roots=[_approved_root(tmp_path)])
+    conn = _old_schema_db(config)
+    conn.execute("UPDATE meta SET schema_version = 0")
+    conn.close()
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+
+    def check(before, after):
+        assert after.meta["schema_version"] == schema.SCHEMA_VERSION
+        assert [d["relative_path"] for d in after.dump["documents"]] == ["a.md"]
+
+    return _Prepared(config, lambda: sync.rebuild(config), check)
+
+
+def _prepare_newer_schema_fails_closed(tmp_path, gitutil, monkeypatch):
+    config = _config(tmp_path, roots=[_approved_root(tmp_path)])
+    conn = _old_schema_db(config)
+    conn.execute(f"UPDATE meta SET schema_version = {schema.SCHEMA_VERSION + 1}")
+    conn.close()
+    _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
+
+    def check(before, after):
+        raw = sqlite3.connect(f"{config.local.db_path.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            assert raw.execute("SELECT schema_version FROM meta").fetchone()[0] == schema.SCHEMA_VERSION + 1
+            assert raw.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 0
+        finally:
+            raw.close()
+
+    return _Prepared(config, lambda: sync.rebuild(config), check)
+
+
+_FAULTS = (
+    _Fault("root_enumeration_failure_reconcile", _prepare_root_enumeration_failure, "partial", None, False, True),
+    _Fault("single_document_parse_failure", _prepare_single_document_parse_failure, "completed_with_errors", None, True, True),
+    _Fault("reconcile_write_transaction_failure", _prepare_reconcile_write_transaction_failure, "failed", "transaction_failed", False, False),
+    _Fault("rebuild_existing_db_not_clean", _prepare_rebuild_existing_db_not_clean, "failed", "incomplete_run", False, False),
+    _Fault("first_build_required_root_failure", _prepare_first_build_required_root_failure, "failed", "incomplete_run", False, False),
+    _Fault("first_build_single_document_error", _prepare_first_build_single_document_error, "completed_with_errors", None, True, True),
+    _Fault("index_paths_transaction_failure", _prepare_index_paths_transaction_failure, "failed", "transaction_failed", False, False),
+    _Fault("repo_becomes_git_error", _prepare_repo_becomes_git_error, "partial", None, False, False),
+    _Fault("repo_vanishes_with_incomplete_discovery", _prepare_repo_vanishes_with_incomplete_discovery, "partial", None, False, False),
+    _Fault("repo_vanishes_cleanly", _prepare_repo_vanishes_cleanly, "succeeded", None, True, True),
+    _Fault("older_schema_recovers_through_rebuild", _prepare_older_schema_recovers_through_rebuild, "succeeded", None, True, True),
+    _Fault("newer_schema_fails_closed", _prepare_newer_schema_fails_closed, "failed", "schema_newer", False, False),
+)
+
+
+@pytest.mark.parametrize("fault", _FAULTS, ids=lambda fault: fault.name)
+def test_fault_oracle(fault, tmp_path, gitutil, monkeypatch):
+    prepared = fault.prepare(tmp_path, gitutil, monkeypatch)
+    before = _snapshot(prepared.config.local.db_path)
+
+    result = prepared.act()
+    after = _snapshot(prepared.config.local.db_path)
+
+    assert result.outcome == fault.outcome
+    assert result.reason_code == fault.reason_code
+    assert result.clean is fault.clean
+    if before is None:
+        assert (after is not None) is fault.published
+    elif after is not None and after.meta["schema_version"] == before.meta["schema_version"]:
+        assert (after.meta["index_generation"] > before.meta["index_generation"]) is fault.published
+    prepared.check(before, after)
+````
+
+
+<!-- run: {"expect": "pass", "contains": ["12 passed"], "key": null} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q -W error tests/store/test_sync_fault_oracle.py
+````
+
+Expected: `12 passed`。
+
+- [ ] **Step 4：Mutation 驗證——邏輯寫錯就必須失敗**
+
+以下七組各自：對 `src/agent_context/store/sync.py`（M7 為 `src/agent_context/store/schema.py`）套用一個邏輯錯誤 → 執行對應測試確認 FAIL → `git checkout` 還原。
+
+**M1：停用「`ingest_fingerprint` 改變就重新 ingest」的候選條件（fingerprint 七個組成項的腳本都靠它）**
+
+**找到：**
+
+<!-- replace-old: src/agent_context/store/sync.py -->
+````python
+        if info.ingest_fingerprint != fingerprint_for(plan, f, run, config):
+````
+
+**改成：**
+
+<!-- replace-new: src/agent_context/store/sync.py | transient -->
+````python
+        if False:
+````
+
+
+<!-- run: {"expect": "fail", "contains": ["8 failed", "AssertionError: after-alias"], "key": "t10_M1"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/store/test_sync_equivalence.py -k "policy_change or override_change or chunk or adapter_version or parser_version or root_canonical or slug_alias"
+````
+
+Expected: FAIL：
+
+```text
+FAILED tests/store/test_sync_equivalence.py::test_equivalence_slug_alias_change
+FAILED tests/store/test_sync_equivalence.py::test_equivalence_policy_change
+FAILED tests/store/test_sync_equivalence.py::test_equivalence_override_change
+FAILED tests/store/test_sync_equivalence.py::test_equivalence_chunk_max_chars_change
+FAILED tests/store/test_sync_equivalence.py::test_equivalence_chunker_version_change
+...（其餘 3 行略）
+
+E       AssertionError: after-alias
+E       assert {'meta': [{'s...', ...}], ...} == {'meta': [{'s...', ...}], ...}
+E
+E         Omitting 7 identical items, use -vv to show
+8 failed, 10 deselected
+```
+
+<!-- exec -->
+````bash
+git checkout -- src/agent_context/store/sync.py
+````
+
+**M2：讓 `emits_path_hints` gate 永遠判定「有變」（連續兩次無變更 reconcile 會一直重寫）**
+
+**找到：**
+
+<!-- replace-old: src/agent_context/store/sync.py -->
+````python
+    if info is None:
+````
+
+**改成：**
+
+<!-- replace-new: src/agent_context/store/sync.py | transient -->
+````python
+    if info is None or True:
+````
+
+
+<!-- run: {"expect": "fail", "contains": ["1 failed", "AssertionError: assert 1 == 0"], "key": "t10_M2"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/store/test_sync_equivalence.py -k two_clean_reconciles
+````
+
+Expected: FAIL：
+
+```text
+FAILED tests/store/test_sync_equivalence.py::test_equivalence_path_hint_two_clean_reconciles_in_a_row_do_not_rewrite
+
+E       AssertionError: assert 1 == 0
+E        +  where 1 = RunResult(outcome='succeeded', reason_code=None, documents_written=1, documents_deleted=0, ingest_errors=0, failed_sources=(), clean=True, index_generation=2, message=None, processed=()).documents_written
+1 failed, 17 deselected
+```
+
+<!-- exec -->
+````bash
+git checkout -- src/agent_context/store/sync.py
+````
+
+**M3：讓 `can_remove_vanished` 恆為真（部分範圍、不完整 discovery，或某個仍在規劃中的 root 列舉失敗時也會刪除）**
+
+**找到：**
+
+<!-- replace-old: src/agent_context/store/sync.py -->
+````python
+        can_remove_vanished = clean
+````
+
+**改成：**
+
+<!-- replace-new: src/agent_context/store/sync.py | transient -->
+````python
+        can_remove_vanished = True
+````
+
+
+<!-- run: {"expect": "fail", "contains": ["5 failed", "AssertionError: assert (2 > 1) is False"], "key": "t10_M3"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/store/test_sync_fault_oracle.py tests/store/test_sync_reconcile.py -k "incomplete_discovery or git_error or failing_listed_root"
+````
+
+Expected: FAIL：
+
+```text
+FAILED tests/store/test_sync_fault_oracle.py::test_fault_oracle[repo_becomes_git_error]
+FAILED tests/store/test_sync_fault_oracle.py::test_fault_oracle[repo_vanishes_with_incomplete_discovery]
+FAILED tests/store/test_sync_reconcile.py::test_reconcile_incomplete_discovery_never_removes_a_vanished_source
+FAILED tests/store/test_sync_reconcile.py::test_reconcile_with_a_failing_listed_root_never_removes_a_static_source_dropped_from_config
+FAILED tests/store/test_sync_reconcile.py::test_reconcile_with_a_failing_listed_root_never_removes_a_vanished_repo_or_its_manifest
+
+E           AssertionError: assert (2 > 1) is False
+E            +  where False = _Fault(name='repo_becomes_git_error', prepare=<function _prepare_repo_becomes_git_error at 0x…>, outcome='partial', reason_code=None, clean=False, published=False).published
+E            +  where False = _Fault(name='repo_vanishes_with_incomplete_discovery', prepare=<function _prepare_repo_vanishes_with_incomplete_discovery at 0x…>, outcome='partial', reason_code=None, clean=False, published=False).published
+E       AssertionError: assert [] == [{'source_roo...72a9a1', ...}]
+5 failed, 35 deselected
+```
+
+<!-- exec -->
+````bash
+git checkout -- src/agent_context/store/sync.py
+````
+
+**M4：讓 `_is_clean` 恆為真（不乾淨的 rebuild 也會發布／覆寫）**
+
+**找到：**
+
+<!-- replace-old: src/agent_context/store/sync.py -->
+````python
+    if not run.discovery_complete or not run.ownership_complete:
+        return False
+    return all(result.error is None for result in enum_results.values())
+````
+
+**改成：**
+
+<!-- replace-new: src/agent_context/store/sync.py | transient -->
+````python
+    return True
+````
+
+
+<!-- run: {"expect": "fail", "contains": ["2 failed", "AssertionError: assert 'succeeded' == 'failed'"], "key": "t10_M4"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/store/test_sync_fault_oracle.py -k "first_build_required_root_failure or rebuild_existing_db_not_clean"
+````
+
+Expected: FAIL：
+
+```text
+FAILED tests/store/test_sync_fault_oracle.py::test_fault_oracle[rebuild_existing_db_not_clean]
+FAILED tests/store/test_sync_fault_oracle.py::test_fault_oracle[first_build_required_root_failure]
+
+E       AssertionError: assert 'succeeded' == 'failed'
+E
+E         - failed
+E         + succeeded
+2 failed, 10 deselected
+```
+
+<!-- exec -->
+````bash
+git checkout -- src/agent_context/store/sync.py
+````
+
+**M5：讓 `index --paths` 命中第一個 source 就停（多重來源命中只更新其中一個）**
+
+**找到：**
+
+<!-- replace-old: src/agent_context/store/sync.py -->
+````python
+                targets.setdefault(identity, plan)
+````
+
+**改成：**
+
+<!-- replace-new: src/agent_context/store/sync.py | transient -->
+````python
+                targets.setdefault(identity, plan)
+                break
+````
+
+
+<!-- run: {"expect": "fail", "contains": ["3 failed", "AssertionError: equalroot-added"], "key": "t10_M5"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/store/test_sync_equivalence.py -k index_paths
+````
+
+Expected: FAIL：
+
+```text
+FAILED tests/store/test_sync_equivalence.py::test_equivalence_index_paths_equal_static_roots
+FAILED tests/store/test_sync_equivalence.py::test_equivalence_index_paths_nested_roots
+FAILED tests/store/test_sync_equivalence.py::test_equivalence_index_paths_static_root_overlapping_discovered_repo
+
+E       AssertionError: equalroot-added
+E       assert {'meta': [{'s...', ...}], ...} == {'meta': [{'s...', ...}], ...}
+E
+E         Omitting 6 identical items, use -vv to show
+3 failed, 15 deselected
+```
+
+<!-- exec -->
+````bash
+git checkout -- src/agent_context/store/sync.py
+````
+
+**M6：讓 incremental 只對「可處理的目標」判定結果（claimed 但來源無法還原的 identity 不再讓結果變成 `partial`）**
+
+**找到：**
+
+<!-- replace-old: src/agent_context/store/sync.py -->
+````python
+    unprocessed = claim.claimed - processed - not_a_document
+````
+
+**改成：**
+
+<!-- replace-new: src/agent_context/store/sync.py | transient -->
+````python
+    unprocessed = (claim.claimed - processed - not_a_document) & set(claim.targets)
+````
+
+
+<!-- run: {"expect": "fail", "contains": ["5 failed", "AssertionError: assert 'succeeded' == 'partial'"], "key": "t10_M6"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/store/test_sync_index_paths.py -k "index_identities or planned_error"
+````
+
+Expected: FAIL：
+
+```text
+FAILED tests/store/test_sync_index_paths.py::test_index_paths_reports_a_source_with_a_planned_error_as_unprocessed
+FAILED tests/store/test_sync_index_paths.py::test_index_identities_keeps_a_claimed_repo_identity_unprocessed_while_the_static_root_covers_the_same_file
+FAILED tests/store/test_sync_index_paths.py::test_index_identities_leaves_an_identity_unprocessed_when_its_source_is_not_in_the_plan
+FAILED tests/store/test_sync_index_paths.py::test_index_identities_leaves_an_identity_unprocessed_when_its_plan_cannot_restore_it[planned_error]
+FAILED tests/store/test_sync_index_paths.py::test_index_identities_leaves_an_identity_unprocessed_when_its_plan_cannot_restore_it[no_root_path]
+
+E       AssertionError: assert 'succeeded' == 'partial'
+E
+E         - partial
+E         + succeeded
+5 failed, 14 passed, 47 deselected
+```
+
+<!-- exec -->
+````bash
+git checkout -- src/agent_context/store/sync.py
+````
+
+**M7：讓 `open_reader` 回傳 immutable 連線（連 journal 檢查一併拿掉，否則 immutable 連線只會先以 `JournalModeError` 失敗，看不出 WAL 被忽略）**
+
+**找到（1/2）：**
+
+<!-- replace-old: src/agent_context/store/schema.py -->
+````python
+    conn = sqlite3.connect(f"{base_uri}?mode=ro", uri=True, isolation_level=None)
+````
+
+**改成（1/2）：**
+
+<!-- replace-new: src/agent_context/store/schema.py | transient -->
+````python
+    conn = sqlite3.connect(f"{base_uri}?mode=ro&immutable=1", uri=True, isolation_level=None)
+````
+
+
+**找到（2/2）：**
+
+<!-- replace-old: src/agent_context/store/schema.py -->
+````python
+    if str(journal_mode).lower() != "wal":
+````
+
+**改成（2/2）：**
+
+<!-- replace-new: src/agent_context/store/schema.py | transient -->
+````python
+    if False:
+````
+
+
+<!-- run: {"expect": "fail", "contains": ["2 failed", "assert 0 == 41"], "key": "t10_M7"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/store/test_sync_index_paths.py -k "still_in_the_wal or judges_the_schema_version"
+````
+
+Expected: FAIL（兩個 WAL 可見性測試在修正前就會通過，只有這個 mutation 能證明它們真的擋得住「整個 reader 改成 immutable」）：
+
+```text
+FAILED tests/store/test_sync_index_paths.py::test_open_reader_returns_a_reader_that_sees_changes_still_in_the_wal
+FAILED tests/store/test_sync_index_paths.py::test_open_reader_judges_the_schema_version_by_the_wal_not_by_the_main_image
+
+E               assert 0 == 41
+E           Failed: DID NOT RAISE SchemaMismatchError
+2 failed, 64 deselected
+```
+
+<!-- exec -->
+````bash
+git checkout -- src/agent_context/store/schema.py
+````
+
+- [ ] **Step 5：還原後重跑兩個檔案確認通過，並 Commit**
+
+<!-- run: {"expect": "pass", "contains": ["30 passed"], "key": null} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q -W error tests/store/test_sync_equivalence.py tests/store/test_sync_fault_oracle.py
+````
+
+Expected: `30 passed`（`sync.py` 已還原，與 Task 9 commit 相同）。
+
+<!-- exec -->
+````bash
+git add tests/store/test_sync_equivalence.py tests/store/test_sync_fault_oracle.py
+git commit -q -m "Add equivalence scripts and fault oracle" -m "Incremental reconcile/index --paths must match a from-scratch rebuild after every scripted change, for each ingest_fingerprint component, the path-hint cases and the multi-source overlaps. A table-driven oracle pins outcome, reason and generation behavior for every Part B fault row."
+````
+
+<!-- verify-task: 10 -->
+
+
+---
 
 ### Task 11：CLI 與效能量測工具
 
-CLI：`rebuild`、`reconcile [--source ID ...]`、`index --paths P ... [--cwd DIR]`（`--cwd` 預設 process cwd，僅供手動呼叫；hook 由 Plan 4 傳入 payload cwd）；共通 `--config-dir`、`--local-config`、`--wait N`。每個子命令在 stdout 輸出一行 JSON（`RunResult` 欄位）。exit code：succeeded／completed_with_errors／deferred → 0；partial／failed → 1；ConfigError → 2；身分碰撞 → 3。
+**Files：**
+- Modify: `src/agent_context/cli.py`
+- Create: `scripts/bench_sync.py`
+- Test: `tests/test_cli_sync.py`
+- Test: `tests/test_bench_sync.py`
 
-`scripts/bench_sync.py`：讀取使用者設定後**複製** `LocalConfig`，把 `db_path`、`state_dir` 改到暫存目錄；量測首次 rebuild、無變更 reconcile、少量變更 reconcile（在暫存 fixture 語料上變更，不碰真實檔案）、`index --paths` 有／無內容變更各 ≥100 次的 p50／p95；輸出 Python／git／OS 版本、規模、wall time 與 cProfile 摘要到 `eval/local/bench-<date>.md`。讀真實來源的步驟需當次授權。只產生數據，不設門檻、不加快取。
+**Interfaces：**
+
+- Consumes：`config.loader.load_config`／`ConfigError`、`sync.rebuild`／`reconcile`／`index_paths`／`RunResult`、`ownership.identity.RepoIdentityCollisionError`、`pipeline.DuplicateSourceRootIdError`（Task 7 已改 import）；bench 另用 `schema.open_reader`（讀 DB 取文件路徑）。
+- Produces：子命令 `rebuild`、`reconcile [--source ID ...]`、`index --paths P ... [--cwd DIR]`（共通 `--config-dir`、`--local-config`、`--wait N`；`--wait` 必須是有限且不小於 0 的數，否則 argparse 錯誤、exit 2）；`scripts/bench_sync.py` 的 `main(argv)`、`percentile`、`build_synthetic_config`、`run_synthetic`、`run_real_source`、`render_report`。
+
+**骨架原文：**
+
+CLI：`rebuild`、`reconcile [--source ID ...]`、`index --paths P ... [--cwd DIR]`（`--cwd` 預設 process cwd，僅供手動呼叫；hook 由 Plan 4 傳入 payload cwd）；共通 `--config-dir`、`--local-config`、`--wait N`。每個子命令在 stdout 輸出一行 JSON（`RunResult` 欄位）。exit code：succeeded／completed_with_errors／deferred → 0；partial／failed → 1；ConfigError → 2；身分碰撞（reason `identity_collision`，含重複 `source_root_id` 與 `RepoIdentityCollisionError`）→ 3。
+
+`scripts/bench_sync.py`，兩種模式：
+- **synthetic-fixture 模式（預設）**：只使用腳本內建產生的 fixture 語料，或複製 repo 內的測試 fixture，絕不複製使用者設定指向的真實語料（那屬於下方需授權的唯讀模式）；語料放在暫存目錄，並把複製後設定中的 `roots`、`scan_roots`、`db_path`、`state_dir` 全部指向暫存目錄；所有變更都只發生在暫存目錄。量測首次 rebuild、無變更 reconcile、少量變更 reconcile、`index --paths` 有／無內容變更各 ≥100 次的 p50／p95。
+- **real-source 唯讀模式（需使用者當次授權）**：`roots`、`scan_roots` 指向真實語料，只把 `db_path`、`state_dir` 改到暫存目錄；只量測首次 rebuild、無變更 reconcile、`index --paths` 無內容變更，**不做任何變更類 case**，不寫入真實語料。
+
+兩種模式都輸出 Python／git／OS 版本、規模、wall time 與 cProfile 摘要到 `eval/local/bench-<date>-<mode>.md`。只產生數據，不設門檻、不加快取。
+
+
+**與骨架的差異：**
+
+1. **`reason_code == "config_error"` 的 exit code 是 2。** 骨架只列「ConfigError → 2」；`reconcile --source` 指向不存在的 source 是同一類（使用者輸入的設定／範圍無效），所以與 `ConfigError` 同為 exit 2。其餘對應不變：`succeeded`／`completed_with_errors`／`deferred` → 0、`partial`／`failed` → 1、`identity_collision` → 3。
+2. **real-source 模式多了兩道護欄。** 必須明確給 `--local-config`（不讀預設的 `~/.config/...`）並加上 `--authorized-by-user`（代表使用者當次授權）；synthetic 模式反過來**拒絕** `--local-config`，確保絕不複製使用者設定指向的真實語料。
+3. **預設 iterations：synthetic 100、real-source 5。** 骨架要求 synthetic 各 case ≥100 次；真實語料的首次 rebuild 約數十秒，預設 100 次不實際，real-source 的次數由使用者以 `--iterations` 決定。
+4. **cProfile 只對每個 case 額外跑一次**（不計入 p50／p95 樣本），避免 profiler 的額外負擔汙染量測。
+5. **real-source 模式在本計畫只做到「程式碼＋參數驗證＋以 `tmp_path` 假語料驗證只跑唯讀 case 且不改動語料」，沒有對使用者的真實資料實際執行。**
+6. **`--wait` 以自訂的 argparse type 驗證。** 骨架只說「`--wait N`」。`type=float` 會接受 `nan` 與 `inf`（Task 6 的 `WriterLock` 對這兩個值也會拒絕，但那時已經過了載入設定與規劃）；負數同樣沒有意義。`_wait_seconds` 在解析階段就對非數字、負數、`nan`、`inf` 顯示使用者錯誤，由 argparse 以 exit 2 結束，完全不會嘗試取得鎖。
+7. **`index` 的 JSON 多了 `processed`，exit code 規則不變，兩個情境依兩層契約固定。** 骨架說「stdout 輸出一行 JSON（`RunResult` 欄位）」，沒有特別提 `index` 的結果分類。`dataclasses.asdict` 自然輸出 `processed`，`_sync_exit_code` 的既有規則（`partial`／`failed` → 1）涵蓋 `index`，CLI 不另寫對應邏輯。依 Task 9 的兩層契約（spec 6.2 第 2 步、6.6），`index --paths` 是 raw path 層：root 外與白名單外的路徑是 no-op，**exit 0**、不在 `processed`（Round 3 曾讓它 exit 1，已更正）；只有路徑對應到某個 source、卻因為該 source 無法列舉等原因而沒處理時才是 `partial`、exit 1。測試固定四件事：`rebuild` 的欄位集合含 `processed` 且為空陣列、`index` 成功時 `processed` 列出該 identity、帶一個 root 外路徑時 exit 0 且只列出已處理的目標、目標 source 無法列舉時 exit 1 且 `processed` 為空。
+8. **索引檔無法讀取或不屬於我們時，CLI 的結果是受控的 JSON，不是 traceback（Task 7 差異第 9 點）。** 任意 bytes、空檔、沒有 `meta` 表的外來 SQLite 三種情況：`rebuild` 輸出 `failed`／`schema_mismatch`、exit 1；`index --paths` 輸出 `deferred`／`schema_mismatch`、exit 0；兩者的 `message` 都含 DB 的絕對路徑，stderr 為空，檔案位元組不變。exit code 對照表新增 `failed`／`schema_mismatch` → 1。
+
+**CLI 輸出契約：** 每個子命令在 stdout 輸出**恰好一行** JSON（`dataclasses.asdict(RunResult)`，`sort_keys=True`；`failed_sources` 為陣列；`processed` 為 `[source_root_id, relative_path]` 陣列的陣列，只有 `index` 會填，其他子命令固定為 `[]`）。`index` 的 `partial`（有已對應到 source 的目標沒處理）與 `reconcile` 相同，exit 1；root 外與白名單外的路徑是 no-op，exit 0。`deferred` 一律 exit 0；呼叫端只依 `reason_code` 判斷。`ConfigError` 在 stderr 輸出一行 `agent-context: ...`、stdout 為空、exit 2。
+
+#### 11.1　CLI
+
+- [ ] **Step 1：寫 `tests/test_cli_sync.py`（新檔案，完整內容）**
+
+涵蓋：JSON 一行且欄位完整（含 `processed`）；no_index 的 deferred 為 exit 0；`--source` 可重複且 `--wait` 傳遞；未知 source → exit 2；列舉失敗 → `partial` exit 1；rebuild 不乾淨 → exit 1；`index --paths` 依 `--cwd` 解析相對路徑（JSON 的 `processed` 列出該 identity）、預設為 process cwd；帶 root 外路徑時被忽略、exit 0；目標 source 無法列舉時 `partial` exit 1；任意 bytes、空檔、沒有 `meta` 表的外來 SQLite 三種索引檔，`rebuild` 為 `failed`／`schema_mismatch` exit 1、`index` 為 `deferred`／`schema_mismatch` exit 0，`message` 含路徑、stderr 為空、檔案不變；`ConfigError` → exit 2 且 stdout 為空；`RepoIdentityCollisionError` 經 `plan_run` → `identity_collision` exit 3；outcome／reason 對 exit code 的完整對照表（參數化）；以及 `--wait` 為 `nan`、`inf`、`-1` 時三個子命令都以 exit 2 結束、stderr 指出 `--wait`、且完全不嘗試取得鎖（以 `WriterLock` 被呼叫就失敗的 monkeypatch 驗證）。
+
+<!-- write: tests/test_cli_sync.py -->
+````python
+import json
+import shutil
+import sqlite3
+from pathlib import Path
+
+import pytest
+import yaml
+
+from agent_context.cli import main
+from agent_context.store import sync
+
+
+def _write_project_config(tmp_path):
+    config_dir = tmp_path / "config"
+    policies = {
+        "approved_memory": {
+            "authority_ceiling": "approved", "default_authority": "approved", "default_scope": "global",
+            "default_policy": "auto-body", "include_globs": ["*.md"], "exclude_globs": [],
+            "status_map": {}, "max_file_bytes": 1048576, "chunked": False,
+        },
+    }
+    overrides = {"documents": {}, "project_aliases": {"claude_project_slug": {}}}
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / "source-policies.yaml").write_text(yaml.safe_dump(policies), encoding="utf-8")
+    (config_dir / "metadata-overrides.yaml").write_text(yaml.safe_dump(overrides), encoding="utf-8")
+
+    approved_dir = tmp_path / "approved"
+    approved_dir.mkdir()
+    (approved_dir / "a.md").write_text("---\nname: a\n---\nBody.\n", encoding="utf-8")
+
+    local = {
+        "roots": [{"source_root_id": "approved-memory", "kind": "approved_memory", "path": str(approved_dir), "canonical": True, "required": True}],
+        "scan_roots": [], "discovered_sources": [], "wake": {},
+        "state_dir": str(tmp_path / "state"), "db_path": str(tmp_path / "state" / "index.db"),
+    }
+    local_path = tmp_path / "sources.local.yaml"
+    local_path.write_text(yaml.safe_dump(local), encoding="utf-8")
+    return config_dir, local_path
+
+
+def _run(tmp_path, capsys, command, *extra):
+    config_dir, local_path = tmp_path / "config", tmp_path / "sources.local.yaml"
+    if not config_dir.exists():
+        _write_project_config(tmp_path)
+    exit_code = main([command, "--config-dir", str(config_dir), "--local-config", str(local_path), *extra])
+    captured = capsys.readouterr()
+    return exit_code, captured
+
+
+def _json_line(captured):
+    lines = captured.out.strip().splitlines()
+    assert len(lines) == 1, captured.out
+    return json.loads(lines[0])
+
+
+def test_cli_rebuild_prints_one_json_line_with_run_result_fields_and_exits_0(tmp_path, capsys):
+    exit_code, captured = _run(tmp_path, capsys, "rebuild")
+
+    assert exit_code == 0
+    payload = _json_line(captured)
+    assert set(payload) == {
+        "outcome", "reason_code", "documents_written", "documents_deleted", "ingest_errors",
+        "failed_sources", "clean", "index_generation", "message", "processed",
+    }
+    assert payload["outcome"] == "succeeded"
+    assert payload["documents_written"] == 1
+    assert payload["index_generation"] == 1
+    assert payload["failed_sources"] == []
+    assert payload["processed"] == []
+
+
+def test_cli_reconcile_without_an_index_is_deferred_and_exits_0(tmp_path, capsys):
+    exit_code, captured = _run(tmp_path, capsys, "reconcile")
+
+    assert exit_code == 0
+    payload = _json_line(captured)
+    assert payload["outcome"] == "deferred"
+    assert payload["reason_code"] == "no_index"
+
+
+def test_cli_reconcile_after_rebuild_writes_nothing(tmp_path, capsys):
+    _run(tmp_path, capsys, "rebuild")
+
+    exit_code, captured = _run(tmp_path, capsys, "reconcile")
+
+    assert exit_code == 0
+    payload = _json_line(captured)
+    assert payload["outcome"] == "succeeded"
+    assert payload["documents_written"] == 0
+    assert payload["index_generation"] == 1
+
+
+def test_cli_reconcile_unknown_source_exits_2(tmp_path, capsys):
+    _run(tmp_path, capsys, "rebuild")
+
+    exit_code, captured = _run(tmp_path, capsys, "reconcile", "--source", "nope")
+
+    assert exit_code == 2
+    payload = _json_line(captured)
+    assert payload["outcome"] == "failed"
+    assert payload["reason_code"] == "config_error"
+
+
+def test_cli_reconcile_source_option_is_repeatable(tmp_path, capsys, monkeypatch):
+    seen = {}
+
+    def _fake_reconcile(config, *, sources=None, wait_seconds=0.0):
+        seen["sources"] = sources
+        seen["wait_seconds"] = wait_seconds
+        return sync.RunResult("succeeded", None, 0, 0, 0, (), True, 1, None)
+
+    monkeypatch.setattr(sync, "reconcile", _fake_reconcile)
+
+    exit_code, _ = _run(tmp_path, capsys, "reconcile", "--source", "a", "--source", "b", "--wait", "2.5")
+
+    assert exit_code == 0
+    assert seen == {"sources": ["a", "b"], "wait_seconds": 2.5}
+
+
+def test_cli_reconcile_partial_exits_1(tmp_path, capsys):
+    _run(tmp_path, capsys, "rebuild")
+    shutil.rmtree(tmp_path / "approved")
+
+    exit_code, captured = _run(tmp_path, capsys, "reconcile")
+
+    assert exit_code == 1
+    payload = _json_line(captured)
+    assert payload["outcome"] == "partial"
+    assert payload["failed_sources"] == ["approved-memory"]
+
+
+def test_cli_rebuild_not_clean_exits_1(tmp_path, capsys):
+    _write_project_config(tmp_path)
+    shutil.rmtree(tmp_path / "approved")
+
+    exit_code, captured = _run(tmp_path, capsys, "rebuild")
+
+    assert exit_code == 1
+    payload = _json_line(captured)
+    assert payload["reason_code"] == "incomplete_run"
+
+
+def test_cli_index_resolves_relative_paths_against_cwd_option(tmp_path, capsys):
+    _run(tmp_path, capsys, "rebuild")
+    (tmp_path / "approved" / "b.md").write_text("---\nname: b\n---\nBody two.\n", encoding="utf-8")
+
+    exit_code, captured = _run(tmp_path, capsys, "index", "--paths", "b.md", "--cwd", str(tmp_path / "approved"))
+
+    assert exit_code == 0
+    payload = _json_line(captured)
+    assert payload["outcome"] == "succeeded"
+    assert payload["documents_written"] == 1
+    assert payload["processed"] == [["approved-memory", "b.md"]]
+
+
+def test_cli_index_ignores_a_path_outside_every_root_and_exits_0(tmp_path, capsys):
+    _run(tmp_path, capsys, "rebuild")
+    (tmp_path / "approved" / "b.md").write_text("---\nname: b\n---\nBody two.\n", encoding="utf-8")
+    outside = tmp_path / "elsewhere" / "x.md"
+
+    exit_code, captured = _run(tmp_path, capsys, "index", "--paths", str(tmp_path / "approved" / "b.md"), str(outside))
+
+    assert exit_code == 0
+    payload = _json_line(captured)
+    assert payload["outcome"] == "succeeded"
+    assert payload["processed"] == [["approved-memory", "b.md"]]
+
+
+def test_cli_index_with_an_unprocessed_target_is_partial_and_exits_1(tmp_path, capsys):
+    _run(tmp_path, capsys, "rebuild")
+    shutil.rmtree(tmp_path / "approved")
+
+    exit_code, captured = _run(tmp_path, capsys, "index", "--paths", str(tmp_path / "approved" / "a.md"))
+
+    assert exit_code == 1
+    payload = _json_line(captured)
+    assert payload["outcome"] == "partial"
+    assert payload["failed_sources"] == ["approved-memory"]
+    assert payload["processed"] == []
+
+
+def test_cli_index_defaults_cwd_to_the_process_cwd(tmp_path, capsys, monkeypatch):
+    _run(tmp_path, capsys, "rebuild")
+    (tmp_path / "approved" / "b.md").write_text("---\nname: b\n---\nBody two.\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path / "approved")
+
+    exit_code, captured = _run(tmp_path, capsys, "index", "--paths", "b.md")
+
+    assert exit_code == 0
+    assert _json_line(captured)["documents_written"] == 1
+
+
+def test_cli_index_without_an_index_is_deferred_and_exits_0(tmp_path, capsys):
+    exit_code, captured = _run(tmp_path, capsys, "index", "--paths", str(tmp_path / "approved" / "a.md"))
+
+    assert exit_code == 0
+    payload = _json_line(captured)
+    assert payload["outcome"] == "deferred"
+    assert payload["reason_code"] == "no_index"
+
+
+_UNUSABLE_INDEX_KINDS = ["arbitrary_bytes", "empty_file", "foreign_sqlite_without_meta"]
+
+
+def _make_unusable_index(db_path: Path, kind: str) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "arbitrary_bytes":
+        db_path.write_bytes(b"this is not an sqlite database\n" * 16)
+    elif kind == "empty_file":
+        db_path.write_bytes(b"")
+    else:
+        conn = sqlite3.connect(str(db_path), isolation_level=None)
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute("CREATE TABLE notes (body TEXT)")
+        conn.close()
+
+
+@pytest.mark.parametrize("kind", _UNUSABLE_INDEX_KINDS)
+def test_cli_rebuild_reports_an_unusable_index_file_as_failed_and_exits_1_without_a_traceback(tmp_path, capsys, kind):
+    _write_project_config(tmp_path)
+    db_path = tmp_path / "state" / "index.db"
+    _make_unusable_index(db_path, kind)
+    before = db_path.read_bytes()
+
+    exit_code, captured = _run(tmp_path, capsys, "rebuild")
+
+    assert exit_code == 1
+    payload = _json_line(captured)
+    assert payload["outcome"] == "failed"
+    assert payload["reason_code"] == "schema_mismatch"
+    assert str(db_path) in payload["message"]
+    assert captured.err == ""
+    assert db_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("kind", _UNUSABLE_INDEX_KINDS)
+def test_cli_index_defers_an_unusable_index_file_and_exits_0_without_a_traceback(tmp_path, capsys, kind):
+    _write_project_config(tmp_path)
+    db_path = tmp_path / "state" / "index.db"
+    _make_unusable_index(db_path, kind)
+    before = db_path.read_bytes()
+
+    exit_code, captured = _run(tmp_path, capsys, "index", "--paths", str(tmp_path / "approved" / "a.md"))
+
+    assert exit_code == 0
+    payload = _json_line(captured)
+    assert payload["outcome"] == "deferred"
+    assert payload["reason_code"] == "schema_mismatch"
+    assert str(db_path) in payload["message"]
+    assert captured.err == ""
+    assert db_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("wait", ["nan", "inf", "-1"])
+@pytest.mark.parametrize("command_args", [("rebuild",), ("reconcile",), ("index", "--paths", "a.md")])
+def test_cli_wait_must_be_a_finite_non_negative_number_and_never_tries_the_lock(tmp_path, capsys, monkeypatch, command_args, wait):
+    def _must_not_lock(*args, **kwargs):
+        raise AssertionError("an invalid --wait must be rejected before any lock attempt")
+
+    monkeypatch.setattr(sync, "WriterLock", _must_not_lock)
+
+    with pytest.raises(SystemExit) as excinfo:
+        _run(tmp_path, capsys, command_args[0], *command_args[1:], "--wait", wait)
+
+    assert excinfo.value.code == 2
+    assert "--wait" in capsys.readouterr().err
+    assert not (tmp_path / "state" / "writer.lock").exists()
+
+
+def test_cli_missing_config_exits_2_with_one_stderr_line_and_no_stdout(tmp_path, capsys):
+    exit_code = main(["rebuild", "--config-dir", str(tmp_path / "nope"), "--local-config", str(tmp_path / "nope.yaml")])
+
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert captured.out == ""
+    assert captured.err.startswith("agent-context: ")
+    assert "Traceback" not in captured.err
+
+
+def test_cli_repo_identity_collision_exits_3_with_identity_collision_reason(tmp_path, capsys, monkeypatch):
+    from agent_context.ownership.identity import RepoIdentityCollisionError
+    import agent_context.pipeline as pipeline_module
+
+    def _boom(evidence):
+        raise RepoIdentityCollisionError("repo-local:deadbeef", [Path("/a/.git"), Path("/b/.git")])
+
+    monkeypatch.setattr(pipeline_module, "classify_repo_evidence", _boom)
+
+    exit_code, captured = _run(tmp_path, capsys, "rebuild")
+
+    assert exit_code == 3
+    assert _json_line(captured)["reason_code"] == "identity_collision"
+
+
+@pytest.mark.parametrize(
+    ("outcome", "reason_code", "expected_exit"),
+    [
+        ("succeeded", None, 0),
+        ("completed_with_errors", None, 0),
+        ("deferred", "lock_busy", 0),
+        ("deferred", "no_index", 0),
+        ("deferred", "schema_mismatch", 0),
+        ("partial", None, 1),
+        ("failed", "transaction_failed", 1),
+        ("failed", "incomplete_run", 1),
+        ("failed", "schema_newer", 1),
+        ("failed", "schema_mismatch", 1),
+        ("failed", "config_error", 2),
+        ("failed", "identity_collision", 3),
+    ],
+)
+def test_cli_exit_code_table(tmp_path, capsys, monkeypatch, outcome, reason_code, expected_exit):
+    monkeypatch.setattr(
+        sync, "rebuild",
+        lambda config, *, wait_seconds=0.0: sync.RunResult(outcome, reason_code, 0, 0, 0, (), False, None, None),
+    )
+
+    exit_code, captured = _run(tmp_path, capsys, "rebuild")
+
+    assert exit_code == expected_exit
+    assert _json_line(captured)["outcome"] == outcome
+````
+
+
+- [ ] **Step 2：執行測試確認失敗**
+
+<!-- run: {"expect": "fail", "contains": ["41 failed", "argparse.ArgumentError: argument command: invalid choice: 'rebuild' (c"], "key": "t11_cli_red"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_cli_sync.py
+````
+
+Expected: FAIL（子命令尚不存在，argparse 以 exit 2 結束）：
+
+```text
+FAILED tests/test_cli_sync.py::test_cli_rebuild_prints_one_json_line_with_run_result_fields_and_exits_0
+FAILED tests/test_cli_sync.py::test_cli_reconcile_without_an_index_is_deferred_and_exits_0
+FAILED tests/test_cli_sync.py::test_cli_reconcile_after_rebuild_writes_nothing
+FAILED tests/test_cli_sync.py::test_cli_reconcile_unknown_source_exits_2 - Sy...
+FAILED tests/test_cli_sync.py::test_cli_reconcile_source_option_is_repeatable
+...（其餘 36 行略）
+
+E           argparse.ArgumentError: argument command: invalid choice: 'rebuild' (choose from 'inventory')
+E       SystemExit: 2
+E           argparse.ArgumentError: argument command: invalid choice: 'reconcile' (choose from 'inventory')
+E           argparse.ArgumentError: argument command: invalid choice: 'index' (choose from 'inventory')
+41 failed
+```
+
+- [ ] **Step 3：最小骨架——parser 與 `main` 的分派都接好，但 `_run_sync_command` 什麼都不做**
+
+**找到（1/4）：**
+
+<!-- replace-old: src/agent_context/cli.py -->
+````python
+import argparse
+````
+
+**改成（1/4）：**
+
+<!-- replace-new: src/agent_context/cli.py | transient -->
+````python
+import argparse
+import math
+````
+
+
+**找到（2/4）：**
+
+<!-- replace-old: src/agent_context/cli.py -->
+````python
+    return parser
+````
+
+**改成（2/4）：**
+
+<!-- replace-new: src/agent_context/cli.py | transient -->
+````python
+    rebuild_parser = subparsers.add_parser("rebuild", help="Full index rebuild (spec 5.5)")
+    _add_sync_common_arguments(rebuild_parser)
+
+    reconcile_parser = subparsers.add_parser("reconcile", help="Enumerate sources and apply differences (spec 6.5)")
+    _add_sync_common_arguments(reconcile_parser)
+    reconcile_parser.add_argument("--source", action="append", default=None, metavar="ID", help="Limit to this source_root_id; repeatable")
+
+    index_parser = subparsers.add_parser("index", help="Incrementally update specific paths (spec 6.2)")
+    _add_sync_common_arguments(index_parser)
+    index_parser.add_argument("--paths", nargs="+", type=Path, required=True, metavar="P")
+    index_parser.add_argument(
+        "--cwd", type=Path, default=None,
+        help="Directory relative --paths are resolved against; defaults to this process's cwd "
+        "(manual use only -- hooks pass their payload cwd).",
+    )
+
+    return parser
+
+
+def _wait_seconds(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    # float() accepts "nan" and "inf", which would make a contended lock wait forever.
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(f"must be a finite number >= 0, got {text!r}")
+    return value
+
+
+def _add_sync_common_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--config-dir", type=Path, default=_default_config_dir())
+    parser.add_argument("--local-config", type=Path, default=_default_local_config_path())
+    parser.add_argument("--wait", type=_wait_seconds, default=0.0, metavar="N", help="Wait up to N seconds for the writer lock (default: do not wait)")
+````
+
+
+**找到（3/4）：**
+
+<!-- replace-old: src/agent_context/cli.py -->
+````python
+
+def main(argv: Sequence[str] | None = None) -> int:
+````
+
+**改成（3/4）：**
+
+<!-- replace-new: src/agent_context/cli.py | transient -->
+````python
+
+def _run_sync_command(args: argparse.Namespace) -> int:
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+````
+
+
+**找到（4/4）：**
+
+<!-- replace-old: src/agent_context/cli.py -->
+````python
+    if args.command == "inventory":
+        try:
+            return _run_inventory_command(args)
+````
+
+**改成（4/4）：**
+
+<!-- replace-new: src/agent_context/cli.py | transient -->
+````python
+    if args.command in ("inventory", "rebuild", "reconcile", "index"):
+        try:
+            if args.command == "inventory":
+                return _run_inventory_command(args)
+            return _run_sync_command(args)
+````
+
+
+- [ ] **Step 4：執行測試確認因行為缺陷而失敗**
+
+<!-- run: {"expect": "fail", "contains": ["32 failed", "AssertionError:"], "key": "t11_cli_stub"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_cli_sync.py
+````
+
+Expected: 子命令已被接受，但沒有任何 JSON 輸出、exit code 也不對，所以 41 個測試中 32 個 FAIL；`--wait` 的 9 個測試 PASS，因為驗證屬於 parser 建構的一部分，骨架保留了完整的 parser：
+
+```text
+FAILED tests/test_cli_sync.py::test_cli_rebuild_prints_one_json_line_with_run_result_fields_and_exits_0
+FAILED tests/test_cli_sync.py::test_cli_reconcile_without_an_index_is_deferred_and_exits_0
+FAILED tests/test_cli_sync.py::test_cli_reconcile_after_rebuild_writes_nothing
+FAILED tests/test_cli_sync.py::test_cli_reconcile_unknown_source_exits_2 - as...
+FAILED tests/test_cli_sync.py::test_cli_reconcile_source_option_is_repeatable
+...（其餘 27 行略）
+
+E       AssertionError:
+E       assert 0 == 1
+E        +  where 0 = len([])
+E       assert 0 == 2
+32 failed, 9 passed
+```
+
+- [ ] **Step 5：完整實作——補上 import、`_sync_exit_code` 與 `_run_sync_command`**
+
+**找到（1/2）：**
+
+<!-- replace-old: src/agent_context/cli.py -->
+````python
+import math
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+````
+
+**改成（1/2）：**
+
+<!-- replace-new: src/agent_context/cli.py -->
+````python
+import dataclasses
+import json
+import math
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from agent_context.store.sync import RunResult
+````
+
+
+**找到（2/2）：**
+
+<!-- replace-old: src/agent_context/cli.py -->
+````python
+def _run_sync_command(args: argparse.Namespace) -> int:
+    return 0
+````
+
+**改成（2/2）：**
+
+<!-- replace-new: src/agent_context/cli.py -->
+````python
+def _sync_exit_code(result: "RunResult") -> int:
+    if result.reason_code == "identity_collision":
+        return 3
+    if result.reason_code == "config_error":
+        return 2
+    if result.outcome in ("partial", "failed"):
+        return 1
+    return 0
+
+
+def _run_sync_command(args: argparse.Namespace) -> int:
+    from agent_context.config.loader import load_config
+    from agent_context.store import sync
+
+    config = load_config(args.config_dir, args.local_config)
+    if args.command == "rebuild":
+        result = sync.rebuild(config, wait_seconds=args.wait)
+    elif args.command == "reconcile":
+        result = sync.reconcile(config, sources=args.source, wait_seconds=args.wait)
+    else:
+        cwd = args.cwd if args.cwd is not None else Path.cwd()
+        result = sync.index_paths(config, args.paths, cwd=cwd, wait_seconds=args.wait)
+
+    print(json.dumps(dataclasses.asdict(result), sort_keys=True))
+    return _sync_exit_code(result)
+````
+
+
+- [ ] **Step 6：執行測試確認通過（含既有 CLI 測試）**
+
+<!-- run: {"expect": "pass", "contains": ["passed"], "key": null} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q -W error tests/test_cli_sync.py tests/test_cli.py
+````
+
+Expected: PASS（`tests/test_cli.py` 的 inventory 測試斷言未改）。
+
+#### 11.2　`scripts/bench_sync.py`
+
+**設計摘要：** 兩種模式都把 DB 與 state 放在 `tempfile.TemporaryDirectory`。synthetic（預設）在暫存目錄內自行產生 N 個 markdown 檔，量測首次 rebuild、無變更 reconcile、3 個檔案變更的 reconcile、`index --paths` 有內容變更、`index --paths` 無內容變更（每個 case `--iterations` 次，輸出 p50／p95／min／max／total）；real-source 只把 `db_path`／`state_dir` 改到暫存目錄，`roots`／`scan_roots` 維持真實語料，只量測首次 rebuild、無變更 reconcile、`index --paths` 無內容變更，**沒有任何會改動語料的 case**。報告輸出 Python／git／OS 版本、規模、各 case 數據與 cProfile 摘要到 `<output-dir>/bench-<date>-<mode>.md`（預設 `eval/local/`，已被 `.gitignore` 排除）。不設門檻、不加快取。
+
+- [ ] **Step 7：寫 `tests/test_bench_sync.py`（新檔案，完整內容）**
+
+涵蓋：nearest-rank 百分位；預設 iterations；synthetic 模式實際以小規模 fixture 跑完五個 case 並寫出報告（含版本資訊、n、p50／p95、cProfile 區段）；synthetic 不碰測試目錄內任何其他東西；synthetic 拒絕 `--local-config`；非正數的 `--iterations`／`--files` 被拒絕；real-source 缺 `--local-config`、缺 `--authorized-by-user` 被拒絕；real-source 設定錯誤時輸出 `bench_sync:` 並 exit 2、不產生報告；以 `tmp_path` 假語料驗證 real-source 只跑三個唯讀 case、語料位元組與 mtime 不變、原始 `state_dir` 沒有被建立。
+
+<!-- write: tests/test_bench_sync.py -->
+````python
+import datetime
+import importlib.util
+import os
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "bench_sync.py"
+
+
+@pytest.fixture(scope="module")
+def bench():
+    spec = importlib.util.spec_from_file_location("bench_sync", _SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # @dataclass resolves string annotations through sys.modules
+    spec.loader.exec_module(module)
+    yield module
+    del sys.modules[spec.name]
+
+
+def _report_path(output_dir: Path, mode: str) -> Path:
+    return output_dir / f"bench-{datetime.date.today().isoformat()}-{mode}.md"
+
+
+def test_percentile_uses_nearest_rank(bench):
+    samples = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
+    assert bench.percentile(samples, 0.5) == 5.0
+    assert bench.percentile(samples, 0.95) == 10.0
+    assert bench.percentile([7.0], 0.95) == 7.0
+
+
+def test_default_iterations_are_100_for_synthetic_and_small_for_real_source(bench, monkeypatch, tmp_path):
+    seen = []
+
+    def _fake_synthetic(workdir, files, iterations):
+        seen.append(("synthetic", iterations))
+        return [], "fake"
+
+    def _fake_real(config, workdir, iterations):
+        seen.append(("real-source", iterations))
+        return [], "fake"
+
+    monkeypatch.setattr(bench, "run_synthetic", _fake_synthetic)
+    monkeypatch.setattr(bench, "run_real_source", _fake_real)
+    monkeypatch.setattr(bench, "load_config", lambda config_dir, local_config: None)
+
+    assert bench.main(["--output-dir", str(tmp_path)]) == 0
+    assert bench.main(["--mode", "real-source", "--authorized-by-user", "--local-config", str(tmp_path / "x.yaml"), "--output-dir", str(tmp_path)]) == 0
+
+    assert seen == [("synthetic", 100), ("real-source", 5)]
+
+
+def test_synthetic_mode_runs_every_case_and_writes_a_report(bench, tmp_path, capsys):
+    exit_code = bench.main(["--files", "4", "--iterations", "3", "--output-dir", str(tmp_path / "out")])
+
+    assert exit_code == 0
+    report = _report_path(tmp_path / "out", "synthetic").read_text(encoding="utf-8")
+    assert "- Python: " in report and "- git: " in report and "- OS: " in report
+    assert "4 generated markdown files" in report
+    for case in (
+        "first rebuild", "reconcile, no change", "reconcile, 3 files changed",
+        "index --paths, content changed", "index --paths, content unchanged",
+    ):
+        row = next(line for line in report.splitlines() if line.startswith(f"| {case} |"))
+        assert row.split("|")[2].strip() == "3"  # n == iterations
+        assert f"## cProfile: {case}" in report
+    assert "p50" in report and "p95" in report
+
+
+def test_synthetic_mode_never_touches_the_directory_a_user_would_point_at(bench, tmp_path):
+    out = tmp_path / "out"
+    before = set(os.listdir(tmp_path))
+
+    assert bench.main(["--files", "2", "--iterations", "1", "--output-dir", str(out)]) == 0
+
+    assert set(os.listdir(tmp_path)) == before | {"out"}
+
+
+def test_synthetic_mode_rejects_a_user_configuration(bench, tmp_path):
+    with pytest.raises(SystemExit) as excinfo:
+        bench.main(["--local-config", str(tmp_path / "x.yaml"), "--output-dir", str(tmp_path)])
+
+    assert excinfo.value.code == 2
+
+
+@pytest.mark.parametrize("flags", [["--iterations", "0"], ["--files", "0"]])
+def test_non_positive_sizes_are_rejected(bench, tmp_path, flags):
+    with pytest.raises(SystemExit) as excinfo:
+        bench.main([*flags, "--output-dir", str(tmp_path)])
+
+    assert excinfo.value.code == 2
+
+
+def test_real_source_mode_requires_an_explicit_local_config(bench, tmp_path):
+    with pytest.raises(SystemExit) as excinfo:
+        bench.main(["--mode", "real-source", "--authorized-by-user", "--output-dir", str(tmp_path)])
+
+    assert excinfo.value.code == 2
+
+
+def test_real_source_mode_requires_per_run_authorization(bench, tmp_path):
+    with pytest.raises(SystemExit) as excinfo:
+        bench.main(["--mode", "real-source", "--local-config", str(tmp_path / "x.yaml"), "--output-dir", str(tmp_path)])
+
+    assert excinfo.value.code == 2
+
+
+def test_real_source_mode_reports_a_config_error_without_reading_anything(bench, tmp_path, capsys):
+    exit_code = bench.main([
+        "--mode", "real-source", "--authorized-by-user", "--local-config", str(tmp_path / "missing.yaml"),
+        "--config-dir", str(tmp_path / "missing-config"), "--output-dir", str(tmp_path / "out"),
+    ])
+
+    assert exit_code == 2
+    assert "bench_sync:" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
+def test_real_source_mode_only_runs_read_only_cases_and_leaves_the_corpus_alone(bench, tmp_path):
+    # tmp_path stands in for the "real" corpus here -- the test never reads the user's own data.
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    policies = {
+        "approved_memory": {
+            "authority_ceiling": "approved", "default_authority": "approved", "default_scope": "global",
+            "default_policy": "auto-body", "include_globs": ["*.md"], "exclude_globs": [],
+            "status_map": {}, "max_file_bytes": 1048576, "chunked": False,
+        },
+    }
+    (config_dir / "source-policies.yaml").write_text(yaml.safe_dump(policies), encoding="utf-8")
+    (config_dir / "metadata-overrides.yaml").write_text(yaml.safe_dump({"documents": {}, "project_aliases": {"claude_project_slug": {}}}), encoding="utf-8")
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "a.md").write_text("---\nname: a\n---\nBody.\n", encoding="utf-8")
+    original_state_dir = tmp_path / "original-state"
+    local = {
+        "roots": [{"source_root_id": "real", "kind": "approved_memory", "path": str(corpus), "canonical": True, "required": True}],
+        "scan_roots": [], "discovered_sources": [], "wake": {},
+        "state_dir": str(original_state_dir), "db_path": str(original_state_dir / "index.db"),
+    }
+    local_path = tmp_path / "sources.local.yaml"
+    local_path.write_text(yaml.safe_dump(local), encoding="utf-8")
+    corpus_before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in corpus.iterdir()}
+
+    exit_code = bench.main([
+        "--mode", "real-source", "--authorized-by-user", "--iterations", "2",
+        "--config-dir", str(config_dir), "--local-config", str(local_path), "--output-dir", str(tmp_path / "out"),
+    ])
+
+    assert exit_code == 0
+    report = _report_path(tmp_path / "out", "real-source").read_text(encoding="utf-8")
+    table_rows = [line for line in report.split("## cProfile")[0].splitlines() if line.startswith("| ") and not line.startswith(("| case", "|---"))]
+    assert [row.split("|")[1].strip() for row in table_rows] == [
+        "first rebuild", "reconcile, no change", "index --paths, content unchanged",
+    ]  # no case that mutates the corpus
+    assert {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in corpus.iterdir()} == corpus_before
+    assert not original_state_dir.exists()  # only the temp directory ever held a DB
+````
+
+
+- [ ] **Step 8：執行測試確認失敗**
+
+<!-- run: {"expect": "fail", "contains": ["11 errors", "FileNotFoundError: [Errno 2] No such file or directory: "], "key": "t11_bench_red"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_bench_sync.py
+````
+
+Expected: FAIL（腳本尚不存在）：
+
+```text
+ERROR tests/test_bench_sync.py::test_percentile_uses_nearest_rank - FileNotFo...
+ERROR tests/test_bench_sync.py::test_default_iterations_are_100_for_synthetic_and_small_for_real_source
+ERROR tests/test_bench_sync.py::test_synthetic_mode_runs_every_case_and_writes_a_report
+ERROR tests/test_bench_sync.py::test_synthetic_mode_never_touches_the_directory_a_user_would_point_at
+ERROR tests/test_bench_sync.py::test_synthetic_mode_rejects_a_user_configuration
+...（其餘 6 行略）
+
+E   FileNotFoundError: [Errno 2] No such file or directory: '<worktree>/scripts/bench_sync.py'
+11 errors
+```
+
+- [ ] **Step 9：最小骨架 `scripts/bench_sync.py`（不接受任何選項、不寫報告）**
+
+<!-- write: scripts/bench_sync.py -->
+````python
+"""Measurement tool skeleton -- accepts no options and writes no report yet."""
+from __future__ import annotations
+
+import argparse
+from collections.abc import Sequence
+
+
+def percentile(sorted_samples: Sequence[float], q: float) -> float:
+    return 0.0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    return argparse.ArgumentParser(prog="bench_sync")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+````
+
+
+- [ ] **Step 10：執行測試確認因行為缺陷而失敗**
+
+<!-- run: {"expect": "fail", "contains": ["11 failed", "AssertionError: assert 0.0 == 5.0"], "key": "t11_bench_stub"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_bench_sync.py
+````
+
+Expected: 腳本可載入、`main` 回傳 0，但百分位不對、沒有報告、參數驗證不存在，所以測試因行為缺陷 FAIL：
+
+```text
+FAILED tests/test_bench_sync.py::test_percentile_uses_nearest_rank - Assertio...
+FAILED tests/test_bench_sync.py::test_default_iterations_are_100_for_synthetic_and_small_for_real_source
+FAILED tests/test_bench_sync.py::test_synthetic_mode_runs_every_case_and_writes_a_report
+FAILED tests/test_bench_sync.py::test_synthetic_mode_never_touches_the_directory_a_user_would_point_at
+FAILED tests/test_bench_sync.py::test_synthetic_mode_rejects_a_user_configuration
+...（其餘 6 行略）
+
+E       AssertionError: assert 0.0 == 5.0
+E        +  where 0.0 = <function percentile at 0x…>([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, ...], 0.5)
+E        +    where <function percentile at 0x…> = <module 'bench_sync' from '<worktree>/scripts/bench_sync.py'>.percentile
+E       AttributeError: <module 'bench_sync' from '<worktree>/scripts/bench_sync.py'> has no attribute 'run_synthetic'
+11 failed
+```
+
+- [ ] **Step 11：完整實作——取代 `scripts/bench_sync.py` 全部內容**
+
+<!-- write: scripts/bench_sync.py -->
+````python
+"""Measurement tool for rebuild / reconcile / index --paths (Plan 2a Task 11). It only
+produces numbers -- no threshold, no cache (prerequisites item 5).
+
+Two modes, both writing their database and state into a private temp directory:
+
+* synthetic (default): generates its own fixture corpus inside the temp directory. It never
+  reads or copies anything the user's own configuration points at.
+* real-source: needs --local-config and --authorized-by-user. `roots` and `scan_roots` stay
+  on the real corpus, only `db_path` and `state_dir` move to the temp directory, and only
+  the read-only cases run (first rebuild, no-change reconcile, index --paths without a
+  content change).
+"""
+from __future__ import annotations
+
+import argparse
+import cProfile
+import dataclasses
+import datetime
+import io
+import math
+import platform
+import pstats
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+from agent_context.config.loader import ConfigError, load_config
+from agent_context.config.models import AppConfig, LocalConfig, Overrides, SourceKindPolicy, SourceRoot, WakeSettings
+from agent_context.metadata.enums import Authority, RetrievalPolicy, Scope
+from agent_context.store import schema, sync
+
+_SUCCESS_OUTCOMES = ("succeeded", "completed_with_errors")
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_PROFILE_LINES = 12
+SYNTHETIC_DEFAULT_ITERATIONS = 100
+REAL_SOURCE_DEFAULT_ITERATIONS = 5
+
+
+@dataclasses.dataclass(frozen=True)
+class CaseResult:
+    name: str
+    samples: tuple[float, ...]
+    profile: str
+
+
+def percentile(sorted_samples: Sequence[float], q: float) -> float:
+    """Nearest-rank percentile of an ascending list."""
+    index = max(0, math.ceil(q * len(sorted_samples)) - 1)
+    return sorted_samples[index]
+
+
+def _check(result: sync.RunResult, case: str) -> None:
+    if result.outcome not in _SUCCESS_OUTCOMES:
+        raise RuntimeError(f"bench case {case!r} did not succeed: {result}")
+
+
+def _profile_once(fn: Callable[[], object]) -> str:
+    profiler = cProfile.Profile()
+    profiler.enable()
+    fn()
+    profiler.disable()
+    buffer = io.StringIO()
+    pstats.Stats(profiler, stream=buffer).strip_dirs().sort_stats("cumulative").print_stats(_PROFILE_LINES)
+    return buffer.getvalue()
+
+
+def _measure(name: str, iterations: int, run: Callable[[int], object], setup: Callable[[int], None] | None = None) -> CaseResult:
+    samples: list[float] = []
+    for i in range(iterations):
+        if setup is not None:
+            setup(i)
+        started = time.perf_counter()
+        run(i)
+        samples.append(time.perf_counter() - started)
+    # One extra, separately profiled run so cProfile overhead never skews the samples.
+    if setup is not None:
+        setup(iterations)
+    profile = _profile_once(lambda: run(iterations))
+    return CaseResult(name=name, samples=tuple(samples), profile=profile)
+
+
+def _approved_policy() -> SourceKindPolicy:
+    return SourceKindPolicy(
+        source_kind="approved_memory", authority_ceiling=Authority.APPROVED, default_authority=Authority.APPROVED,
+        default_scope=Scope.GLOBAL, default_policy=RetrievalPolicy.AUTO_BODY,
+        include_globs=("*.md",), exclude_globs=(), status_map={}, max_file_bytes=1_000_000, chunked=False,
+    )
+
+
+def _document_text(index: int, revision: int) -> str:
+    paragraphs = "\n\n".join(f"Paragraph {n} of synthetic document {index}, revision {revision}. " * 4 for n in range(6))
+    return f"---\nname: doc-{index}\ndescription: synthetic benchmark document {index}\n---\n# Document {index}\n\n{paragraphs}\n"
+
+
+def build_synthetic_config(workdir: Path, files: int) -> AppConfig:
+    corpus = workdir / "corpus"
+    corpus.mkdir(parents=True)
+    for index in range(files):
+        (corpus / f"doc-{index:05d}.md").write_text(_document_text(index, 0), encoding="utf-8")
+    root = SourceRoot(source_root_id="bench-approved", kind="approved_memory", path=corpus, canonical=True, required=True)
+    local = LocalConfig(
+        roots=(root,), scan_roots=(), discovered_sources=(), wake=WakeSettings(),
+        state_dir=workdir / "state", db_path=workdir / "state" / "index.db",
+    )
+    return AppConfig(policies={"approved_memory": _approved_policy()}, overrides=Overrides(documents={}, claude_slug_aliases={}), local=local)
+
+
+def run_synthetic(workdir: Path, files: int, iterations: int) -> tuple[list[CaseResult], str]:
+    config = build_synthetic_config(workdir, files)
+    corpus = workdir / "corpus"
+    revision = {"n": 0}
+
+    def edit(index: int) -> Path:
+        revision["n"] += 1
+        path = corpus / f"doc-{index % files:05d}.md"
+        path.write_text(_document_text(index % files, revision["n"]), encoding="utf-8")
+        return path
+
+    def fresh_state(_: int) -> None:
+        shutil.rmtree(config.local.state_dir, ignore_errors=True)
+
+    def edit_few(i: int) -> None:
+        for offset in range(3):
+            edit(i * 3 + offset)
+
+    results = [
+        _measure("first rebuild", iterations, lambda i: _check(sync.rebuild(config), "first rebuild"), setup=fresh_state),
+    ]
+    _check(sync.rebuild(config), "prime")
+    results.append(_measure("reconcile, no change", iterations, lambda i: _check(sync.reconcile(config), "reconcile no change")))
+    results.append(
+        _measure("reconcile, 3 files changed", iterations, lambda i: _check(sync.reconcile(config), "reconcile few"), setup=edit_few)
+    )
+    changed_paths: dict[int, Path] = {}
+
+    def edit_one(i: int) -> None:
+        changed_paths[i] = edit(i)
+
+    results.append(
+        _measure(
+            "index --paths, content changed", iterations,
+            lambda i: _check(sync.index_paths(config, [changed_paths[i]], cwd=workdir), "index changed"), setup=edit_one,
+        )
+    )
+    results.append(
+        _measure(
+            "index --paths, content unchanged", iterations,
+            lambda i: _check(sync.index_paths(config, [corpus / f"doc-{i % files:05d}.md"], cwd=workdir), "index unchanged"),
+        )
+    )
+    return results, f"{files} generated markdown files in one approved_memory root"
+
+
+def run_real_source(config: AppConfig, workdir: Path, iterations: int) -> tuple[list[CaseResult], str]:
+    isolated = dataclasses.replace(
+        config, local=dataclasses.replace(config.local, state_dir=workdir / "state", db_path=workdir / "state" / "index.db")
+    )
+
+    def fresh_state(_: int) -> None:
+        shutil.rmtree(isolated.local.state_dir, ignore_errors=True)
+
+    results = [
+        _measure("first rebuild", iterations, lambda i: _check(sync.rebuild(isolated), "first rebuild"), setup=fresh_state),
+    ]
+    _check(sync.rebuild(isolated), "prime")
+    results.append(_measure("reconcile, no change", iterations, lambda i: _check(sync.reconcile(isolated), "reconcile no change")))
+
+    conn = schema.open_reader(isolated.local.db_path)
+    try:
+        document_count = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+        paths = [Path(row[0]) for row in conn.execute("SELECT canonical_path FROM documents ORDER BY source_root_id, relative_path LIMIT ?", (iterations + 1,))]
+    finally:
+        conn.close()
+    if paths:
+        results.append(
+            _measure(
+                "index --paths, content unchanged", iterations,
+                lambda i: _check(sync.index_paths(isolated, [paths[i % len(paths)]], cwd=workdir), "index unchanged"),
+            )
+        )
+    return results, f"{len(isolated.local.roots)} roots, {len(isolated.local.scan_roots)} scan roots, {document_count} documents"
+
+
+def _git_version() -> str:
+    try:
+        return subprocess.run(["git", "--version"], capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "unavailable"
+
+
+def render_report(mode: str, scale: str, iterations: int, results: Sequence[CaseResult]) -> str:
+    lines = [
+        f"# bench_sync ({mode})", "",
+        f"- Python: {sys.version.split()[0]}", f"- git: {_git_version()}", f"- OS: {platform.platform()}",
+        f"- Scale: {scale}", f"- Iterations per case: {iterations}", "",
+        "| case | n | p50 (s) | p95 (s) | min (s) | max (s) | total (s) |", "|---|---|---|---|---|---|---|",
+    ]
+    for result in results:
+        ordered = sorted(result.samples)
+        lines.append(
+            f"| {result.name} | {len(ordered)} | {percentile(ordered, 0.5):.4f} | {percentile(ordered, 0.95):.4f} | "
+            f"{ordered[0]:.4f} | {ordered[-1]:.4f} | {sum(ordered):.4f} |"
+        )
+    for result in results:
+        lines += ["", f"## cProfile: {result.name}", "", "```", result.profile.rstrip(), "```"]
+    return "\n".join(lines) + "\n"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="bench_sync")
+    parser.add_argument("--mode", choices=("synthetic", "real-source"), default="synthetic")
+    parser.add_argument(
+        "--iterations", type=int, default=None,
+        help=f"samples per case; default {SYNTHETIC_DEFAULT_ITERATIONS} (synthetic) or {REAL_SOURCE_DEFAULT_ITERATIONS} (real-source: a first rebuild of a real corpus can take tens of seconds)",
+    )
+    parser.add_argument("--files", type=int, default=200, help="synthetic mode: number of generated documents")
+    parser.add_argument("--output-dir", type=Path, default=_REPO_ROOT / "eval" / "local")
+    parser.add_argument("--config-dir", type=Path, default=_REPO_ROOT / "config", help="real-source mode only")
+    parser.add_argument("--local-config", type=Path, default=None, help="real-source mode only; required there")
+    parser.add_argument("--authorized-by-user", action="store_true", help="real-source mode only: the user authorized reading the real corpus this time")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.iterations is None:
+        args.iterations = SYNTHETIC_DEFAULT_ITERATIONS if args.mode == "synthetic" else REAL_SOURCE_DEFAULT_ITERATIONS
+    if args.iterations < 1 or args.files < 1:
+        parser.error("--iterations and --files must be at least 1")
+    if args.mode == "synthetic" and args.local_config is not None:
+        parser.error("synthetic mode never reads a user configuration; drop --local-config or use --mode real-source")
+    if args.mode == "real-source":
+        if args.local_config is None:
+            parser.error("real-source mode requires an explicit --local-config")
+        if not args.authorized_by_user:
+            parser.error("real-source mode reads the real corpus and needs --authorized-by-user (authorization for this run)")
+
+    with tempfile.TemporaryDirectory(prefix="bench-sync-") as tmp:
+        workdir = Path(tmp)
+        if args.mode == "synthetic":
+            results, scale = run_synthetic(workdir, args.files, args.iterations)
+        else:
+            try:
+                config = load_config(args.config_dir, args.local_config)
+            except ConfigError as exc:
+                print(f"bench_sync: {exc}", file=sys.stderr)
+                return 2
+            results, scale = run_real_source(config, workdir, args.iterations)
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    report_path = args.output_dir / f"bench-{datetime.date.today().isoformat()}-{args.mode}.md"
+    report_path.write_text(render_report(args.mode, scale, args.iterations, results), encoding="utf-8")
+    print(report_path)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+````
+
+
+- [ ] **Step 12：執行測試確認通過，並以小規模 synthetic fixture 實際跑一次**
+
+<!-- run: {"expect": "pass", "contains": ["11 passed"], "key": null} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q -W error tests/test_bench_sync.py
+````
+
+Expected: `11 passed`。
+
+<!-- exec -->
+````bash
+PYTHONPATH=src .venv/bin/python scripts/bench_sync.py --files 20 --iterations 5 --output-dir eval/local
+````
+
+Expected: 印出 `eval/local/bench-<date>-synthetic.md`；該檔包含五個 case 的 p50／p95 與 cProfile 區段。正式量測使用預設的 100 次與適當的 `--files`。**real-source 模式需要使用者當次授權，這份計畫不執行。**
+
+- [ ] **Step 13：全套測試後 Commit**
+
+<!-- run: {"expect": "pass", "contains": ["passed"], "key": "t11_full"} -->
+````bash
+PYTHONPATH=src .venv/bin/python -m pytest -q -W error
+````
+
+Expected: 全套 PASS。
+
+<!-- exec -->
+````bash
+git add src/agent_context/cli.py scripts/bench_sync.py tests/test_cli_sync.py tests/test_bench_sync.py
+git commit -q -m "Add rebuild/reconcile/index commands and bench tool" -m "Each sync command prints one RunResult JSON line with exit codes 0/1/2/3 per outcome; --wait rejects nan, inf and negative values at parse time. bench_sync measures rebuild, reconcile and index --paths against isolated temp state, either on a generated fixture or, with per-run authorization, read-only on the real corpus."
+````
+
+<!-- verify-task: 11 -->
 
 Part B 驗收：Task 6–11 測試；兩個 Python 版本 `pytest -q -W error` 全綠；等價性與 fault oracle 全部列通過。

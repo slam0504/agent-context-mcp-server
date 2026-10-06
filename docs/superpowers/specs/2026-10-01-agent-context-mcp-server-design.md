@@ -680,7 +680,10 @@ PostToolUse 取不到 lock、`UserPromptSubmit`、`SessionStart` 看到 pending 
 | 結果 | 條件 | 本次認領的 marker | `incremental.consecutive_failures` |
 |---|---|---|---|
 | `succeeded` | 本次認領的 marker 全部處理完成（單一文件錯誤已寫入 `ingest_errors` 也算完成） | 刪除 | 歸零 |
-| `failed` | DB transaction 失敗等 | 依 6.3 改名回 `dirty/` | +1 |
+| `partial` | 部分認領的文件未能處理（所屬 source 列舉失敗、帶有 planned_error、無法從本次規劃還原等） | 只刪除執行結果明列為已處理的 marker，其餘依 6.3 改名回 `dirty/` | +1 |
+| `failed` | DB transaction 失敗等 | 本次認領的 marker 全部依 6.3 改名回 `dirty/`（重跑是安全的） | +1 |
+
+incremental 的結果只依本次認領的目標文件判定；與目標無關的全域 discovery／ownership 不完整屬於 `full_sync` 的責任，不影響 incremental 的分類。「已處理」以正向證明表示：執行結果列出確定處理完成的 document identity（內容未變而不寫入、刪除、寫入、寫入 `ingest_errors` 都算已處理），Plan 2b 只刪除明列的 marker，沒有列出的一律保留。
 
 不變式：
 
@@ -961,9 +964,9 @@ hook payload 的 `cwd` 套用 3.4 的歸屬流程；無法解析時只看 global
 
 ### 8.3 Fault oracle
 
-以 table-driven 方式定義，每一種 fault 都有自己的預期結果。所有 `reconcile` 與 `rebuild` 在開始前都會建立 request（6.3），因此「改名回 pending」對手動執行同樣成立：
+以 table-driven 方式定義，每一種 fault 都有自己的預期結果。所有 `reconcile` 與 `rebuild` 在開始前都會建立 request（6.3），因此「改名回 pending」對手動執行同樣成立。最後一欄是 6.7 的 observed state（呈現層），不是 6.6 的執行結果分類；例如 root 列舉失敗的執行結果是 `partial`（6.6），記為 `full_sync.last_result=partial`，再被觀察為 `failed`：
 
-| Fault | 資料結果 | request | `consecutive_failures` | 狀態 |
+| Fault | 資料結果 | request | `consecutive_failures` | observed state（6.7） |
 |---|---|---|---|---|
 | root 列舉失敗（reconcile） | 該 root 的舊資料保留；其他 root 正常更新 | 改名回 pending | `full_sync` +1（每次執行最多一次） | `failed`，記錄 `failed_sources` |
 | 單一文件 parse 失敗 | 移除該文件的舊版本，寫入 `ingest_errors` | 不因此保留（執行成功時刪除） | 不變 | 可回到 `clean`（`completed_with_errors`） |
@@ -1093,6 +1096,8 @@ eval/
   - 6.5：候選加入 `emits_path_hints` kind 的全部文件，並說明 hash／fingerprint 未變仍重新 parse（msg 942）。
   - 8.2：等價性測試補 `path` hint 拓撲變化與第二次 reconcile 無寫入（msg 942）。
   - 3.3：`roots[].path`、`scan_roots[].path` 不得為檔案系統根目錄（使用者決定，msg 950）。
+  - 6.6：incremental 新增 `partial`；結果只依認領的目標判定；以正向的已處理清單決定刪除哪些 marker（msg 970）。
+  - 8.3：最後一欄改名為 observed state（6.7），並說明它與 6.6 執行結果分類的對應（msg 967）。
   - 5.5：首次建置的暫存 DB 改為不可預測的私有檔名、在 writer lock 下獨占建立，明定合作式競爭邊界、不覆蓋的發布方式與只刪除自己檔案的清理規則（msg 950）；移除「rename 是安全的」敘述，首次建置一律不覆蓋發布（msg 954）。
   - 5.6：定義 `ingest_errors.message` 與 `ownership_evidence` 的寫入時路徑正規化（logical token、雙拼法、最長前綴優先、等長前綴的固定優先順序）；改寫為有範圍的保證，列出仍屬機器相關的值；跨機器 golden test 排除 `ingest_fingerprint` 並依對照表換掉 identity hash 與 slug（msg 940）；明定 scan root 外 `path` hint 產生的 identity 不在跨機器比較範圍（msg 942）。
 - v3.4（2026-10-04）：依 Plan 2 前置決議修正（codex-reviewer，mailroom msg 925）。
