@@ -9,9 +9,16 @@ at a nonexistent path; such installs must always pass --config-dir explicitly.
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import json
+import math
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from agent_context.store.sync import RunResult
 
 
 def _default_config_dir() -> Path:
@@ -38,7 +45,40 @@ def build_parser() -> argparse.ArgumentParser:
     inventory_parser.add_argument("--format", choices=["json", "markdown"], default="json")
     inventory_parser.add_argument("--output", type=Path, default=None)
 
+    rebuild_parser = subparsers.add_parser("rebuild", help="Full index rebuild (spec 5.5)")
+    _add_sync_common_arguments(rebuild_parser)
+
+    reconcile_parser = subparsers.add_parser("reconcile", help="Enumerate sources and apply differences (spec 6.5)")
+    _add_sync_common_arguments(reconcile_parser)
+    reconcile_parser.add_argument("--source", action="append", default=None, metavar="ID", help="Limit to this source_root_id; repeatable")
+
+    index_parser = subparsers.add_parser("index", help="Incrementally update specific paths (spec 6.2)")
+    _add_sync_common_arguments(index_parser)
+    index_parser.add_argument("--paths", nargs="+", type=Path, required=True, metavar="P")
+    index_parser.add_argument(
+        "--cwd", type=Path, default=None,
+        help="Directory relative --paths are resolved against; defaults to this process's cwd "
+        "(manual use only -- hooks pass their payload cwd).",
+    )
+
     return parser
+
+
+def _wait_seconds(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    # float() accepts "nan" and "inf", which would make a contended lock wait forever.
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(f"must be a finite number >= 0, got {text!r}")
+    return value
+
+
+def _add_sync_common_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--config-dir", type=Path, default=_default_config_dir())
+    parser.add_argument("--local-config", type=Path, default=_default_local_config_path())
+    parser.add_argument("--wait", type=_wait_seconds, default=0.0, metavar="N", help="Wait up to N seconds for the writer lock (default: do not wait)")
 
 
 def _run_inventory_command(args: argparse.Namespace) -> int:
@@ -59,6 +99,33 @@ def _run_inventory_command(args: argparse.Namespace) -> int:
     return 1 if has_enumeration_error or report.slug_index_errors else 0
 
 
+def _sync_exit_code(result: "RunResult") -> int:
+    if result.reason_code == "identity_collision":
+        return 3
+    if result.reason_code == "config_error":
+        return 2
+    if result.outcome in ("partial", "failed"):
+        return 1
+    return 0
+
+
+def _run_sync_command(args: argparse.Namespace) -> int:
+    from agent_context.config.loader import load_config
+    from agent_context.store import sync
+
+    config = load_config(args.config_dir, args.local_config)
+    if args.command == "rebuild":
+        result = sync.rebuild(config, wait_seconds=args.wait)
+    elif args.command == "reconcile":
+        result = sync.reconcile(config, sources=args.source, wait_seconds=args.wait)
+    else:
+        cwd = args.cwd if args.cwd is not None else Path.cwd()
+        result = sync.index_paths(config, args.paths, cwd=cwd, wait_seconds=args.wait)
+
+    print(json.dumps(dataclasses.asdict(result), sort_keys=True))
+    return _sync_exit_code(result)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     from agent_context.config.loader import ConfigError
     from agent_context.pipeline import DuplicateSourceRootIdError
@@ -67,9 +134,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "inventory":
+    if args.command in ("inventory", "rebuild", "reconcile", "index"):
         try:
-            return _run_inventory_command(args)
+            if args.command == "inventory":
+                return _run_inventory_command(args)
+            return _run_sync_command(args)
         except ConfigError as exc:
             # M1: every config problem (missing file, bad YAML, unknown key, ...) is a
             # located ConfigError by the time it reaches here — one line on stderr and
