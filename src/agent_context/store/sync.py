@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import datetime
 import sqlite3
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -24,6 +24,7 @@ from agent_context.adapters.base import SourceFile
 from agent_context.config.models import AppConfig
 from agent_context.fingerprint import fingerprint_for
 from agent_context.ownership.identity import RepoIdentityCollisionError
+from agent_context.ownership.slug import canonical_path
 from agent_context.pipeline import (
     DuplicateSourceRootIdError,
     EnumerationResult,
@@ -60,6 +61,14 @@ class RunResult:
     clean: bool
     index_generation: int | None
     message: str | None
+    # (source_root_id, relative_path) of every target index_paths positively finished,
+    # sorted and unique. Plan 2b deletes exactly these markers and keeps the rest, so an
+    # identity missing here must mean "not processed", never "nothing to do". Only
+    # index_paths fills it; rebuild and reconcile have no per-target claim and leave it
+    # empty, and a failed index_paths run leaves it empty because every claimed marker goes
+    # back (re-running is safe).
+    processed: tuple[tuple[str, str], ...] = ()
+
 
 def _now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -592,3 +601,271 @@ def reconcile(config: AppConfig, *, sources: Sequence[str] | None = None, wait_s
             outcome="deferred", reason_code="lock_busy", documents_written=0, documents_deleted=0,
             ingest_errors=0, failed_sources=(), clean=False, index_generation=None, message="writer lock busy",
         )
+
+
+def _resolve_target_path(path: Path, cwd: Path) -> Path | None:
+    """Resolves a hook-supplied path relative to the hook's OWN `cwd` (never this
+    process's cwd, spec 6.2 point 2). An existing path is located with a strict
+    canonical resolution; a path that does not exist walks up to the nearest ancestor
+    that still exists and canonicalizes THAT strictly, then reattaches the missing
+    suffix segments (spec: "依最近仍存在的祖先canonical位置接回缺少的路徑段"). Returns
+    None (fail closed) if no step can be verified -- e.g. every ancestor up to the
+    filesystem root is also missing, or an ancestor cannot be stat'd/resolved at all."""
+    absolute = path if path.is_absolute() else (cwd / path)
+    current = absolute
+    missing_segments: list[str] = []
+    while True:
+        try:
+            current.lstat()
+            break
+        except OSError:
+            parent = current.parent
+            if parent == current:
+                return None
+            missing_segments.append(current.name)
+            current = parent
+    try:
+        resolved_ancestor = canonical_path(current, strict=True)
+    except OSError:
+        return None
+    for segment in reversed(missing_segments):
+        resolved_ancestor = resolved_ancestor / segment
+    return resolved_ancestor
+
+
+Identity = tuple[str, str]
+
+
+@dataclass(frozen=True)
+class _Claim:
+    """What one incremental run is answerable for. `claimed` holds every document identity
+    the caller handed over (index_identities) or that the given paths map to under the
+    current plan (index_paths); the run is `succeeded` only when all of them end up
+    processed. `targets` are the claimed identities whose source can be enumerated this
+    run, `blocked_sources` the sources that already make a claimed identity unprocessable.
+    `found_at` is filled for raw paths only: where each identity's path really is."""
+
+    claimed: frozenset[Identity]
+    targets: dict[Identity, SourcePlan]
+    blocked_sources: frozenset[str]
+    found_at: dict[Identity, Path]
+
+
+def _claim_raw_paths(run: PlannedRun, paths: Sequence[Path], cwd: Path) -> _Claim:
+    """Raw path layer (spec 6.2 point 2): a path that cannot be resolved, or that lies
+    outside every root of this plan, claims nothing -- the hook never creates a marker for
+    it, so it is a no-op here too. Only a path that maps to an identity of the current plan
+    becomes a claim. One path can map to several sources (equal or nested roots, a static
+    root over a discovered repo); every identity is claimed once, however many spellings
+    (repeats, symlinks) name the same file."""
+    claimed: set[Identity] = set()
+    targets: dict[Identity, SourcePlan] = {}
+    blocked: set[str] = set()
+    found_at: dict[Identity, Path] = {}
+    for raw_path in paths:
+        resolved = _resolve_target_path(Path(raw_path), cwd)
+        if resolved is None:
+            continue
+        for plan in run.sources:
+            if plan.root_path is None:
+                continue
+            canonical_root = canonical_path(plan.root_path, strict=False)
+            try:
+                relative = resolved.relative_to(canonical_root).as_posix()
+            except ValueError:
+                continue  # this path is not under this plan's root at all
+            identity = (plan.source_root_id, relative)
+            claimed.add(identity)
+            found_at[identity] = resolved
+            if plan.planned_error is not None:
+                blocked.add(plan.source_root_id)  # fail closed for THIS plan only
+            else:
+                targets.setdefault(identity, plan)
+    return _Claim(frozenset(claimed), targets, frozenset(blocked), found_at)
+
+
+def _claim_identities(run: PlannedRun, identities: Sequence[Identity]) -> _Claim:
+    """Identity layer (spec 6.6): the caller already owns these identities (Plan 2b's
+    claimed markers), so every one of them is a claim, and one whose source cannot be
+    restored from the current plan -- gone, planned_error, or no root_path -- stays
+    unprocessed even when another overlapping source covers the same file on disk."""
+    plans = {plan.source_root_id: plan for plan in run.sources}
+    claimed: set[Identity] = set()
+    targets: dict[Identity, SourcePlan] = {}
+    blocked: set[str] = set()
+    for source_root_id, relative_path in identities:
+        identity = (source_root_id, relative_path)
+        claimed.add(identity)
+        plan = plans.get(source_root_id)
+        if plan is None or plan.planned_error is not None or plan.root_path is None:
+            blocked.add(source_root_id)
+        else:
+            targets[identity] = plan
+    return _Claim(frozenset(claimed), targets, frozenset(blocked), {})
+
+
+def _exists_on_disk(path: Path | None) -> bool:
+    if path is None:
+        return False
+    try:
+        path.lstat()
+    except OSError:
+        return False
+    return True
+
+
+def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callable[[PlannedRun], _Claim]) -> RunResult:
+    """The one processing core behind index_paths_locked and index_identities_locked
+    (spec 6.6, incremental). The outcome depends only on the claim: `succeeded` when every
+    claimed identity was processed -- written, deleted, left alone because nothing changed,
+    or recorded in ingest_errors -- and `partial` when some could not be (its source failed
+    to list, has a planned_error, or is not in this plan). Global discovery/ownership gaps
+    that do not touch a claim are reconcile's business and never change the outcome here.
+
+    The DB was checked by the wrapper's preflight before the lock was taken, but another
+    process may have rebuilt it in between, so a missing or unusable DB is still reported
+    as deferred instead of raising."""
+    lease.ensure_active(_writer_lock_path(config))
+    db_path = config.local.db_path
+    try:
+        conn = schema.open_writer(db_path)
+    except FileNotFoundError:
+        return _deferred_result("no_index")
+    except schema.SchemaMismatchError as exc:
+        return _deferred_schema_mismatch(db_path, exc)
+
+    documents_written = 0
+    documents_deleted = 0
+    ingest_errors_count = 0
+    try:
+        try:
+            run = plan_run(config)
+        except (DuplicateSourceRootIdError, RepoIdentityCollisionError) as exc:
+            conn.close()
+            return _failed_result("identity_collision", str(exc))
+
+        normalizer = path_normalizer(run, config)
+        claim = claim_for(run)
+
+        enum_cache: dict[str, EnumerationResult] = {}
+        plans_by_id: dict[str, SourcePlan] = {}
+        for plan in claim.targets.values():
+            if plan.source_root_id not in enum_cache:
+                enum_cache[plan.source_root_id] = enumerate_source(plan)
+                plans_by_id[plan.source_root_id] = plan
+        if enum_cache:
+            _record_observed_manifest(conn, run, list(plans_by_id.values()), enum_cache)
+
+        processed: set[Identity] = set()
+        not_a_document: set[Identity] = set()
+        unlistable_sources: set[str] = set()
+        stored_cache: dict[str, tuple[dict[str, StoredDocInfo], dict[str, StoredErrorInfo]]] = {}
+        for identity, plan in claim.targets.items():
+            _, relative = identity
+            enum_result = enum_cache[plan.source_root_id]
+            if enum_result.error is not None:
+                unlistable_sources.add(plan.source_root_id)  # fail closed: root could not be listed right now
+                continue
+
+            if plan.source_root_id not in stored_cache:
+                stored_cache[plan.source_root_id] = (
+                    writer.stored_documents(conn, plan.source_root_id),
+                    writer.stored_errors(conn, plan.source_root_id),
+                )
+            stored, errored = stored_cache[plan.source_root_id]
+
+            match = next((f for f in enum_result.files if f.relative_path == relative), None)
+            if match is None:
+                if relative in stored or relative in errored:
+                    documents_deleted += _delete_one_document(conn, plan.source_root_id, relative)
+                elif _exists_on_disk(claim.found_at.get(identity)):
+                    # A raw path that is on disk but that the adapter neither lists nor
+                    # stored (exclude hit, include mismatch): outside the whitelist, so it
+                    # has no document identity to report (spec 6.2 point 2).
+                    not_a_document.add(identity)
+                    continue
+                processed.add(identity)
+                continue
+
+            doc = ingest_document(run, plan, match, config)
+            if isinstance(doc, IngestedDocument) and plan.adapter.emits_path_hints and _unchanged_path_hint_doc(doc, stored.get(relative), normalizer):
+                processed.add(identity)
+                continue
+            kind = _apply_one_candidate(conn, doc, plan, normalizer, errored.get(relative))
+            if kind == "written":
+                documents_written += 1
+            else:
+                ingest_errors_count += 1
+            processed.add(identity)
+    except _TransactionFailed as exc:
+        result = _failed_result(
+            "transaction_failed", str(exc), documents_written=documents_written, documents_deleted=documents_deleted,
+            ingest_errors=ingest_errors_count, index_generation=_current_generation(conn),
+        )
+        conn.close()
+        return result
+    except Exception:
+        conn.close()
+        raise
+
+    new_generation = schema.read_meta(conn)["index_generation"]
+    _checkpoint_best_effort(conn)
+    conn.close()
+
+    unprocessed = claim.claimed - processed - not_a_document
+    return RunResult(
+        outcome="partial" if unprocessed else "succeeded", reason_code=None,
+        documents_written=documents_written, documents_deleted=documents_deleted, ingest_errors=ingest_errors_count,
+        failed_sources=tuple(sorted(claim.blocked_sources | unlistable_sources)), clean=False, index_generation=new_generation,
+        message=f"{len(unprocessed)} claimed document(s) could not be processed" if unprocessed else None,
+        processed=tuple(sorted(processed)),
+    )
+
+
+def index_paths_locked(config: AppConfig, lease: WriterLease, paths: Sequence[Path], *, cwd: Path) -> RunResult:
+    """Raw path layer: maps hook-supplied paths to identities of the current plan, then
+    hands them to the shared core. Requires the DB to exist with a matching schema -- the
+    public wrapper's read-only preflight (spec 6.2 point 4) checks that BEFORE even
+    attempting the lock."""
+    return _index_claim_locked(config, lease, lambda run: _claim_raw_paths(run, paths, cwd))
+
+
+def index_identities_locked(config: AppConfig, lease: WriterLease, identities: Sequence[Identity]) -> RunResult:
+    """Identity layer for callers that already own claimed markers (Plan 2b): the same
+    core, but every identity handed over is a claim, so `processed` is a positive
+    statement about exactly those identities."""
+    return _index_claim_locked(config, lease, lambda run: _claim_identities(run, identities))
+
+
+def _preflight_existing_index(config: AppConfig) -> RunResult | None:
+    """Read-only check BEFORE attempting the writer lock (spec 6.2 point 4): a missing DB,
+    or one whose schema or journal mode does not match, is full-sync's job (rebuild),
+    never something an incremental run tries to fix. Returns None when the DB is usable."""
+    db_path = config.local.db_path
+    if not db_path.exists():
+        return _deferred_result("no_index")
+    try:
+        probe = schema.open_reader(db_path)
+    except (schema.SchemaMismatchError, schema.JournalModeError) as exc:
+        return _deferred_schema_mismatch(db_path, exc)
+    probe.close()
+    return None
+
+
+def _index_with_preflight(config: AppConfig, wait_seconds: float, run_locked: Callable[[WriterLease], RunResult]) -> RunResult:
+    deferred = _preflight_existing_index(config)
+    if deferred is not None:
+        return deferred
+    try:
+        with WriterLock(_writer_lock_path(config), wait_seconds=wait_seconds) as lease:
+            return run_locked(lease)
+    except WriterLockBusy:
+        return _deferred_result("lock_busy", "writer lock busy")
+
+
+def index_paths(config: AppConfig, paths: Sequence[Path], *, cwd: Path, wait_seconds: float = 0.0) -> RunResult:
+    return _index_with_preflight(config, wait_seconds, lambda lease: index_paths_locked(config, lease, paths, cwd=cwd))
+
+
+def index_identities(config: AppConfig, identities: Sequence[Identity], *, wait_seconds: float = 0.0) -> RunResult:
+    return _index_with_preflight(config, wait_seconds, lambda lease: index_identities_locked(config, lease, identities))
