@@ -61,7 +61,7 @@ def _run_inventory_command(args: argparse.Namespace) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     from agent_context.config.loader import ConfigError
-    from agent_context.inventory import DuplicateSourceRootIdError
+    from agent_context.pipeline import DuplicateSourceRootIdError
     from agent_context.ownership.identity import RepoIdentityCollisionError
 
     parser = build_parser()

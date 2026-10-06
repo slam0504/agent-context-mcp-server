@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,6 +35,33 @@ from agent_context.fingerprint import fingerprint_for
 from agent_context.metadata.resolver import PolicyResolver, ResolvedMetadata, ResolveInput
 from agent_context.ownership.resolver import OwnershipResult, ProjectResolver
 from agent_context.ownership.slug import SlugIndexError, build_slug_index, canonical_path
+
+
+class DuplicateSourceRootIdError(RuntimeError):
+    """Raised by plan_run() when two SourcePlan rows would share one source_root_id, and
+    by inventory.run_inventory() (via check_unique_source_root_ids(), defense in depth) if
+    its own report rows ever did -- moved here from inventory (Part B Task 7) because
+    rebuild/reconcile/index --paths rely on the same invariant: every (source_root_id,
+    relative_path) pair is a unique document identity (spec 5.1), so two SourcePlan rows
+    sharing an id would make every document identity derived from them ambiguous."""
+
+    def __init__(self, duplicate_ids: list[str]) -> None:
+        self.duplicate_ids = duplicate_ids
+        super().__init__(f"duplicate source_root_id(s): {duplicate_ids}")
+
+
+def check_unique_source_root_ids(source_root_ids: Iterable[str]) -> None:
+    """Generic id-uniqueness check shared by plan_run() (over SourcePlan.source_root_id)
+    and inventory.run_inventory() (over SourceInventory.source_root_id) -- one rule, used
+    by both layers, instead of each maintaining its own copy."""
+    seen: set[str] = set()
+    duplicates: set[str] = set()
+    for source_root_id in source_root_ids:
+        if source_root_id in seen:
+            duplicates.add(source_root_id)
+        seen.add(source_root_id)
+    if duplicates:
+        raise DuplicateSourceRootIdError(sorted(duplicates))
 
 
 @dataclass(frozen=True)
@@ -173,6 +200,7 @@ def plan_run(config: AppConfig) -> PlannedRun:
                 )
             )
 
+    check_unique_source_root_ids(s.source_root_id for s in sources)
     return PlannedRun(
         sources=tuple(sources), repos=tuple(global_repos), slug_index_errors=slug_index.errors,
         scan_root_errors=dict(repo_cache_errors), scan_root_paths=scan_root_paths,

@@ -38,6 +38,11 @@ class SchemaMismatchError(RuntimeError):
         super().__init__(f"index schema_version mismatch: found {found!r}, expected {expected}")
 
 
+class JournalModeError(RuntimeError):
+    """The database carries our schema_version but is not in WAL journal mode, so it was
+    not left in the state our writer always leaves it in."""
+
+
 def _now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
@@ -45,12 +50,18 @@ def _now_iso() -> str:
 def _read_schema_version(conn: sqlite3.Connection) -> int | None:
     try:
         row = conn.execute("SELECT schema_version FROM meta").fetchone()
-    except sqlite3.OperationalError:
-        # No "meta" table at all: not one of our databases (or a half-created one).
+    except sqlite3.DatabaseError:
+        # No "meta" table (OperationalError), or not an SQLite database at all ("file is
+        # not a database", a malformed image): not one of our databases.
         return None
     if row is None:
         return None
-    return int(row[0])
+    version = row[0]
+    # SQLite is dynamically typed, so a foreign or damaged meta table can hold text or a
+    # real here; anything that is not a plain integer is "unreadable", never coerced.
+    if isinstance(version, bool) or not isinstance(version, int):
+        return None
+    return version
 
 
 def _open_existing_rw(db_path: Path) -> sqlite3.Connection:
@@ -200,24 +211,44 @@ def open_writer(db_path: Path, *, allow_older_for_rebuild: bool = False) -> sqli
 def open_reader(db_path: Path) -> sqlite3.Connection:
     """Open a strictly read-only connection: mode=ro URI plus PRAGMA query_only=ON as a
     second, independent guard against any write even if mode=ro were ever bypassed.
-    Verifies the on-disk journal is WAL (writer's responsibility to have created) and that
-    schema_version matches exactly -- any mismatch, older or newer, is SchemaMismatchError;
-    this module never migrates a reader's view of the schema.
+    Verifies that schema_version matches exactly -- any mismatch, older, newer or unreadable
+    (including a file that is not an SQLite database), is SchemaMismatchError; this module
+    never migrates a reader's view of the schema. Only then does it verify the on-disk
+    journal is WAL (writer's responsibility to have created), else JournalModeError.
+
+    Opens in two phases. The first, on an immutable connection, only decides whether the
+    main database image is one of ours, so a foreign file is rejected without this module
+    leaving anything next to it. The second is the mode=ro connection that is returned.
 
     Uses the same Path.resolve().as_uri() encoding as open_writer(): db_path is never
     interpolated into the URI string raw.
     """
-    uri = f"{db_path.resolve().as_uri()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+    base_uri = db_path.resolve().as_uri()
+    # A mode=ro connection to a WAL-mode file creates -shm and -wal beside it whenever the
+    # directory is writable, even if it only reads, and a rejected foreign file must be left
+    # exactly as found. An immutable connection never creates or consults sidecars, but it
+    # also ignores the WAL, so it can only answer "does the main image carry our meta?" --
+    # never which schema_version is current -- and is never the connection returned.
+    identity_probe = sqlite3.connect(f"{base_uri}?mode=ro&immutable=1", uri=True, isolation_level=None)
+    try:
+        carries_our_meta = _read_schema_version(identity_probe) is not None
+    finally:
+        identity_probe.close()
+    if not carries_our_meta:
+        raise SchemaMismatchError(None, SCHEMA_VERSION)
+
+    conn = sqlite3.connect(f"{base_uri}?mode=ro", uri=True, isolation_level=None)
     conn.execute("PRAGMA query_only=ON")
-    journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
-    if str(journal_mode).lower() != "wal":
-        conn.close()
-        raise RuntimeError(f"index database is not in WAL journal mode (found {journal_mode!r})")
+    # The version comes first: a file that is not ours must be reported as such, not as a
+    # journal problem. Neither step writes to the file.
     found = _read_schema_version(conn)
     if found != SCHEMA_VERSION:
         conn.close()
         raise SchemaMismatchError(found, SCHEMA_VERSION)
+    journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    if str(journal_mode).lower() != "wal":
+        conn.close()
+        raise JournalModeError(f"index database is not in WAL journal mode (found {journal_mode!r})")
     return conn
 
 

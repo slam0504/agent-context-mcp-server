@@ -15,10 +15,12 @@ from agent_context.config.models import (
 )
 from agent_context.metadata.enums import Authority, RetrievalPolicy, Scope
 from agent_context.pipeline import (
+    DuplicateSourceRootIdError,
     EnumerationResult,
     FailedDocument,
     IngestedDocument,
     SourcePlan,
+    check_unique_source_root_ids,
     enumerate_source,
     ingest_document,
     plan_run,
@@ -71,6 +73,31 @@ def test_plan_run_builds_one_source_plan_per_static_root(tmp_path):
     assert plan.planned_error is None
     assert run.discovery_complete is True
     assert run.ownership_complete is True
+
+
+def test_plan_run_raises_duplicate_source_root_id_error_for_colliding_static_roots(tmp_path):
+    # Part B Task 7: plan_run() must reject a duplicate source_root_id BEFORE returning a
+    # PlannedRun -- every downstream consumer (inventory, rebuild/reconcile/index --paths)
+    # relies on (source_root_id, relative_path) being a unique document identity (spec 5.1);
+    # two SourcePlan rows sharing an id would make every document identity derived from them
+    # ambiguous.
+    root_a = SourceRoot(source_root_id="dup", kind="approved_memory", path=tmp_path / "a", canonical=True, required=False)
+    root_b = SourceRoot(source_root_id="dup", kind="approved_memory", path=tmp_path / "b", canonical=True, required=False)
+    config = _config(tmp_path, roots=[root_a, root_b])
+
+    with pytest.raises(DuplicateSourceRootIdError) as excinfo:
+        plan_run(config)
+
+    assert excinfo.value.duplicate_ids == ["dup"]
+
+
+def test_check_unique_source_root_ids_is_the_generic_id_check_pipeline_and_inventory_share(tmp_path):
+    check_unique_source_root_ids(["a", "b", "c"])  # no error on distinct ids
+
+    with pytest.raises(DuplicateSourceRootIdError) as excinfo:
+        check_unique_source_root_ids(["a", "b", "a", "c", "b"])
+
+    assert excinfo.value.duplicate_ids == ["a", "b"]
 
 
 def test_plan_run_discovery_complete_is_false_for_a_broken_scan_root_even_if_unreferenced(tmp_path):
