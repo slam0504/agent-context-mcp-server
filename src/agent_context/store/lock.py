@@ -1,9 +1,7 @@
-"""Writer lock (Part B): a single cooperative lock over
-config.local.state_dir/writer.lock, taken via fcntl.flock (spec 6.3's single-writer
-discipline). Every `*_locked` core function (Task 7-9) requires the caller to already
-hold a WriterLease for this exact path; only the public wrapper acquires the lock
-itself, so Plan 2b can wrap marker/request claiming and status updates in the SAME
-lease instead of taking the lock twice.
+"""Writer lock: a single cooperative lock over config.local.state_dir/writer.lock, taken
+via fcntl.flock (spec 6.3's single-writer discipline). Every `*_locked` sync function
+requires the caller to already hold a WriterLease for this exact path; only the public
+wrapper acquires the lock, so a caller can run several steps under the SAME lease.
 """
 from __future__ import annotations
 
@@ -16,8 +14,8 @@ from pathlib import Path
 
 class WriterLockBusy(RuntimeError):
     """Raised by WriterLock.__enter__ when the lock could not be acquired within
-    wait_seconds. wait_seconds=0.0 (the default) is a single non-blocking attempt --
-    callers must never wait unbounded (Global Constraints)."""
+    wait_seconds. wait_seconds=0.0 (the default) is a single non-blocking attempt;
+    callers never wait unbounded."""
 
 
 class InvalidLease(RuntimeError):

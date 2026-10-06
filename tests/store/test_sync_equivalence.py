@@ -1,4 +1,4 @@
-"""Task 10: equivalence between a from-scratch rebuild and an incremental update
+"""Equivalence between a from-scratch rebuild and an incremental update
 (reconcile or index --paths) after one scripted change, for every ingest_fingerprint
 component (spec 3.7, 7 items) plus the path-hint and multi-source-overlap cases spec 8.2
 calls out by name. Each step compares canonical_dump() of the incrementally-updated DB

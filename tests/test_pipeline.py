@@ -76,11 +76,9 @@ def test_plan_run_builds_one_source_plan_per_static_root(tmp_path):
 
 
 def test_plan_run_raises_duplicate_source_root_id_error_for_colliding_static_roots(tmp_path):
-    # Part B Task 7: plan_run() must reject a duplicate source_root_id BEFORE returning a
-    # PlannedRun -- every downstream consumer (inventory, rebuild/reconcile/index --paths)
-    # relies on (source_root_id, relative_path) being a unique document identity (spec 5.1);
-    # two SourcePlan rows sharing an id would make every document identity derived from them
-    # ambiguous.
+    # plan_run() must reject a duplicate source_root_id BEFORE returning a PlannedRun:
+    # every downstream consumer relies on (source_root_id, relative_path) being a unique
+    # document identity (spec 5.1).
     root_a = SourceRoot(source_root_id="dup", kind="approved_memory", path=tmp_path / "a", canonical=True, required=False)
     root_b = SourceRoot(source_root_id="dup", kind="approved_memory", path=tmp_path / "b", canonical=True, required=False)
     config = _config(tmp_path, roots=[root_a, root_b])

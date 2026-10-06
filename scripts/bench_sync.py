@@ -1,5 +1,5 @@
-"""Measurement tool for rebuild / reconcile / index --paths (Plan 2a Task 11). It only
-produces numbers -- no threshold, no cache (prerequisites item 5).
+"""Measurement tool for rebuild / reconcile / index --paths. It only produces numbers:
+no threshold, no cache.
 
 Two modes, both writing their database and state into a private temp directory:
 

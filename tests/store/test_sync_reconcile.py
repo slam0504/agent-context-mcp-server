@@ -88,7 +88,7 @@ with WriterLock(lock_path):
 
 
 def test_reconcile_defers_when_no_index(tmp_path):
-    # Unlike index --paths (Task 9), reconcile_locked is itself a *_locked core that
+    # Unlike index --paths, reconcile_locked is itself a *_locked core that
     # requires an already-held lease -- the no_index/schema_mismatch check happens AFTER
     # the wrapper takes the writer lock, not instead of taking it (that "skip the lock
     # entirely" shortcut is specific to index --paths' read-only preflight).

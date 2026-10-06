@@ -1,5 +1,5 @@
-"""Task 10: table-driven fault oracle (spec 8.3, restricted to the rows Part B owns --
-request/marker/wake-token/status-file columns belong to Plan 2b). Every row declares the
+"""Table-driven fault oracle (spec 8.3, restricted to the sync rows -- request/marker/
+wake-token/status-file columns belong to Plan 2b). Every row declares the
 expected RunResult (outcome, reason_code, clean), whether a new index generation was
 published, and a data assertion over the DB before/after the faulty run.
 """

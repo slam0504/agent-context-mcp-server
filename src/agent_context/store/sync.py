@@ -1,14 +1,10 @@
-"""Part B sync core (spec 5.5, 6.1, 6.5, 6.2): RunResult and the three `*_locked`
-functions (rebuild_locked, Task 7; reconcile_locked, Task 8; index_paths_locked, Task 9)
-plus their public wrappers. Every `*_locked` function requires the caller to already
-hold a WriterLease for config.local.state_dir/writer.lock -- it calls
-lease.ensure_active() first and never acquires the lock itself; only the public
-wrapper does that (Task 6), which is what lets Plan 2b wrap marker/request claiming and
-status updates in the SAME lease instead of taking the lock twice.
-
-Only the public wrappers decide `deferred` vs taking the lock; `*_locked` functions
-never return outcome="deferred" themselves (Task 9's preflight is the one exception,
-done entirely in its own wrapper before any lock is attempted).
+"""Sync core (spec 5.5, 6.1, 6.2, 6.5): RunResult, the `*_locked` functions (rebuild,
+reconcile, index paths/identities) and their public wrappers. Every `*_locked` function
+requires the caller to already hold a WriterLease for config.local.state_dir/writer.lock:
+it calls lease.ensure_active() first and never acquires the lock itself, so a caller can
+run several steps under the SAME lease. The wrappers take the lock and report
+outcome="deferred" when it is busy; the incremental wrappers also defer on a missing or
+mismatched index, via a read-only preflight before any lock is attempted.
 """
 from __future__ import annotations
 
@@ -61,12 +57,11 @@ class RunResult:
     clean: bool
     index_generation: int | None
     message: str | None
-    # (source_root_id, relative_path) of every target index_paths positively finished,
-    # sorted and unique. Plan 2b deletes exactly these markers and keeps the rest, so an
-    # identity missing here must mean "not processed", never "nothing to do". Only
-    # index_paths fills it; rebuild and reconcile have no per-target claim and leave it
-    # empty, and a failed index_paths run leaves it empty because every claimed marker goes
-    # back (re-running is safe).
+    # (source_root_id, relative_path) of every claimed target positively finished, sorted
+    # and unique. A caller deletes exactly these markers and keeps the rest, so an identity
+    # missing here must mean "not processed", never "nothing to do". Only the incremental
+    # runs fill it; a failed run leaves it empty because every claimed marker goes back
+    # (re-running is safe).
     processed: tuple[tuple[str, str], ...] = ()
 
 
@@ -112,12 +107,11 @@ def _gather_rebuild_input(config: AppConfig) -> _GatheredRun:
 
 
 def _is_clean(run: PlannedRun, enum_results: dict[str, EnumerationResult]) -> bool:
-    """Global Constraints' clean-run definition: discovery and ownership both complete,
-    and every planned source enumerated without error. enumerate_source() already
-    reports a required-but-missing root, an ambiguous/git_error repo, or a scan-root
-    error as EnumerationResult.error (never as optional_missing=True, which is reserved
-    for an absent OPTIONAL static root) -- so checking `.error is None` here already
-    covers every planned_error case, with no separate check needed."""
+    """Clean run: discovery and ownership both complete, and every planned source
+    enumerated without error. enumerate_source() reports a required-but-missing root, an
+    ambiguous/git_error repo, or a scan-root error as EnumerationResult.error (never as
+    optional_missing, which is reserved for an absent OPTIONAL static root), so
+    `.error is None` already covers every planned_error case."""
     if not run.discovery_complete or not run.ownership_complete:
         return False
     return all(result.error is None for result in enum_results.values())
@@ -321,11 +315,10 @@ def rebuild(config: AppConfig, *, wait_seconds: float = 0.0) -> RunResult:
 
 
 class _TransactionFailed(RuntimeError):
-    """Internal signal: one of reconcile's or index_paths' own transactions raised.
-    Caught once at the top of reconcile_locked / index_paths_locked and mapped to
-    outcome=failed/transaction_failed -- transactions already committed earlier in the
-    same run stay committed (spec 6.5 point 5: each document is its own transaction),
-    only the one that actually failed rolled back."""
+    """Internal signal: one of the run's own transactions raised. Mapped once, at the top
+    of each `*_locked` function, to outcome=failed/transaction_failed. Transactions
+    committed earlier in the same run stay committed (spec 6.5 point 5: each document is
+    its own transaction); only the one that failed rolled back."""
 
 
 @contextmanager
@@ -360,14 +353,12 @@ def _select_reconcile_candidates(
     run: PlannedRun, config: AppConfig,
 ) -> tuple[list[SourceFile], frozenset[str]]:
     """spec 6.5 step 3 candidate selection for one cleanly-enumerated source: new, or
-    (mtime_ns, size) changed, or ingest_fingerprint changed, OR (spec 3.7's path-hint
-    recompute gate) the adapter emits_path_hints -- that last group is unconditional,
-    independent of mtime/size/fingerprint, so the gate below can compare its actual
-    re-ingested result against what is stored. Vanished = stored but not in `files`;
-    deleting those is unconditional for a cleanly-enumerated source (spec 6.5 point 6),
-    never gated by can_remove_vanished -- that gate is about REMOVING A WHOLE SOURCE
-    whose SourcePlan itself vanished, a different granularity entirely. A path that only has
-    an ingest_errors row (`errored`) is stored state too: it vanishes with its file."""
+    (mtime_ns, size) changed, or ingest_fingerprint changed, or the adapter
+    emits_path_hints (spec 3.7: unconditional, so the recompute gate can compare the
+    re-ingested result with what is stored). Vanished = stored but not in `files`; those
+    are deleted unconditionally (spec 6.5 point 6), unlike a whole vanished SOURCE, which
+    reconcile_locked removes only after a clean run. A path that only has an ingest_errors
+    row (`errored`) is stored state too: it vanishes with its file."""
     candidates: list[SourceFile] = []
     current_paths: set[str] = set()
     for f in files:
@@ -386,11 +377,10 @@ def _select_reconcile_candidates(
 
 
 def _unchanged_path_hint_doc(doc: IngestedDocument, info: StoredDocInfo | None, normalizer: PathNormalizer) -> bool:
-    """spec 3.7's write-skip half of the path-hint recompute gate: a freshly re-ingested
-    emits_path_hints document is "unchanged" only if content_hash, ingest_fingerprint AND
-    all three persisted_ownership() fields exactly match what's already stored --
-    comparison must go through the SAME shared normalization writer.apply_document()
-    uses, never a second, independently-drifting comparison rule."""
+    """spec 3.7's write-skip half of the path-hint recompute gate: a re-ingested
+    emits_path_hints document is unchanged only if content_hash, ingest_fingerprint and
+    all three persisted_ownership() fields match what is stored. The comparison goes
+    through the same normalization writer.apply_document() uses, so the two cannot drift."""
     if info is None:
         return False
     persisted = persisted_ownership(doc, normalizer)
@@ -407,9 +397,8 @@ def _apply_one_candidate(
     conn: sqlite3.Connection, doc: IngestedDocument | FailedDocument, plan: SourcePlan, normalizer: PathNormalizer,
     stored_error: StoredErrorInfo | None,
 ) -> Literal["written", "error"]:
-    """One document, one transaction, one generation bump (Global Constraints: every
-    transaction that changes documents/chunks/policy_adjustments/derived_signals/
-    ingest_errors bumps meta.index_generation before commit). A failure identical to the
+    """One document, one transaction, one generation bump: every transaction that changes
+    searchable state bumps meta.index_generation before commit. A failure identical to the
     stored one changes nothing, so it writes and bumps nothing."""
     if isinstance(doc, FailedDocument) and writer.failed_document_unchanged(stored_error, doc, normalizer):
         return "error"
@@ -539,9 +528,8 @@ def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence
 
         incomplete = bool(failed_source_ids) or _run_incomplete(run)
         clean = sources is None and not incomplete
-        # One definition on purpose: a source that is merely absent from this run's plan
-        # is only provably gone when every other source was enumerated, so any listing
-        # failure (not just discovery or repo errors) must keep removals off.
+        # A source absent from this run's plan is only provably gone when every other
+        # source was enumerated, so any listing failure must keep removals off.
         can_remove_vanished = clean
 
         if can_remove_vanished:
@@ -604,13 +592,10 @@ def reconcile(config: AppConfig, *, sources: Sequence[str] | None = None, wait_s
 
 
 def _resolve_target_path(path: Path, cwd: Path) -> Path | None:
-    """Resolves a hook-supplied path relative to the hook's OWN `cwd` (never this
-    process's cwd, spec 6.2 point 2). An existing path is located with a strict
-    canonical resolution; a path that does not exist walks up to the nearest ancestor
-    that still exists and canonicalizes THAT strictly, then reattaches the missing
-    suffix segments (spec: "依最近仍存在的祖先canonical位置接回缺少的路徑段"). Returns
-    None (fail closed) if no step can be verified -- e.g. every ancestor up to the
-    filesystem root is also missing, or an ancestor cannot be stat'd/resolved at all."""
+    """Resolves a hook-supplied path against the hook's own `cwd`, never this process's
+    (spec 6.2 point 2). A missing path is canonicalized at its nearest existing ancestor
+    and the missing segments are reattached. Returns None (fail closed) if no ancestor
+    can be stat'd or resolved."""
     absolute = path if path.is_absolute() else (cwd / path)
     current = absolute
     missing_segments: list[str] = []
@@ -638,12 +623,11 @@ Identity = tuple[str, str]
 
 @dataclass(frozen=True)
 class _Claim:
-    """What one incremental run is answerable for. `claimed` holds every document identity
-    the caller handed over (index_identities) or that the given paths map to under the
-    current plan (index_paths); the run is `succeeded` only when all of them end up
-    processed. `targets` are the claimed identities whose source can be enumerated this
-    run, `blocked_sources` the sources that already make a claimed identity unprocessable.
-    `found_at` is filled for raw paths only: where each identity's path really is."""
+    """What one incremental run is answerable for. `claimed` is every document identity the
+    caller handed over or the given paths map to; the run is `succeeded` only when all of
+    them end up processed. `targets` are the claimed identities whose source can be
+    enumerated, `blocked_sources` the sources that already make a claimed identity
+    unprocessable. `found_at` (raw paths only) is where each identity's path really is."""
 
     claimed: frozenset[Identity]
     targets: dict[Identity, SourcePlan]
@@ -653,10 +637,8 @@ class _Claim:
 
 def _claim_raw_paths(run: PlannedRun, paths: Sequence[Path], cwd: Path) -> _Claim:
     """Raw path layer (spec 6.2 point 2): a path that cannot be resolved, or that lies
-    outside every root of this plan, claims nothing -- the hook never creates a marker for
-    it, so it is a no-op here too. Only a path that maps to an identity of the current plan
-    becomes a claim. One path can map to several sources (equal or nested roots, a static
-    root over a discovered repo); every identity is claimed once, however many spellings
+    outside every root of this plan, claims nothing. One path can map to several sources
+    (equal or nested roots); every identity is claimed once, however many spellings
     (repeats, symlinks) name the same file."""
     claimed: set[Identity] = set()
     targets: dict[Identity, SourcePlan] = {}
@@ -685,10 +667,9 @@ def _claim_raw_paths(run: PlannedRun, paths: Sequence[Path], cwd: Path) -> _Clai
 
 
 def _claim_identities(run: PlannedRun, identities: Sequence[Identity]) -> _Claim:
-    """Identity layer (spec 6.6): the caller already owns these identities (Plan 2b's
-    claimed markers), so every one of them is a claim, and one whose source cannot be
-    restored from the current plan -- gone, planned_error, or no root_path -- stays
-    unprocessed even when another overlapping source covers the same file on disk."""
+    """Identity layer (spec 6.6): every identity the caller hands over is a claim. One whose
+    source is gone, has a planned_error or has no root_path stays unprocessed even when
+    another overlapping source covers the same file on disk."""
     plans = {plan.source_root_id: plan for plan in run.sources}
     claimed: set[Identity] = set()
     targets: dict[Identity, SourcePlan] = {}
@@ -715,16 +696,14 @@ def _exists_on_disk(path: Path | None) -> bool:
 
 
 def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callable[[PlannedRun], _Claim]) -> RunResult:
-    """The one processing core behind index_paths_locked and index_identities_locked
-    (spec 6.6, incremental). The outcome depends only on the claim: `succeeded` when every
-    claimed identity was processed -- written, deleted, left alone because nothing changed,
-    or recorded in ingest_errors -- and `partial` when some could not be (its source failed
-    to list, has a planned_error, or is not in this plan). Global discovery/ownership gaps
-    that do not touch a claim are reconcile's business and never change the outcome here.
+    """The processing core behind index_paths_locked and index_identities_locked (spec 6.6).
+    The outcome depends only on the claim: `succeeded` when every claimed identity was
+    processed (written, deleted, unchanged, or recorded in ingest_errors), `partial` when
+    some could not be (source failed to list, has a planned_error, or is not in this
+    plan). Discovery/ownership gaps that touch no claim are reconcile's business.
 
-    The DB was checked by the wrapper's preflight before the lock was taken, but another
-    process may have rebuilt it in between, so a missing or unusable DB is still reported
-    as deferred instead of raising."""
+    The wrapper's preflight ran before the lock was taken, so a DB rebuilt in between is
+    still reported as deferred instead of raising."""
     lease.ensure_active(_writer_lock_path(config))
     db_path = config.local.db_path
     try:
@@ -824,16 +803,14 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
 
 def index_paths_locked(config: AppConfig, lease: WriterLease, paths: Sequence[Path], *, cwd: Path) -> RunResult:
     """Raw path layer: maps hook-supplied paths to identities of the current plan, then
-    hands them to the shared core. Requires the DB to exist with a matching schema -- the
-    public wrapper's read-only preflight (spec 6.2 point 4) checks that BEFORE even
-    attempting the lock."""
+    hands them to the shared core. The wrapper's preflight (spec 6.2 point 4) has already
+    required the DB to exist with a matching schema."""
     return _index_claim_locked(config, lease, lambda run: _claim_raw_paths(run, paths, cwd))
 
 
 def index_identities_locked(config: AppConfig, lease: WriterLease, identities: Sequence[Identity]) -> RunResult:
-    """Identity layer for callers that already own claimed markers (Plan 2b): the same
-    core, but every identity handed over is a claim, so `processed` is a positive
-    statement about exactly those identities."""
+    """Identity layer: the same core, but every identity handed over is a claim, so
+    `processed` is a positive statement about exactly those identities."""
     return _index_claim_locked(config, lease, lambda run: _claim_identities(run, identities))
 
 

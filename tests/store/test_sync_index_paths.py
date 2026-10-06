@@ -331,9 +331,9 @@ def _reap(holder: subprocess.Popen) -> None:
 
 
 def test_index_paths_preflight_ignores_lock_contention_when_no_index(tmp_path):
-    # Task 9's required test: preflight must defer on no_index/schema_mismatch WITHOUT
-    # ever attempting the lock -- proven here by holding the lock in a subprocess and
-    # confirming the result is still no_index (not lock_busy), and returns immediately.
+    # The preflight must defer on no_index/schema_mismatch WITHOUT ever attempting the
+    # lock: a subprocess holds it, yet the result is still no_index (not lock_busy) and
+    # returns immediately.
     config = _one_root_config(tmp_path)
     lock_path = config.local.state_dir / "writer.lock"
     holder = _spawn_lock_holder(lock_path, hold_seconds=2.0)
@@ -413,10 +413,10 @@ def test_index_paths_missing_parent_directory_is_fail_closed_not_a_crash(tmp_pat
 
 
 def test_index_paths_resolves_through_a_symlinked_ancestor(tmp_path):
-    # The configured root itself stays a real directory (Part A's secure dir-fd walker
-    # opens the root with O_NOFOLLOW and rejects a symlinked root outright -- unrelated
-    # to Task 9). What Task 9 must get right is resolving a HOOK-supplied path that
-    # addresses the same file through a DIFFERENT, symlinked ancestor.
+    # The configured root itself stays a real directory (the secure dir-fd walker opens
+    # the root with O_NOFOLLOW and rejects a symlinked root outright). What matters here is
+    # resolving a HOOK-supplied path that addresses the same file through a DIFFERENT,
+    # symlinked ancestor.
     real_root = tmp_path / "approved"
     real_root.mkdir()
     _write(real_root / "a.md", b"---\nname: a\n---\nBody.\n")

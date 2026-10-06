@@ -38,12 +38,10 @@ from agent_context.ownership.slug import SlugIndexError, build_slug_index, canon
 
 
 class DuplicateSourceRootIdError(RuntimeError):
-    """Raised by plan_run() when two SourcePlan rows would share one source_root_id, and
-    by inventory.run_inventory() (via check_unique_source_root_ids(), defense in depth) if
-    its own report rows ever did -- moved here from inventory (Part B Task 7) because
-    rebuild/reconcile/index --paths rely on the same invariant: every (source_root_id,
-    relative_path) pair is a unique document identity (spec 5.1), so two SourcePlan rows
-    sharing an id would make every document identity derived from them ambiguous."""
+    """Raised by plan_run() when two SourcePlan rows would share one source_root_id, and by
+    inventory.run_inventory() if its own report rows ever did. Every (source_root_id,
+    relative_path) pair is a unique document identity (spec 5.1), so a shared id would
+    make every identity derived from it ambiguous."""
 
     def __init__(self, duplicate_ids: list[str]) -> None:
         self.duplicate_ids = duplicate_ids
@@ -51,9 +49,8 @@ class DuplicateSourceRootIdError(RuntimeError):
 
 
 def check_unique_source_root_ids(source_root_ids: Iterable[str]) -> None:
-    """Generic id-uniqueness check shared by plan_run() (over SourcePlan.source_root_id)
-    and inventory.run_inventory() (over SourceInventory.source_root_id) -- one rule, used
-    by both layers, instead of each maintaining its own copy."""
+    """Raises DuplicateSourceRootIdError for any repeated id; shared by plan_run() and
+    inventory.run_inventory()."""
     seen: set[str] = set()
     duplicates: set[str] = set()
     for source_root_id in source_root_ids:
