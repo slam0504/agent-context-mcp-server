@@ -11,6 +11,7 @@ FORBIDDEN = ("agent_context.store.sync", "agent_context.pipeline", "agent_contex
 LAYERED_MODULES = [
     "agent_context.runtime.statefiles",
     "agent_context.runtime.status",
+    "agent_context.runtime.pending",
 ]
 
 _PROBE = """
