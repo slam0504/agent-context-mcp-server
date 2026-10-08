@@ -1,9 +1,12 @@
 """Read-only observed state (spec 6.7) and the shared DB-state / due-track decisions (C5, C21).
 
 This module only ever reads: it takes neither the writer lock nor the guard lock, never
-creates a directory, and opens the database through schema.open_reader, the one reader
-that already refuses to leave anything next to a database that is not ours (C19). It may
-import store.schema; importing the sync core would make every hook pay for it.
+creates a directory, and opens the database through schema.open_reader (C19). A file whose
+main image has no readable integer meta.schema_version is rejected by its immutable identity
+check and leaves nothing next to it. A file that passes that check may still get -wal/-shm
+from SQLite and later be classified "unrecognized" because its meta layout is incomplete; the
+main file's bytes and mtime never change. It may import store.schema; importing the sync core
+would make every hook pay for it.
 """
 from __future__ import annotations
 

@@ -87,6 +87,7 @@
 - request（`requests/pending/` 或可辨識為 request 的 processing 檔）無法解析 → 視為 `rebuild`／`all`／`corrupt_request`；只有該次 rebuild 成功才刪除，失敗則放回 pending 並進退避。
 - marker（`dirty/` 或可辨識為 marker 的 processing 檔）無法解析 → 視為 `reconcile`／`all`／`corrupt_marker`；只有完整範圍 full sync 成功才刪除，失敗則依檔名放回 `dirty/` 並進退避。
 - 檔名無法辨識的 processing 檔（連類型、key、`request_id` 都未知；r2 審查第 4 項）→ 合成 `rebuild`／`all`／`corrupt_processing`；原檔留在 `processing/` 不移動，只有該次 rebuild 成功才刪除。
+- `dirty/`、`requests/pending/`、`processing/` 中以 `.` 開頭的項目（`.DS_Store`、`.tmp-*`）不是協定檔案：合法檔名都不以點開頭，一律忽略，不算 pending work，也不移動或刪除（codex-reviewer 對 Part A 的裁決）。
 - 任何一種都不得讓 coordinator crash，也不得靜默丟棄。
 
 **C15 處置延後到 final status 之後（r2 審查第 3 項）。** coordinator 先在記憶體算出每個認領檔案的處置（刪除、放回、留在 processing），停止 heartbeat 並成功寫入 final idle status 後，才實際套用。
@@ -132,7 +133,8 @@
 
 **C19 唯讀 DB 探測的 sidecar 契約（r3 審查第 3 項）。** `classify_db` 直接沿用 `schema.open_reader` 的兩階段判定，不改 `store/schema.py`。依現行行為（`schema.py` 227–231 行的註解，r3 審查已以隔離探針實測）訂定驗收：
 - `missing`：不建立任何檔案（包括 DB 所在目錄）。
-- `unrecognized`（`found is None`：外來 SQLite、截斷或損壞）：immutable 探測即拒絕，DB 目錄的檔案集合、主 DB bytes 與 mtime 完全不變，不得出現 `-wal`／`-shm`。
+- `unrecognized`（`found is None`：外來 SQLite、截斷或損壞，沒有可讀的整數 `meta.schema_version`）：immutable 探測即拒絕，DB 目錄的檔案集合、主 DB bytes 與 mtime 完全不變，不得出現 `-wal`／`-shm`。
+- `unrecognized`（通過 immutable 身分檢查，但 `meta` 的欄位版面不完整，例如外來的 WAL SQLite 剛好帶有可讀的整數 `meta.schema_version`）：`mode=ro` 探測可能讓 SQLite 建立 `-wal`／`-shm`，之後讀取 `meta` 失敗才歸為 `unrecognized`；主 DB bytes 與 mtime 仍完全不變。這是接受現行行為的裁決（不改 `store/schema.py`）。
 - `unrecognized`（`JournalModeError`：可辨識但不是 WAL）：主 DB bytes 與 mtime 不變，不得出現 `-wal`／`-shm` 或其他檔案。
 - `ok`／`older`／`newer`（可辨識為本工具的 WAL DB）：允許 SQLite 管理 `-wal`／`-shm`；主 DB bytes 與 mtime 不變；除了這兩個 sidecar 不得出現其他檔案。
 - 這個契約同樣適用 `observe`、Task 8 fatal DB 的目錄斷言、Task 10 `doctor` 的唯讀斷言。`state_dir` 與 DB 的關係：DB 位於 `state_dir` 之外時，整個 `state_dir` 的檔案集合、內容與 mtime 完全不變；DB 位於 `state_dir` 之內時，具名的協定狀態檔（`writer.lock`、`wake.lock`、`wake.token`、`status.json`，以及 `dirty/`、`requests/`、`processing/`、`logs/` 內的檔案）與 DB 主檔的內容和 mtime 不變，唯一允許新增的是該 DB 自己的 `-wal`／`-shm`。
@@ -151,7 +153,7 @@
 
 **C21 pending work 的 track 歸屬與認領資格（r3 審查第 4 項）。**
 - track 歸屬：可解析的 request（含 processing 中的）、損壞的 request、損壞的 marker、檔名無法辨識的 processing 檔 → `full_sync`；可解析的 marker（含 processing 中的）→ `incremental`；DB 為 `missing`／`older` 時，可解析的 marker 也需要先完成 `full_sync`（C5）。
-- `due_tracks(summary, status, db_state, *, now) -> frozenset[TrackName]`（Task 3）是 launcher、release 後重新檢查、`wake_if_pending`、逾時 worker 交接共用的到期判定：fatal DB → 空集合；`full_sync` ∈ 結果 ⟺ 有 full_sync 工作（或 `missing`／`older` 下有 marker）且 `full_sync` 已到期；`incremental` ∈ 結果 ⟺ DB 為 `ok`、有可解析 marker 且 `incremental` 已到期。
+- `due_tracks(summary, status, db_state, *, now) -> frozenset[TrackName]`（Task 3）是 launcher、release 後重新檢查、`wake_if_pending`、逾時 worker 交接共用的到期判定：fatal DB → 空集合；`full_sync` ∈ 結果 ⟺ 有 full_sync 工作（或 `missing`／`older` 下有 marker）且 `full_sync` 已到期；`incremental` ∈ 結果 ⟺ DB 為 `ok`、有可解析 marker 且 `incremental` 已到期。例外：status 為 `running` 且 heartbeat 未逾時（判定與 C17 的等號邊界同 observe 第 3、4 列：相差剛好 60 秒仍視為未逾時）→ 空集合，因為執行中的 writer 自己的 `processing/` 檔案也是 pending work，據此喚醒的 worker 只會在 writer lock 上逾時；heartbeat 已逾時才照上述規則判定（復原路徑）。
 - 認領與階段資格分開：`claim` 可一次原子認領全部 marker，但哪些階段會執行由 `Eligibility(full_sync: bool, incremental: bool)` 決定；`merge_claimed` 只在 `full_sync` 有資格時納入損壞 marker、損壞 request、unknown processing；`decide` 對沒有執行的階段一律放回（unknown 為 `keep`）。
 
 認領矩陣（`ignore_backoff` 只對 `manual_reconcile`／`manual_rebuild` 有效，視同兩條 track 都到期）：
