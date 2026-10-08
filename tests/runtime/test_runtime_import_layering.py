@@ -12,6 +12,7 @@ LAYERED_MODULES = [
     "agent_context.runtime.statefiles",
     "agent_context.runtime.status",
     "agent_context.runtime.pending",
+    "agent_context.runtime.observe",
 ]
 
 _PROBE = """

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sqlite3
 import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
@@ -14,6 +15,7 @@ import pytest
 from agent_context.config.models import AppConfig, LocalConfig, Overrides, WakeSettings
 from agent_context.runtime import statefiles
 from agent_context.runtime.statefiles import StateLayout
+from agent_context.store import schema
 
 T0 = datetime(2026, 10, 8, 0, 0, 0, tzinfo=timezone.utc)
 
@@ -113,3 +115,28 @@ def dir_snapshot() -> Callable[[Path], dict[str, tuple[str, int] | None]]:
         return result
 
     return snapshot
+
+
+@pytest.fixture
+def make_db() -> Callable[..., Path]:
+    """Builds a database with the real schema, then rewrites meta so a test can ask for an
+    older or newer schema_version, a different journal mode, or a clean generation."""
+
+    def build(
+        path: Path, *, schema_version: int = schema.SCHEMA_VERSION, journal_mode: str = "WAL",
+        last_clean_generation: int | None = None,
+    ) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(path))
+        try:
+            conn.execute(f"PRAGMA journal_mode={journal_mode}")
+            schema.create_schema(conn)
+            conn.execute(
+                "UPDATE meta SET schema_version = ?, last_clean_generation = ?", (schema_version, last_clean_generation),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return path
+
+    return build
