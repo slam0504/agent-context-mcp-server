@@ -294,11 +294,11 @@ def test_ingest_fingerprint_changes_when_source_root_canonical_setting_changes_a
 
 def test_ingest_fingerprint_changes_when_slug_index_topology_changes_and_so_does_ownership(tmp_path, write_bytes_file):
     # spec 3.7 item 5: a directory appearing under a scan root changes the slug index's
-    # topology (a slug that previously resolved to nothing now resolves to a real
-    # directory), which must change ingest_fingerprint even though the document's own
-    # bytes never changed -- ProjectResolver's fingerprint must cover the slug index
-    # topology, not just the resolver version and alias set, so this is NOT constant while
-    # ownership flips from "unknown" to "resolved".
+    # topology for the document's own slug (a slug that previously resolved to nothing now
+    # resolves to a real directory), which must change ingest_fingerprint even though the
+    # document's own bytes never changed -- ProjectResolver's fingerprint must cover that
+    # slug's topology, not just the resolver version and alias set, so this is NOT constant
+    # while ownership flips from "unknown" to "resolved".
     from agent_context.ownership.slug import claude_slug
 
     project_dir = tmp_path / "myproject"

@@ -660,7 +660,7 @@ def test_claude_slug_alias_change_changes_the_ownership_resolver_fingerprint():
     first = fingerprint({"-a": "asurada", "-b": "other"})
     assert fingerprint({"-b": "other", "-a": "asurada"}) == first
     assert len({none, first, fingerprint({"-a": "asurada"}), fingerprint({"-a": "asurada", "-b": "changed"})}) == 4
-    assert ProjectResolver(Overrides(documents={}, claude_slug_aliases={"-a": "asurada", "-b": "other"})).fingerprint == first
+    assert ProjectResolver(Overrides(documents={}, claude_slug_aliases={"-a": "asurada", "-b": "other"})).fingerprint_for_slug(None) == first
 
 
 # --- Wave 9 Z1: an unverifiable spelling never becomes a trusted identity ---
@@ -737,30 +737,50 @@ def test_strict_canonicalization_fails_closed_when_the_spelling_cannot_be_proven
         outer.chmod(0o755)
 
 
-def test_slug_index_topology_change_changes_the_ownership_resolver_fingerprint(tmp_path):
-    # spec 3.7 item 5's second half: the fingerprint must also reflect "this run's slug
-    # index topology" (each slug's resolved project identity/status), independent of the
-    # claude_project_slug alias set already covered above -- a repo appearing under a scan
-    # root changes ownership resolution for its slug even with zero alias changes.
+def test_slug_topology_change_changes_the_ownership_resolver_fingerprint(tmp_path):
     from agent_context.ownership.resolver import ownership_resolver_fingerprint
 
-    empty = SlugDirectoryIndex(dirs_by_slug={})
+    # spec 3.7 item 5's second half: the fingerprint reflects the topology of the
+    # document's OWN slug only (each directory's string and resolved identity),
+    # independent of the claude_project_slug alias set already covered above -- a repo
+    # appearing under a scan root changes ownership resolution for its slug even with zero
+    # alias changes, while a different slug's directories never matter.
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
-    one_dir = SlugDirectoryIndex(dirs_by_slug={"slug-a": (tmp_path / "a",)})
-    one_dir_different_target = SlugDirectoryIndex(dirs_by_slug={"slug-a": (tmp_path / "b",)})
-
     overrides = Overrides(documents={}, claude_slug_aliases={})
-    fp_empty = ownership_resolver_fingerprint(overrides, empty)
-    fp_one_dir = ownership_resolver_fingerprint(overrides, one_dir)
-    fp_one_dir_different_target = ownership_resolver_fingerprint(overrides, one_dir_different_target)
 
+    def fingerprint(dirs_by_slug, slug):
+        return ProjectResolver(overrides, SlugDirectoryIndex(dirs_by_slug=dirs_by_slug)).fingerprint_for_slug(slug)
+
+    fp_empty = fingerprint({}, "slug-a")
+    fp_one_dir = fingerprint({"slug-a": (tmp_path / "a",)}, "slug-a")
+    fp_one_dir_different_target = fingerprint({"slug-a": (tmp_path / "b",)}, "slug-a")
     assert len({fp_empty, fp_one_dir, fp_one_dir_different_target}) == 3
-    assert ProjectResolver(overrides, one_dir).fingerprint == fp_one_dir
-    # No slug_index argument at all must behave exactly like an empty index (default
-    # matches ProjectResolver's own default), so the pre-existing alias-only test above
-    # (which never passes a slug_index) keeps comparing like with like.
-    assert ownership_resolver_fingerprint(overrides) == fp_empty
+
+    # Another slug's directories are not part of this slug's fingerprint ...
+    assert fingerprint({"slug-a": (tmp_path / "a",), "slug-z": (tmp_path / "b",)}, "slug-a") == fp_one_dir
+    # ... and a document with no slug has an empty topology, whatever the index holds.
+    assert fingerprint({"slug-a": (tmp_path / "a",)}, None) == fingerprint({}, None)
+    assert fingerprint({}, None) == ownership_resolver_fingerprint(overrides)
+    # The directory order inside the index does not matter.
+    assert fingerprint({"slug-a": (tmp_path / "a", tmp_path / "b")}, "slug-a") == fingerprint({"slug-a": (tmp_path / "b", tmp_path / "a")}, "slug-a")
+
+
+def test_a_slug_less_fingerprint_resolves_no_directory_and_a_slug_fingerprint_resolves_only_its_own(tmp_path, monkeypatch):
+    import agent_context.ownership.resolver as resolver_module
+
+    own, other = tmp_path / "own", tmp_path / "other"
+    own.mkdir()
+    other.mkdir()
+    calls = []
+    monkeypatch.setattr(resolver_module, "directory_project_id", lambda d: calls.append(d) or "dir:x")
+    resolver = ProjectResolver(_overrides(), SlugDirectoryIndex(dirs_by_slug={"own": (own,), "other": (other,)}))
+
+    resolver.fingerprint_for_slug(None)
+    assert calls == []
+    resolver.fingerprint_for_slug("own")
+    resolver.fingerprint_for_slug("own")
+    assert calls == [own]
 
 
 def test_project_resolver_resolves_each_slug_directory_once_and_fingerprint_matches_ownership(tmp_path, monkeypatch):
@@ -789,7 +809,7 @@ def test_project_resolver_resolves_each_slug_directory_once_and_fingerprint_matc
     monkeypatch.setattr(resolver_module, "directory_project_id", _fake_directory_project_id)
 
     resolver = ProjectResolver(overrides, index)
-    fp = resolver.fingerprint
+    fp = resolver.fingerprint_for_slug("myslug")
     result = resolver.for_claude_slug("myslug")
 
     assert len(calls) == 1, f"underlying resolver called {len(calls)} times for the same directory, expected 1"
@@ -798,7 +818,7 @@ def test_project_resolver_resolves_each_slug_directory_once_and_fingerprint_matc
         {
             "version": resolver_module.OWNERSHIP_RESOLVER_VERSION,
             "claude_project_slug": [],
-            "slug_index_topology": [["myslug", "resolved", result.project_id]],
+            "slug_topology": [[str(d), "resolved", result.project_id]],
         },
         sort_keys=True, ensure_ascii=False,
     )
@@ -831,12 +851,12 @@ def test_two_resolvers_with_different_errors_for_the_same_directory_get_differen
 
     monkeypatch.setattr(resolver_module, "directory_project_id", _raising("first failure reading proj"))
     resolver_a = ProjectResolver(overrides, index)
-    fp_a = resolver_a.fingerprint
+    fp_a = resolver_a.fingerprint_for_slug("myslug")
     result_a = resolver_a.for_claude_slug("myslug")
 
     monkeypatch.setattr(resolver_module, "directory_project_id", _raising("second failure reading proj"))
     resolver_b = ProjectResolver(overrides, index)
-    fp_b = resolver_b.fingerprint
+    fp_b = resolver_b.fingerprint_for_slug("myslug")
     result_b = resolver_b.for_claude_slug("myslug")
 
     error_claim_a = next(c for c in result_a.claims if c.rule == "resolution_error")
@@ -846,7 +866,16 @@ def test_two_resolvers_with_different_errors_for_the_same_directory_get_differen
 
     assert fp_a != fp_b, "different underlying resolution errors must not fingerprint identically"
 
-    topology_a = resolver_module._slug_index_topology(index, resolve=resolver_a._resolve_directory)
-    topology_b = resolver_module._slug_index_topology(index, resolve=resolver_b._resolve_directory)
-    assert topology_a == [["myslug", "error", error_claim_a.evidence]]
-    assert topology_b == [["myslug", "error", error_claim_b.evidence]]
+    def expected_fingerprint(error):
+        payload = json.dumps(
+            {
+                "version": resolver_module.OWNERSHIP_RESOLVER_VERSION,
+                "claude_project_slug": [],
+                "slug_topology": [[str(d), "error", error]],
+            },
+            sort_keys=True, ensure_ascii=False,
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    assert fp_a == expected_fingerprint(error_claim_a.evidence)
+    assert fp_b == expected_fingerprint(error_claim_b.evidence)

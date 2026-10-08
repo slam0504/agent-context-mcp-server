@@ -8,10 +8,10 @@ agent_context.pipeline. That import is TYPE_CHECKING-only (see below) deliberate
 module has no runtime dependency on pipeline.py, while pipeline.py calls fingerprint_for()
 at runtime -- making this module safe to import first and avoiding a circular import.
 
-Spec 3.7 item 5 (ownership resolver fingerprint)'s slug-index-topology component lives
-inside agent_context.ownership.resolver.ownership_resolver_fingerprint()
-(ProjectResolver.fingerprint already returns it), not here -- this module just forwards
-whatever that property reports. Item 7 (source root canonical setting, root_is_canonical)
+Spec 3.7 item 5 (ownership resolver fingerprint)'s slug topology component lives inside
+agent_context.ownership.resolver (ProjectResolver.fingerprint_for_slug), not here -- this
+module only supplies the document's own slug, taken from the adapter's claude_slug_for().
+Item 7 (source root canonical setting, root_is_canonical)
 decides a document's trust ceiling (spec 2.4), so flipping a source root's `canonical`
 setting without changing the fingerprint would leave an already-ingested document's
 authority stale.
@@ -74,7 +74,7 @@ def fingerprint_for(plan: "SourcePlan", f: SourceFile, run: "PlannedRun", config
         chunk_max_chars=DEFAULT_CHUNK_MAX_CHARS,
         policy_hash=config.policy_hash(plan.kind),
         override_hash=config.override_hash(plan.source_root_id, f.relative_path),
-        ownership_fingerprint=run.project_resolver.fingerprint,
+        ownership_fingerprint=run.project_resolver.fingerprint_for_slug(plan.adapter.claude_slug_for(f.relative_path)),
         parser_version=FRONTMATTER_PARSER_VERSION,
         root_is_canonical=plan.root_is_canonical,
     )
