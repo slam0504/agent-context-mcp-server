@@ -1,4 +1,4 @@
-# agent-context Plan 2b：跨程序同步協定 Implementation Plan（骨架 r3，待 codex-reviewer 審查）
+# agent-context Plan 2b：跨程序同步協定 Implementation Plan（骨架 r4，待 codex-reviewer 審查）
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 >
@@ -74,7 +74,7 @@
 - `newer`：`found` 大於目前版本 → 不降版。
 - `unrecognized`：`found is None`（外來 SQLite、損壞、無法辨識）或 `JournalModeError` → 保留檔案，不 rebuild、不覆寫（沿用 Plan 2a 的 fail-closed 契約與人工移除指示）。
 - `newer`／`unrecognized` 合稱 fatal（r2 審查第 2 項）：launcher 只寫 marker，不建立任何 request，也不做 wake election；`release_and_recheck`、`wake_if_pending`、逾時 worker 的重新檢查在 fatal 時同樣不喚醒，避免 worker 反覆執行必然失敗的工作。observe 回 `unavailable`（`schema_newer`／`schema_mismatch`），`doctor` 給人工處理指示。只有手動 `reconcile`／`rebuild` 會在 fatal 時進入 coordinator：已認領的 request 放回、marker 不認領、`full_sync` 記 `failed`（`schema_newer`／`schema_mismatch`）並設定退避。
-- DB `missing` 或 `older`、而 pending 只有 marker 沒有 request（launcher 在兩步之間被終止）：coordinator 合成一筆 full-sync 工作（`missing` → `reconcile`／`all`／`no_index`，走首次建置；`older` → `rebuild`／`all`／`schema_mismatch`），在同一個 lease 內先完成 full sync 再處理 marker。合成工作不落檔；失敗時照常記 `full_sync` 失敗與退避，marker 放回。
+- DB `missing` 或 `older`、而 pending 只有 marker 沒有 request（launcher 在兩步之間被終止）：`worker`、`manual_reconcile`、`manual_rebuild` 的 coordinator 合成一筆 full-sync 工作（`manual_index` 不得合成或執行 full sync，見 C20）（`missing` → `reconcile`／`all`／`no_index`，走首次建置；`older` → `rebuild`／`all`／`schema_mismatch`），在同一個 lease 內先完成 full sync 再處理 marker。合成工作不落檔；失敗時照常記 `full_sync` 失敗與退避，marker 放回。
 
 **C6 lease 內的 `deferred`。** 核心在 lease 內回 `deferred` 時，只有實際認領並放回工作的 track 記一次 `failed`（保留原 `reason_code`）、設定退避；`lock_busy` 不記失敗。對外的 `CoordinatorResult.outcome` 保留 `deferred`（CLI exit 0），status track 記 `failed`；spec 6.6 明定這個對應。
 
@@ -94,20 +94,28 @@
 - final status 寫入失敗 → 不套用任何處置，本次所有認領留在 `processing/`；已 commit 的 DB 變更不回報成失敗，寫 log。下一個 writer 放回後會重跑，同步核心對已 commit 的結果是冪等的。
 - final status 成功後、處置套用前被終止 → 下一個 writer 放回並重跑同一批工作；status 已是 idle，不會留下沒有 pending work 的 `running`／`stale_worker`。
 
-**C16 coordinator 的合併 outcome（r2 審查第 6 項）。** 每個階段的狀態為 `ran(RunResult)`、`skipped_backoff`、`not_needed` 之一；lease 內 `deferred` 依 C6 對外仍是 `deferred`。「主要階段」：`manual_reconcile`／`manual_rebuild` → full sync；`manual_index` → marker；`worker` 沒有主要階段。依序套用第一條成立的規則：
+**C16 coordinator 的合併 outcome（r2 審查第 6 項；r3 審查第 1、2 項補前置規則）。** 每個階段的狀態為 `ran(RunResult)`、`skipped_backoff`、`skipped_unavailable(reason)`、`not_needed` 之一；`skipped_unavailable` 表示該階段因 DB 狀態（C5）不能執行，`reason` 為 `no_index`／`schema_mismatch`／`schema_newer`。lease 內 `deferred` 依 C6 對外仍是 `deferred`。「主要階段」：`manual_reconcile`／`manual_rebuild` → full sync；`manual_index` → marker；`worker` 沒有主要階段。
+
+前置規則（runtime 執行狀態，先於下表判定）：
+- **R1** initial `running` status 寫入失敗 → `failed`／`state_write_failed`，兩個階段都沒執行；本次 release 後不做 wake election。
+- **R2** final status 寫入失敗，或 `apply_dispositions` 中途失敗 → outcome 依下表由核心結果決定（不把已 commit 的 DB 變更改報成失敗），但本次 release 後不做 wake election，`CoordinatorResult.launch = None`，等下一次外部觸發復原；已套用的處置不回滾，其餘留在 `processing/`，寫 log。
+
+下表依序套用第一條成立的規則：
 
 | 順序 | 條件 | outcome | reason_code |
 |---|---|---|---|
 | 1 | 任一階段 `failed` | `failed` | 該階段的 reason；兩段都 failed 取 full sync |
 | 2 | 任一階段 `partial` | `partial` | 同上 |
 | 3 | 任一階段為 lease 內 `deferred` | `deferred` | 該階段的 reason |
-| 4 | 主要階段 `skipped_backoff` | `deferred` | `backoff` |
-| 5 | 任一階段 `completed_with_errors` | `completed_with_errors` | `None` |
-| 6 | 任一階段 `succeeded` | `succeeded` | `None` |
-| 7 | 所有需要執行的階段都 `skipped_backoff` | `deferred` | `backoff` |
-| 8 | 兩段都 `not_needed` | `succeeded` | `None` |
+| 4 | 主要階段 `skipped_unavailable` | `deferred` | 該階段的 reason |
+| 5 | 主要階段 `skipped_backoff` | `deferred` | `backoff` |
+| 6 | 任一階段 `completed_with_errors` | `completed_with_errors` | `None` |
+| 7 | 任一階段 `succeeded` | `succeeded` | `None` |
+| 8 | 任一階段 `skipped_unavailable` | `deferred` | 該階段的 reason；兩段都是取 full sync |
+| 9 | 所有需要執行的階段都 `skipped_backoff` | `deferred` | `backoff` |
+| 10 | 兩段都 `not_needed` | `succeeded` | `None` |
 
-`next_retry_after`：執行後仍在退避期限內的 track 中最早的 `next_retry_after`；沒有則為 `None`。CLI exit code 依 outcome 沿用 Plan 2a 的對應。
+`CoordinatorReason = ReasonCode | Literal["backoff", "state_write_failed"]`，定義在 `runtime/coordinator.py`，不擴充 `store.sync.ReasonCode`。`next_retry_after`：執行後仍在退避期限內的 track 中最早的 `next_retry_after`；沒有則為 `None`。CLI exit code 依 outcome 沿用 Plan 2a 的對應（`state_write_failed` 比照 `transaction_failed`）。
 
 **C9 request 發布。** 暫存檔 → `fsync` → `os.link(tmp, final)`（不覆蓋）→ 刪暫存檔 → `fsync` 目錄。
 
@@ -121,6 +129,45 @@
 - `next_retry_after - now == MAX_DELAY_SECONDS` 仍未到期；大於才視為已到期（時鐘回撥）。
 - token：`created_at - now == stale_seconds` 仍有效；大於才視為失效。過期判定照 spec 6.4：`now - created_at > stale_seconds` 才過期。
 - heartbeat：`heartbeat_at - now == HEARTBEAT_STALE_SECONDS` 仍視為 `running`；`now - heartbeat_at > HEARTBEAT_STALE_SECONDS` 才是 `stale_worker`，未來方向同理。
+
+**C19 唯讀 DB 探測的 sidecar 契約（r3 審查第 3 項）。** `classify_db` 直接沿用 `schema.open_reader` 的兩階段判定，不改 `store/schema.py`。依現行行為（`schema.py` 227–231 行的註解，r3 審查已以隔離探針實測）訂定驗收：
+- `missing`：不建立任何檔案（包括 DB 所在目錄）。
+- `unrecognized`（`found is None`：外來 SQLite、截斷或損壞）：immutable 探測即拒絕，DB 目錄的檔案集合、主 DB bytes 與 mtime 完全不變，不得出現 `-wal`／`-shm`。
+- `unrecognized`（`JournalModeError`：可辨識但不是 WAL）：主 DB bytes 與 mtime 不變，不得出現 `-wal`／`-shm` 或其他檔案。
+- `ok`／`older`／`newer`（可辨識為本工具的 WAL DB）：允許 SQLite 管理 `-wal`／`-shm`；主 DB bytes 與 mtime 不變；除了這兩個 sidecar 不得出現其他檔案。
+- 這個契約同樣適用 `observe`、Task 8 fatal DB 的目錄斷言、Task 10 `doctor` 的唯讀斷言；`state_dir` 一律檔案集合、內容與 mtime 完全不變。
+
+**C20 `manual_index` 依 DB 狀態的行為（r3 審查第 1 項）。** `manual_index` 永遠不合成、不認領、不執行 full sync；只有 `ok` 會同步處理 marker。CLI 先寫 marker，再呼叫 `run_writer(kind="manual_index")`；coordinator 在 lease 內以 `classify_db` 判定（取得 lease 前後 DB 可能改變，以 lease 內的結果為準）：
+
+| DbState | marker | request | 喚醒 | 結果 |
+|---|---|---|---|---|
+| `ok` | 認領並同步處理（`incremental` 到期時；否則依 C10 `deferred`／`backoff`） | 不建 | 依 C16 規則 | 依 C16 |
+| `missing` | 留在 `dirty/` | 建立（或保留既有的）`reconcile`／`all`／`no_index` | 依 `full_sync` 退避做 wake election | `deferred`／`no_index` |
+| `older` | 留在 `dirty/` | 建立（或保留既有的）`rebuild`／`all`／`schema_mismatch` | 依 `full_sync` 退避做 wake election | `deferred`／`schema_mismatch` |
+| `newer` | 留在 `dirty/` | 不建 | 不喚醒 | `deferred`／`schema_newer` |
+| `unrecognized` | 留在 `dirty/` | 不建 | 不喚醒 | `deferred`／`schema_mismatch` |
+
+非 `ok` 的四列都不寫 `running` status、不呼叫任何同步核心，CLI 程序內不得呼叫 `rebuild_locked`／`reconcile_locked`。
+
+**C21 pending work 的 track 歸屬與認領資格（r3 審查第 4 項）。**
+- track 歸屬：可解析的 request（含 processing 中的）、損壞的 request、損壞的 marker、檔名無法辨識的 processing 檔 → `full_sync`；可解析的 marker（含 processing 中的）→ `incremental`；DB 為 `missing`／`older` 時，可解析的 marker 也需要先完成 `full_sync`（C5）。
+- `due_tracks(summary, status, db_state, *, now) -> frozenset[TrackName]`（Task 3）是 launcher、release 後重新檢查、`wake_if_pending`、逾時 worker 交接共用的到期判定：fatal DB → 空集合；`full_sync` ∈ 結果 ⟺ 有 full_sync 工作（或 `missing`／`older` 下有 marker）且 `full_sync` 已到期；`incremental` ∈ 結果 ⟺ DB 為 `ok`、有可解析 marker 且 `incremental` 已到期。
+- 認領與階段資格分開：`claim` 可一次原子認領全部 marker，但哪些階段會執行由 `Eligibility(full_sync: bool, incremental: bool)` 決定；`merge_claimed` 只在 `full_sync` 有資格時納入損壞 marker、損壞 request、unknown processing；`decide` 對沒有執行的階段一律放回（unknown 為 `keep`）。
+
+認領矩陣（`ignore_backoff` 只對 `manual_reconcile`／`manual_rebuild` 有效，視同兩條 track 都到期）：
+
+| RunKind | DbState | `Eligibility.full_sync` | `Eligibility.incremental` | `allow_rebuild` | `full_scope` | 認領 marker |
+|---|---|---|---|---|---|---|
+| `worker` | `ok` | `full_sync` 到期且有 full_sync 工作 | `incremental` 到期 | 是 | 是 | 任一資格為真時 |
+| `worker` | `missing`／`older` | `full_sync` 到期（有 request 或 marker） | 與 full sync 同一次 lease，full sync 成功且 `incremental` 到期 | 是 | 是 | `full_sync` 資格為真時 |
+| `worker` | fatal | 否（已認領的 request 放回、記 `failed`；沒有 request 時為 `skipped_unavailable`） | 否 | — | — | 否 |
+| `manual_reconcile`（無 `--source`） | `ok` | 到期或 `ignore_backoff` | 到期或 `ignore_backoff` | 否 | 是 | 任一資格為真時 |
+| `manual_reconcile`（無 `--source`） | `missing`／`older` | 到期或 `ignore_backoff` | 同 `worker` 的 missing／older 列 | 是（合併結果為首次建置或升級的 rebuild） | 是 | `full_sync` 資格為真時 |
+| `manual_reconcile --source` | `ok` | 到期或 `ignore_backoff` | 到期或 `ignore_backoff` | 否 | 否 | 任一資格為真時 |
+| `manual_reconcile --source` | `missing`／`older` | 否（`skipped_unavailable`；部分範圍不能首次建置或升級，自己的 request 留在 pending，release 後依 `full_sync` 退避喚醒 worker） | 否 | 否 | 否 | 否 |
+| `manual_rebuild` | `ok`／`missing`／`older` | 到期或 `ignore_backoff` | 同 `worker` | 是 | 是 | `full_sync` 資格為真時 |
+| `manual_reconcile`／`manual_rebuild` | fatal | 否（自己的 request 放回、記 `failed`） | 否 | — | — | 否 |
+| `manual_index` | 任一 | 否 | 見 C20 | 否 | — | 只有 `ok` 且 `incremental` 到期 |
 
 **C18 crash matrix 的注入方式（r2 審查第 5 項）。** `src/` 下的正式程式碼不得讀取環境變數來終止自己，也不得含任何測試用 kill hook。kill point 由 `tests/runtime/` 的子程序 helper 在子程序內 monkeypatch durable boundary（`write_marker`、`create_request`、`try_launch`／spawner、`reconcile_locked`／`rebuild_locked` 回傳點、處置套用函式、`write_status`）：被包住的函式完成後，由 helper 對自己送 `SIGKILL`。環境變數只用來告訴測試 helper 要 patch 哪個 boundary。
 
@@ -145,7 +192,9 @@ src/agent_context/
 │   ├── worker.py       # Part B：spawn_detached、worker_main、log 上限
 │   ├── launch.py       # Part B：prefilter_path、launch_post_tool_use、launch_session_start、wake_if_pending
 │   └── doctor.py       # Part C：DoctorReport、collect、render_text、render_json
-├── store/sync.py       # Part B：路徑 marker 分類 API（Task 5）、ReasonCode 加 "backoff"
+├── store/sync.py       # Part B：路徑 marker 分類 API（Task 5）
+├── pipeline.py         # Part B：PlannedRun.blocked_repo_paths（Task 5）
+├── adapters/discovery.py # Part B：壞 repo 的 observed 路徑（Task 5）
 └── cli.py              # Part B／C：reconcile／rebuild／index 改走 coordinator、--ignore-backoff、worker、doctor
 ```
 
@@ -175,7 +224,7 @@ src/agent_context/
 - Modify: `docs/superpowers/plans/2026-10-04-plan-2-prerequisites.md`（第 5 項，已於本 branch 完成）
 
 **spec 修改範圍：**
-- 6.2：第 3–6 步改寫為 C11（launcher 不取 writer lock、只寫狀態檔並喚醒；手動 CLI 同步執行）；DB 不存在／不相容時建立 request 的規則保留。
+- 6.2：第 3–6 步改寫為 C11（launcher 不取 writer lock、只寫狀態檔並喚醒；手動 CLI 同步執行）；第 4 步的 request 建立規則改為依 C5 的 `DbState`（只有 `missing`／`older` 建立 request，fatal 不建、不喚醒）；手動 `index --paths` 依 C20。
 - 6.3：marker key 與 payload 改為 C1；request 發布改為 C9；新增損壞檔處理 C8；新增 C5 的「只剩 marker 時合成 full-sync 工作」。
 - 6.4：新增 C12 的 worker 逾時交接。
 - 6.6：新增 C6（lease 內 `deferred` 的對外 outcome 與 track 記帳）、C7 第 1 點（部分範圍成功不動 `full_sync`）；新增 C2 的 marker 完成條件。
@@ -183,12 +232,13 @@ src/agent_context/
 - 6.8：退避常數與飽和計算（C4）；手動 `--ignore-backoff` 同時略過兩條 track（C10）；未來時間戳的處理（Task 1 定義）。
 - 6.1：`doctor` exit code（C14）；`reconcile`／`rebuild` 退避期間的 `deferred`／`backoff`（C10）。
 - 新增 C5 的 DB 狀態分類與 fatal 不喚醒規則（放在 6.3 認領與合併之後）。
-- 6.3／6.6：C15 的處置延後與寫入失敗規則；C16 的合併 outcome 表。
+- 6.3／6.6：C15 的處置延後與寫入失敗規則；C16 的前置規則與合併 outcome 表；C21 的 track 歸屬、到期判定與認領矩陣。
+- 4.3 或 6.7：C19 的唯讀探測 sidecar 契約。
 - 6.7／6.8：C17 的 UTC-aware 要求與等號邊界。
 - 8.3：補 C15 的三個 kill point；C18 的注入方式只寫在本計畫，不進 spec。
 - 第 11 章 v3.7 修訂紀錄逐項列出，引用 mailroom msg 1001、1004 與本骨架通過審查的訊息編號。
 
-**驗收：** spec 每一條改動都能對回 C1–C17 之一；被否決的選項（marker 完成條件 `claims ⊆ processed`、損壞 request 視為 reconcile、launcher inline 執行、對任何 schema 不相容都建立 rebuild request、正式程式碼讀環境變數 kill 自己）不出現在 spec。
+**驗收：** spec 每一條改動都能對回 C1–C17、C19–C21 之一；被否決的選項（marker 完成條件 `claims ⊆ processed`、損壞 request 視為 reconcile、launcher inline 執行、對任何 schema 不相容都建立 rebuild request、正式程式碼讀環境變數 kill 自己）不出現在 spec。
 
 ### Task 1：狀態檔原語、status 與退避
 
@@ -234,8 +284,8 @@ src/agent_context/
   - `@dataclass(frozen=True) class ClaimedMarker: processing_path: Path; key: str; marker: PathMarker | None`（`None` ＝ 內容無法解析，C8）；`@dataclass(frozen=True) class ClaimedRequest: processing_path: Path; request: Request; corrupt: bool`（無法解析的 request 已依 C8 轉成 `rebuild`／`all`／`corrupt_request`，`request_id` 取檔名）；`@dataclass(frozen=True) class UnknownProcessing: processing_path: Path`（檔名無法辨識，C8）。
   - `@dataclass(frozen=True) class Claimed: run_id: str; requests: tuple[ClaimedRequest, ...]; markers: tuple[ClaimedMarker, ...]; unknown: tuple[UnknownProcessing, ...]`。
   - `@dataclass(frozen=True) class RecoveryReport: restored_requests: tuple[Path, ...]; restored_markers: tuple[Path, ...]; dropped_superseded_markers: tuple[Path, ...]; unknown: tuple[UnknownProcessing, ...]`；`recover_orphans(layout, *, current_run_id) -> RecoveryReport`：不屬於 `current_run_id`、且檔名可辨識的 `processing/*` 放回 pending（marker：`dirty/` 已有同 key 則刪除舊的；request：改名回 `requests/pending/`）；檔名無法辨識的檔案原地不動，回報在 `unknown`。只在持有 lease 時呼叫。
-  - `claim(layout, run_id, *, full_scope: bool, sources: frozenset[str] | None, allow_rebuild: bool, claim_markers: bool, unknown: tuple[UnknownProcessing, ...]) -> Claimed`：依 spec 6.3 第 3 點認領 request（損壞 request 只在 `allow_rebuild` 時認領）；`claim_markers` 為真時認領全部 `dirty/` marker；`unknown` 由 `recover_orphans` 傳入，只有 `allow_rebuild` 時納入本次（否則原地不動、留給下一次 rebuild）。
-  - `@dataclass(frozen=True) class MergedRequest: operation: RequestOperation; scope: Literal["all", "sources"]; sources: tuple[str, ...]; reasons: tuple[str, ...]`；`merge_claimed(claimed: Claimed, *, synthesized: MergedRequest | None = None) -> MergedRequest | None`：spec 6.3 第 2 點的合併，並納入 C8 的轉換（損壞 marker → `reconcile`／`all`／`corrupt_marker`；`unknown` → `rebuild`／`all`／`corrupt_processing`）與 C5 的合成工作；沒有任何 full-sync 工作 → `None`。`synthesize_full_sync(kind: Literal["no_index", "schema_older"]) -> MergedRequest`（C5，不落檔）。
+  - `claim(layout, run_id, *, claim_requests: bool, full_scope: bool, sources: frozenset[str] | None, allow_rebuild: bool, claim_markers: bool, unknown: tuple[UnknownProcessing, ...]) -> Claimed`：參數值由 Task 6 依 C21 認領矩陣決定。`claim_requests` 為真時依 spec 6.3 第 3 點認領 request（損壞 request 只在 `allow_rebuild` 時認領）；`claim_markers` 為真時原子認領全部 `dirty/` marker（含損壞的）；`unknown` 由 `recover_orphans` 傳入，只有 `allow_rebuild` 時納入本次（否則原地不動、留給下一次 rebuild）。
+  - `@dataclass(frozen=True) class MergedRequest: operation: RequestOperation; scope: Literal["all", "sources"]; sources: tuple[str, ...]; reasons: tuple[str, ...]`；`merge_claimed(claimed: Claimed, *, full_sync_eligible: bool, synthesized: MergedRequest | None = None) -> MergedRequest | None`：`full_sync_eligible` 為假時一律回 `None`（C21：認領與階段資格分開）；為真時做 spec 6.3 第 2 點的合併，並納入 C8 的轉換（損壞 marker → `reconcile`／`all`／`corrupt_marker`；`unknown` → `rebuild`／`all`／`corrupt_processing`）與 C5 的合成工作；沒有任何 full-sync 工作 → `None`。`synthesize_full_sync(kind: Literal["no_index", "schema_older"]) -> MergedRequest`（C5，不落檔）。
   - 處置（C15）：`Disposition = Literal["delete", "restore", "keep"]`；`@dataclass(frozen=True) class FullSyncVerdict: operation: RequestOperation; full_scope: bool; succeeded: bool`（`succeeded` ＝ `succeeded` 或 `completed_with_errors`）；`decide(claimed: Claimed, *, full_sync: FullSyncVerdict | None, completed_marker_keys: frozenset[str]) -> Mapping[Path, Disposition]`：純函式，規則如下，不碰檔案系統。
     - 可解析的 request：本次 full sync 有執行且 `succeeded` → `delete`；否則 `restore`。
     - 損壞 request：`full_sync.operation == "rebuild"` 且 `succeeded` → `delete`；否則 `restore`。
@@ -243,7 +293,7 @@ src/agent_context/
     - 損壞 marker：`full_sync.full_scope` 且 `succeeded` → `delete`；否則 `restore`。
     - `unknown`：`full_sync.operation == "rebuild"` 且 `succeeded` → `delete`；否則 `keep`。
   - `apply_dispositions(layout, dispositions: Mapping[Path, Disposition]) -> None`：`delete` 刪檔；`restore` 改名回原 pending 目錄（marker 放回時 `dirty/` 已有同 key 則刪除舊的）；`keep` 不動。取代 r2 的 `complete_*`／`restore_*` 四個函式。
-  - `@dataclass(frozen=True) class PendingSummary: dirty: int; requests: int; processing: int; corrupt: int; oldest_created_at: datetime | None`；`pending_summary(layout) -> PendingSummary`（唯讀；不存在的目錄算 0）。
+  - `@dataclass(frozen=True) class PendingSummary: full_sync_work: int; incremental_work: int; corrupt: int; processing: int; oldest_created_at: datetime | None`：依 C21 的 track 歸屬分類計數（`dirty/`、`requests/pending/`、`processing/` 都計入；`corrupt` 是 `full_sync_work` 中損壞檔與 unknown 的子集，供 `doctor` 顯示）；`pending_summary(layout) -> PendingSummary`（唯讀；需要讀 marker／request 內容判定是否損壞；不存在的目錄算 0）。
 
 **測試要點：**
 - 合併：`rebuild` 優先、任一 `all` → `all`、`sources` 聯集、`reasons` 排序去重；hypothesis：結果與輸入順序無關。
@@ -253,6 +303,8 @@ src/agent_context/
 - `recover_orphans`：上一個 run 遺留的 marker、request、同 key 新 marker 已存在、無法辨識的檔名，全數依規則處理且不遺漏。
 - 損壞檔三類（C8）：(1) 損壞的 `dirty/` marker；(2) 檔名可辨識但內容損壞的 processing marker；(3) 檔名無法辨識的 processing 檔。各自驗證 `merge_claimed` 的轉換結果，以及 `decide` 在 full sync 成功、失敗、只有部分範圍、operation 不是 rebuild 時的處置。損壞 request 另驗證只在 `allow_rebuild` 時被認領。
 - `decide` 是純函式：hypothesis 產生任意 `Claimed` 與 verdict，每個認領的路徑恰好得到一個處置，`Claimed` 以外的路徑不出現。
+- `pending_summary` 的 track 歸屬（C21）：只有損壞 marker → `full_sync_work=1, incremental_work=0`；正常＋損壞 marker → 各 1；processing 中的 request、unknown 檔 → 計入 `full_sync_work`。
+- `merge_claimed(..., full_sync_eligible=False)` 對含損壞 marker、損壞 request、unknown 的 `Claimed` 回 `None`。
 - 多程序：兩個程序同時 `create_request` 各 50 筆，全部存在、`request_id` 不重複；一個程序認領期間另一個程序持續 `write_marker`，結束後「被認領」與「仍在 dirty」的 key 聯集等於寫入集合。
 
 ### Task 3：observed state
@@ -264,7 +316,8 @@ src/agent_context/
 **Interfaces:**
 - Consumes: Task 1 的 `read_status`、`StatusCorruptError`、常數、`Clock`；Task 2 的 `pending_summary`；`store.schema.open_reader`、`SCHEMA_VERSION`、`SchemaMismatchError`、`JournalModeError`。
 - Produces:
-  - `DbState = Literal["missing", "ok", "older", "newer", "unrecognized"]`；`classify_db(db_path: Path) -> DbState`（C5；唯讀，沿用 `open_reader` 不留 sidecar 的兩階段判定）；`is_fatal(state: DbState) -> bool`（`newer`／`unrecognized`）。launcher、coordinator、observe、`doctor` 都只用這個函式判定 DB 狀態。
+  - `DbState = Literal["missing", "ok", "older", "newer", "unrecognized"]`；`classify_db(db_path: Path) -> DbState`（C5；唯讀，直接沿用 `open_reader` 的兩階段判定，sidecar 行為依 C19）；`is_fatal(state: DbState) -> bool`（`newer`／`unrecognized`）。launcher、coordinator、observe、`doctor` 都只用這個函式判定 DB 狀態。
+  - `due_tracks(summary: PendingSummary, status: StatusFile | None, db_state: DbState, *, now: datetime) -> frozenset[TrackName]`（C21；`status` 為 `None` 或損壞時兩條 track 都視為到期）。
   - `ObservedState = Literal["unavailable", "running", "failed", "requested", "clean"]`；`@dataclass(frozen=True) class Observation: state: ObservedState; reason: str | None; status_generation: int | None`。
   - `observe(config, layout, *, clock) -> Observation`，判定順序（spec 6.7 v3.7）：
     1. `classify_db` 不是 `ok` → `unavailable`（`missing` → `no_index`；`older`／`unrecognized` → `schema_mismatch`；`newer` → `schema_newer`）
@@ -278,7 +331,7 @@ src/agent_context/
     9. 其餘 → `clean`
   - `notice_key(obs) -> tuple[int | None, str, str | None]`。
 
-**測試要點：** `classify_db` 五種狀態各一例（外來 SQLite、截斷檔、非 WAL、較新、較舊），判定後 DB 目錄不多出 sidecar；9 列各一個案例；heartbeat 等號邊界（C17：過去與未來方向差距剛好 60 秒仍為 `running`）；heartbeat 更新不改 `status_generation`；`running` 被觀察為 `stale_worker` 時 `notice_key` 改變；以注入 clock 模擬睡眠後逾時再恢復；唯讀（執行前後 `state_dir` 與 DB 目錄的檔案集合、mtime 不變，`state_dir` 不存在時也不建立）。
+**測試要點：** `classify_db` 各狀態依 C19 斷言（`missing` 不建任何檔案；外來 SQLite 與截斷檔目錄完全不變；非 WAL 不多出 sidecar；`ok`／`older`／`newer` 只允許多出 `-wal`／`-shm`，主 DB bytes 與 mtime 不變）；`due_tracks`：fatal → 空集合、`missing` 下只有 marker → `{full_sync}`、只有損壞 marker → `{full_sync}`、正常＋損壞 marker 且只有一條 track 到期時各回一條；9 列各一個案例；heartbeat 等號邊界（C17：過去與未來方向差距剛好 60 秒仍為 `running`）；heartbeat 更新不改 `status_generation`；`running` 被觀察為 `stale_worker` 時 `notice_key` 改變；以注入 clock 模擬睡眠後逾時再恢復；唯讀（執行前後 `state_dir` 與 DB 目錄的檔案集合、mtime 不變，`state_dir` 不存在時也不建立）。
 
 ### Task 4：wake token 與 guard lock
 
@@ -319,7 +372,7 @@ src/agent_context/
   - `PlannedRun.blocked_repo_paths: tuple[Path, ...]`（C2：ambiguous repo 的每個 observed checkout toplevel、git_error repo 的 observed repo path；canonical、排序去重）。`inventory` 與既有 `canonical_dump()` 輸出不變。
   - `@dataclass(frozen=True) class MarkerPathsResult: result: RunResult; completed_paths: frozenset[Path]; unresolved_paths: frozenset[Path]; claims: Mapping[Path, frozenset[tuple[str, str]]]`（`claims` 只作診斷）。
   - `index_marker_paths_locked(config, lease, paths: Sequence[Path]) -> MarkerPathsResult`：`paths` 是 marker 內的 canonical 絕對路徑；與 `index_paths_locked` 共用同一個核心與同一次 `plan_run`，`completed_paths`／`unresolved_paths` 依 C2 由核心的同一份分類產生（不是呼叫端推算）；`completed_paths ∪ unresolved_paths` 恰為輸入集合且互斥；`result.outcome == "failed"` 時 `completed_paths` 為空。有任何 unresolved 時 `result.outcome == "partial"`。
-- `ReasonCode` 新增 `"backoff"`（C10）。
+- 不修改 `ReasonCode`；`backoff`／`state_write_failed` 屬於 runtime 的 `CoordinatorReason`（C16）。
 
 **測試要點：**
 - 與 `index_paths_locked` 對同一組輸入的寫入、刪除、`processed`、generation 相同。
@@ -342,7 +395,8 @@ src/agent_context/
 - Produces:
   - `RunKind = Literal["worker", "manual_reconcile", "manual_rebuild", "manual_index"]`。
   - `@dataclass(frozen=True) class RunRequest: kind: RunKind; sources: tuple[str, ...] | None; ignore_backoff: bool; wait_seconds: float; token_id: str | None`（`ignore_backoff` 只在 `manual_reconcile`／`manual_rebuild` 可為真，建構時驗證）。
-  - `@dataclass(frozen=True) class CoordinatorResult: outcome: RunOutcome; reason_code: ReasonCode | None; full_sync: RunResult | None; incremental: RunResult | None; next_retry_after: datetime | None; launch: LaunchOutcome | None`。
+  - `@dataclass(frozen=True) class CoordinatorResult: outcome: RunOutcome; reason_code: CoordinatorReason | None; full_sync: RunResult | None; incremental: RunResult | None; next_retry_after: datetime | None; launch: LaunchOutcome | None; status_write_failed: Literal["initial", "final"] | None; disposition_failed: bool`。
+  - `@dataclass(frozen=True) class Eligibility: full_sync: bool; incremental: bool`；`eligibility(kind, db_state, status, summary, *, sources, ignore_backoff, now) -> tuple[Eligibility, ClaimArgs]`：C21 認領矩陣的唯一實作，`ClaimArgs` 是傳給 `claim(...)` 的參數組。
   - `to_track_outcome(result: RunResult, *, full_scope: bool) -> TrackOutcome`（`RunResult` 到 runtime 快照的唯一轉換點；lease 內 `deferred` 依 C6 轉成 `failed`）。
   - `run_writer(config, request: RunRequest, *, spawner: Spawner, clock: Clock = SYSTEM_CLOCK) -> CoordinatorResult`。
 
@@ -351,11 +405,13 @@ src/agent_context/
 2. 取得 writer lock（worker：`wake.lock_wait_seconds`；手動：`--wait`）。
    - 取不到：worker 依 C12 刪自己的 token → 重新檢查 → wake election → 結束；手動依退避 `try_launch` 後回 `deferred`／`lock_busy`。兩者都不記失敗。
    - 取得：worker 先 `release_own_token`。
-3. lease 內：`recover_orphans` → 讀 status（`StatusCorruptError` → `StatusFile.initial()` 並寫 log）→ `classify_db`（C5）→ 依退避（C10 的 `ignore_backoff` 同時作用於兩條 track）決定可處理的 track → `claim(...)`（fatal DB 時不認領 marker；`missing`／`older` 且只有 marker 時依 C5 合成 full-sync 工作）→ 寫 `state: running`、`status_generation += 1`（寫入失敗 → 依 C15 不呼叫核心、認領留在 processing、結束）→ 啟動 heartbeat。
-4. full-sync 階段（`merge_claimed` 不為 `None` 時）：依 C5 選 `rebuild_locked` 或 `reconcile_locked(sources=...)`，fatal 時不呼叫核心、直接記 `failed`；`record_track_outcome("full_sync", ...)`（只改記憶體中的 status）。
-5. marker 階段（DB 為 `ok` 或已由本次 full sync 建好、有認領的 marker）：`index_marker_paths_locked` → `record_track_outcome("incremental", ...)`。
-6. `decide(claimed, full_sync=..., completed_marker_keys=...)` 算出處置（只在記憶體）→ set stop event → join heartbeat → 寫 final status（`state: idle`、`status_generation += 1`、兩條 track）→ 成功才 `apply_dispositions`；失敗依 C15 寫 log、不套用處置。
-7. 釋放 lock → `pending_summary`、`classify_db` → 非 fatal 時只對退避期限已過的種類呼叫 `try_launch` 一次。
+3. lease 內：`recover_orphans` → 讀 status（`StatusCorruptError` → `StatusFile.initial()` 並寫 log）→ `classify_db`（C5）→ `pending_summary` → `eligibility(...)`（C21；C10 的 `ignore_backoff` 同時作用於兩條 track）。
+   - `manual_index` 且 DB 不是 `ok`：依 C20 建立或保留 request，不寫 status、不認領、不呼叫核心，release 後依 C20 決定是否喚醒，回 `skipped_unavailable` 對應的結果。
+   - 其餘：`claim(...)`（`missing`／`older` 且只有 marker 時依 C5 合成 full-sync 工作，`manual_index` 除外）→ 寫 `state: running`、`status_generation += 1`。寫入失敗 → C16 R1：不呼叫核心、認領留在 processing、release 後不喚醒、回 `failed`／`state_write_failed`。→ 啟動 heartbeat。
+4. full-sync 階段（`merge_claimed(..., full_sync_eligible=Eligibility.full_sync)` 不為 `None` 時）：依 C5 選 `rebuild_locked` 或 `reconcile_locked(sources=...)`，fatal 時不呼叫核心、直接記 `failed`；`record_track_outcome("full_sync", ...)`（只改記憶體中的 status）。
+5. marker 階段（`Eligibility.incremental` 為真、DB 為 `ok` 或已由本次 full sync 建好、有認領的可解析 marker）：`index_marker_paths_locked` → `record_track_outcome("incremental", ...)`。
+6. `decide(claimed, full_sync=..., completed_marker_keys=...)` 算出處置（只在記憶體）→ set stop event → join heartbeat → 寫 final status（`state: idle`、`status_generation += 1`、兩條 track）→ 成功才 `apply_dispositions`（中途失敗：寫 log、已套用的不回滾、其餘留在 processing）；final status 失敗依 C15 寫 log、不套用處置。這兩種失敗都依 C16 R2 禁止本次喚醒。
+7. 釋放 lock →（R1／R2 未觸發時）`pending_summary`、`classify_db`、`due_tracks` → 結果不為空時呼叫 `try_launch` 一次。
 8. 依 C16 組出 `CoordinatorResult`。
 
 **測試要點：**
@@ -368,6 +424,8 @@ src/agent_context/
 - C5：DB 不存在＋只有 reconcile request → 首次建置；較舊 → 升級為 rebuild；較新 → `schema_newer`；外來 SQLite → `schema_mismatch`、檔案未被覆寫；DB 不存在且只有 marker → 合成 full sync 後 marker 被處理；fatal 時 marker 不被認領、釋放後不 spawn。
 - 損壞 status／request／marker／未知 processing 檔不讓 coordinator 拋例外，處置符合 Task 2 的 `decide` 規則。
 - C15：(1) initial `running` 寫入失敗 → 核心未被呼叫、認領全部留在 processing；(2) DB commit 後 final status 寫入失敗 → 認領全部留在 processing、DB 變更保留，恢復可寫後下一次 `run_writer` 放回並重跑，最終 `canonical_dump()` 與 rebuild 相同；(3) final status 成功後、處置套用前終止的情境在 Task 9 以真實 `SIGKILL` 驗證。
+- C16 前置規則：initial status 寫入失敗 → `failed`／`state_write_failed`、核心未被呼叫、spawner 未被呼叫、`launch is None`；DB commit 後 final status 寫入失敗 → outcome 為核心結果、spawner 未被呼叫；`apply_dispositions` 在第二個檔案失敗 → 第一個已套用、其餘留在 processing、spawner 未被呼叫。三者恢復可寫後的下一次外部 `run_writer` 都能復原。
+- C21 認領矩陣每一列至少一例；必測 (1) 只有損壞 marker：`worker` 執行 full-scope reconcile、成功後刪除；(2) 正常＋損壞 marker、只有 `full_sync` 到期：full sync 成功刪除損壞 marker，正常 marker 放回 `dirty/`、`index_marker_paths_locked` 未被呼叫；(3) 正常＋損壞 marker、只有 `incremental` 到期：只處理正常 marker，損壞 marker 放回、full-sync 核心未被呼叫。另測 `manual_index` 不認領損壞 request 與 unknown 檔，`worker` 會認領。
 - C16：表中每一列至少一例，必測 full `succeeded`＋incremental `partial` → `partial`；full `partial`＋incremental `succeeded` → `partial`；full `completed_with_errors`＋incremental `succeeded` → `completed_with_errors`；兩條都 `skipped_backoff` → `deferred`／`backoff` 且 `next_retry_after` 為兩者較早者；`manual_reconcile` 的 full sync 被退避、marker 階段成功 → `deferred`／`backoff`。
 
 ### Task 7：detached worker
@@ -389,6 +447,7 @@ src/agent_context/
 - log 上限：預先寫入超過上限的 `worker.log` → 只剩新的 `worker.log` 與 `worker.log.1`。
 - spawn 逾時診斷：token `created_at` 早於現在超過 `spawn_timeout_seconds` → log 有紀錄，worker 照常完成。
 - 設定檔在 spawn 後被刪除 → log 有原因、token 已釋放、exit 0。
+- 逾時交接遇到 fatal DB：worker 等待 writer lock 逾時、清掉 token 後，pending 仍有 marker 但 DB 為 `newer` → spawner 未被呼叫。
 
 ### Task 8：launcher 與 CLI 改線
 
@@ -413,7 +472,9 @@ src/agent_context/
 - launcher 安靜：stdout 為空；`state_dir` 唯讀、spawner raise 時不拋例外。
 - launcher 不取 writer lock：另一程序持有 writer lock 時 launcher 照常立即返回。
 - DB 不存在：只留 marker 與 `reconcile`／`no_index` request、`incremental` 不記失敗；之後 worker 首次建置並處理該 marker。schema 較舊：建立 `rebuild` request。
-- fatal DB（較新、外來 SQLite、截斷或損壞、非 WAL）各一例：只留 marker、沒有任何 request、spawner 未被呼叫，DB 檔案的 bytes 與目錄內容不變。
+- fatal DB（較新、外來 SQLite、截斷或損壞、非 WAL）各一例：只留 marker、沒有任何 request、spawner 未被呼叫，DB 目錄依 C19 斷言。
+- `launch_session_start` 與 `wake_if_pending` 在 fatal DB 時各一例：spawner 未被呼叫（`launch_session_start` 仍依 spec 6.9 建立 request，留待修復後處理）。
+- CLI `index --paths` 依 C20 四種 DB 狀態各一例（`ok`、`missing`、`older`、fatal）：outcome、reason、request 與喚醒都符合表格；以 monkeypatch 斷言 `missing`／`older` 時 CLI 程序內沒有呼叫 `rebuild_locked`／`reconcile_locked`。
 - `incremental` 退避期間 `index --paths` 只留 marker、回 `deferred`／`backoff`。
 - 手動 `reconcile` 在退避期間沒帶旗標 → request 留在 pending、`deferred`／`backoff`；帶旗標 → 執行，且同一 lease 的 marker 階段也略過退避。
 - 既有 `tests/test_cli_sync.py` 的 Plan 2a CLI 契約（exit code、JSON 欄位）不得退化；需要調整的斷言逐一在 commit message 說明原因。
@@ -454,11 +515,11 @@ src/agent_context/
 **Interfaces:**
 - Produces: `@dataclass(frozen=True) class DoctorReport`（observed state 與 reason、兩條 track 的 `last_result`／`consecutive_failures`／`next_retry_after`／原因／`failed_sources`、pending 摘要（含損壞檔數）、wake token 狀態與年齡、log 中最近的 spawn 逾時紀錄、各 source root 距離上次列舉的時間（`source_roots.last_enum_at`）、discovery 變化、建議指令）；`collect(config, *, clock) -> DoctorReport`；`render_text(report) -> str`；`render_json(report) -> str`。
 - discovery 變化：對目前設定執行 `discover_repos`（spec 3.3：discovery 只在 reconcile 與 `doctor` 執行），與 DB `repos` 表比對，回報新增、消失、歸屬改變與 `ambiguous`；DB 沒有 manifest 時回報「尚無 baseline」，不把所有 repo 報成異常。
-- 建議指令：`unavailable`／`no_index` → `agent-context rebuild`；`unavailable`／`schema_mismatch`（外來或損壞 DB）→ 人工確認後移除的指示；`full_sync_failed` → 檢視原因後 `agent-context reconcile --ignore-backoff`；`stale_worker` → 說明下一個 writer 會復原；`status_corrupt` → 說明下一次 writer 會重建。
+- 建議指令：`unavailable`／`no_index` → `agent-context rebuild`；`unavailable`／`schema_mismatch`（外來或損壞 DB）→ 人工確認後移除的指示；`unavailable`／`schema_mismatch`（可辨識的較舊版本）→ `agent-context rebuild`；`unavailable`／`schema_newer` → 說明不可降版，請改用較新版本的 agent-context，或人工確認後移除 DB 再 rebuild；`full_sync_failed` → 檢視原因後 `agent-context reconcile --ignore-backoff`；`stale_worker` → 說明下一個 writer 會復原；`status_corrupt` → 說明下一次 writer 會重建。
 - exit code 依 C14。
 
 **測試要點：**
-- 唯讀：執行前後 `state_dir` 與 DB 目錄的檔案集合、內容 hash、mtime 完全相同；另一程序持有 writer lock 或 guard lock 時 `doctor` 照常完成。
+- 唯讀：執行前後 `state_dir` 的檔案集合、內容 hash、mtime 完全相同；DB 目錄依 C19 斷言；另一程序持有 writer lock 或 guard lock 時 `doctor` 照常完成。
 - 每種 observed state（含 `status_corrupt`）各一個 JSON 快照與 exit code；discovery 新增／消失／ambiguous／無 baseline 各一例。
 
 ---
@@ -479,6 +540,12 @@ src/agent_context/
 
 ## 修訂紀錄
 
+- r4（2026-10-08）：依 codex-reviewer msg 1006（r3 NEEDS REVISION）修正。
+  - C20（新增）：`manual_index` 依 DB 狀態的行為表；C5 的「只有 marker 時合成 full sync」限於 `worker`／`manual_reconcile`／`manual_rebuild`；CLI index 四種 DB 狀態測試，並斷言 CLI 程序內不呼叫 full-sync 核心。
+  - C16：新增 `skipped_unavailable` 階段狀態與兩列判定；新增前置規則 R1（initial status 寫入失敗 → `failed`／`state_write_failed`、不喚醒）與 R2（final status 或處置套用失敗 → 保留核心 outcome、不喚醒）；`CoordinatorReason` 改在 runtime 定義，不擴充 `store.sync.ReasonCode`。
+  - C19（新增）：唯讀 DB 探測的 sidecar 契約對齊 `open_reader` 現行行為（外來或無法辨識 DB 完全不留檔；本工具的 WAL DB 允許 `-wal`／`-shm`、主檔不變）；Task 3、8、10 的斷言同步改寫，取消 r3「沿用 open_reader 不留 sidecar」的錯誤敘述。
+  - C21（新增）：pending work 的 track 歸屬、共用的 `due_tracks`、認領與階段資格分開的 `Eligibility`、RunKind × DbState 認領矩陣；`PendingSummary` 改為依 track 計數；`claim` 加 `claim_requests`、`merge_claimed` 加 `full_sync_eligible`；補三個混合 marker 案例。
+  - 文字一致性：Task 0 第 6.2 項直接引用 C5／C20；Task 10 補 `schema_newer` 與可辨識較舊版本的建議指令；`launch_session_start`、`wake_if_pending`、worker 逾時交接在 fatal DB 不喚醒各補一個測試。
 - r3（2026-10-08）：依 codex-reviewer msg 1004（r2 NEEDS REVISION）修正。
   - C2：新增 `PlannedRun.blocked_repo_paths`，Task 5 納入 `pipeline.py`／`discovery.py` 修改與「同 scan root 內無關路徑仍 completed」測試。
   - C5／C11／Task 8：新增共用的 `classify_db` 與 `DbState`；只有 `missing` 與已知較舊版本建立 request；`newer`／`unrecognized` 為 fatal，launcher 只留 marker、不建 request、不喚醒，釋放後重新檢查與逾時交接也不喚醒；補四種 fatal DB 測試。
