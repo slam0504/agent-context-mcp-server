@@ -3,7 +3,8 @@ per burst of pending work, and a worker only ever removes its own token.
 
 Every create / replace / delete of wake.token happens inside the guard lock (wake.lock),
 which is held for microseconds. A launcher gives up after guard_wait_ms and leaves the
-work pending; a worker cleaning up its own token must not give up (release_own_token).
+work pending, and its spawn-failure cleanup is bounded the same way; a worker cleaning up
+its own token must not give up (release_own_token).
 """
 from __future__ import annotations
 
@@ -107,11 +108,31 @@ def try_launch(layout: StateLayout, wake: WakeSettings, spawner: Spawner, *, clo
         # A failing cleanup must not replace the outcome: the spawner failed, and the
         # leftover token (if any) expires on its own after stale_seconds.
         try:
-            release_own_token(layout, token.token_id)
+            _release_launcher_token(layout, token.token_id, wait_seconds=wake.guard_wait_ms / 1000)
         except OSError:
             pass
         return "spawn_failed"
     return "spawned"
+
+
+def _delete_token_if_owned(layout: StateLayout, token_id: str) -> None:
+    """Caller holds the guard lock."""
+    current = read_token(layout)
+    if current is not None and current.token_id == token_id:
+        with synced_dirs() as touched:
+            touched.add(layout.root)
+            layout.wake_token.unlink(missing_ok=True)
+
+
+def _release_launcher_token(layout: StateLayout, token_id: str, *, wait_seconds: float) -> None:
+    """A launcher's cleanup after a failed spawn: bounded by the same guard_wait_ms as every
+    other launcher step. If the guard stays busy the token is left behind and the stale rule
+    replaces it later; a launcher must never hang on a guard it cannot get."""
+    try:
+        with _guard(layout, wait_seconds=wait_seconds):
+            _delete_token_if_owned(layout, token_id)
+    except _GuardBusy:
+        pass
 
 
 def release_own_token(layout: StateLayout, token_id: str, *, retry_interval_seconds: float = 0.01) -> None:
@@ -121,11 +142,7 @@ def release_own_token(layout: StateLayout, token_id: str, *, retry_interval_seco
     while True:
         try:
             with _guard(layout, wait_seconds=0, poll_seconds=retry_interval_seconds):
-                current = read_token(layout)
-                if current is not None and current.token_id == token_id:
-                    with synced_dirs() as touched:
-                        touched.add(layout.root)
-                        layout.wake_token.unlink(missing_ok=True)
+                _delete_token_if_owned(layout, token_id)
                 return
         except _GuardBusy:
             time.sleep(retry_interval_seconds)

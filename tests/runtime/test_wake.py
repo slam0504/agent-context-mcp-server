@@ -163,6 +163,26 @@ def test_a_failing_cleanup_never_replaces_the_spawn_failed_outcome(layout, clock
     assert not layout.wake_token.exists()
 
 
+def test_a_failed_spawn_gives_up_on_a_busy_guard_within_guard_wait_and_leaves_the_token(layout, clock):
+    timers = []
+    spawner = RecordingSpawner(fail=True, before=lambda: timers.append(_hold_guard_for(layout, 1.0)))
+    started = time.monotonic()
+    outcome = try_launch(layout, WakeSettings(guard_wait_ms=50), spawner, clock=clock)
+    waited = time.monotonic() - started
+    token = read_token(layout)
+    timers[0].join()
+    assert outcome == "spawn_failed"
+    assert waited < 0.5
+    assert token is not None and token.token_id == spawner.calls[0]
+
+
+def test_a_failed_spawn_deletes_its_token_and_syncs_the_state_dir_when_the_guard_is_free(layout, clock, fsync_log):
+    spawner = RecordingSpawner(fail=True, before=fsync_log.clear)
+    assert try_launch(layout, WAKE, spawner, clock=clock) == "spawn_failed"
+    assert not layout.wake_token.exists()
+    assert fsync_log == [layout.root]
+
+
 def test_release_with_no_token_is_a_no_op(layout):
     release_own_token(layout, "A")
     assert not layout.wake_token.exists()
