@@ -80,9 +80,15 @@
 2. `reconcile` 的效能驗收方法：分「無變更」、「小變更」、「首次建置」三種情境先量出 baseline，再依 baseline 訂回歸預算（regression budget）；不先訂死一個數字。
 3. 任何快取（若最終採用）只能是 invocation-local（同一次呼叫內有效，呼叫結束即丟棄），不得是持久化（跨程序／跨執行）快取；且必須保留 canonical identity 的正確性、fail-closed 行為（spec 3.3：無法驗證就不產生受信任身分）與路徑改變偵測這三項不變式，並補上等價性（快取結果與未快取結果一致）與失效（路徑或內容改變後快取正確失效）的測試。
 
+### 決定：`index --paths` 不訂時間門檻（使用者，2026-10-08）
+
+- 依據：PR #6（spec v3.6，ownership 指紋拓撲縮小到文件自己的 slug）後，以真實設定在隔離 DB 上單次量測：`rebuild` 449 秒 → 19.6 秒、`reconcile` 495 秒 → 14.9 秒、`index_paths` 455 秒 → 10.9 秒（量測腳本 `eval/local/probe_timing.py`、`probe_profile.py`，結果未進版控）。剩餘主要成本是 `build_slug_index` 的目錄走訪（約 14 秒）。
+- 決定：`index --paths` 不設時間上限或逾時 `deferred`；hook 取不到 lock 時只留下 marker 並交給 Plan 2b 的背景 worker 執行。worker 執行期間（包含 `plan_run`）必須持續更新 heartbeat，讓 reader 觀察到 `running`，不得因執行時間長而被判成 `stale_worker`（spec 6.7）。
+- 後續：若日後要加速，先處理 `build_slug_index` 的目錄走訪，並依本節「已決定的契約」第 3 點只採 invocation-local 快取。
+
 ### 待量測假設
 
-- 上述第 1 點 `index --paths` 有／無變更各 100 次以上的 p50／p95——尚未量測，是 Plan 2 待完成項目；是否需要門檻待 owner 決定。
+- 上述第 1 點 `index --paths` 有／無變更各 100 次以上的 p50／p95——尚未量測；依上方決定不據此訂門檻，量測結果只作為回歸參考。
 - 上述第 2 點「`reconcile` 三種情境的 baseline」——尚未量測，目前完全沒有數字。
 - 2026-10-04 的單次 cProfile 量測顯示 `canonical_path`／`git_info`／`build_slug_index` 累計耗時較高，但那是混合了「首次建置、131 個 source」的整體情境，還不能確認這幾個函式是否就是 `index --paths` 或 `reconcile`（各自、分情境）實際的瓶頸；要等上面兩項基準建立後才能判斷。
 
