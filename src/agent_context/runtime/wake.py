@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Literal, Protocol
 
-from agent_context.runtime.statefiles import Clock, StateLayout, atomic_write_json, format_utc, fsync_dir, parse_utc
+from agent_context.runtime.statefiles import Clock, StateLayout, atomic_write_json, format_utc, parse_utc, synced_dirs
 
 if TYPE_CHECKING:
     from agent_context.config.models import WakeSettings
@@ -104,7 +104,12 @@ def try_launch(layout: StateLayout, wake: WakeSettings, spawner: Spawner, *, clo
     try:
         spawner(token.token_id)
     except Exception:
-        release_own_token(layout, token.token_id)
+        # A failing cleanup must not replace the outcome: the spawner failed, and the
+        # leftover token (if any) expires on its own after stale_seconds.
+        try:
+            release_own_token(layout, token.token_id)
+        except OSError:
+            pass
         return "spawn_failed"
     return "spawned"
 
@@ -118,8 +123,9 @@ def release_own_token(layout: StateLayout, token_id: str, *, retry_interval_seco
             with _guard(layout, wait_seconds=0, poll_seconds=retry_interval_seconds):
                 current = read_token(layout)
                 if current is not None and current.token_id == token_id:
-                    layout.wake_token.unlink(missing_ok=True)
-                    fsync_dir(layout.root)
+                    with synced_dirs() as touched:
+                        touched.add(layout.root)
+                        layout.wake_token.unlink(missing_ok=True)
                 return
         except _GuardBusy:
             time.sleep(retry_interval_seconds)

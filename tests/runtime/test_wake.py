@@ -1,3 +1,4 @@
+import errno
 import fcntl
 import os
 import threading
@@ -122,6 +123,43 @@ def test_release_deletes_only_the_token_it_owns(layout, clock):
     release_own_token(layout, first.calls[0])
     assert read_token(layout).token_id == second.calls[0]
     release_own_token(layout, second.calls[0])
+    assert not layout.wake_token.exists()
+
+
+def test_release_syncs_the_state_dir_once_after_deleting_its_own_token(layout, clock, fsync_log):
+    _write_token(layout, "A", clock.now())
+    fsync_log.clear()
+    release_own_token(layout, "A")
+    assert not layout.wake_token.exists()
+    assert fsync_log == [layout.root]
+
+
+def test_release_syncs_the_state_dir_when_the_delete_fails_and_the_delete_error_wins(layout, clock, fsync_log, monkeypatch):
+    _write_token(layout, "A", clock.now())
+    fsync_log.clear()
+
+    def refuse(self, missing_ok=False):
+        raise PermissionError(errno.EACCES, "denied")
+
+    monkeypatch.setattr(type(layout.wake_token), "unlink", refuse)
+    with pytest.raises(PermissionError):
+        release_own_token(layout, "A")
+    assert fsync_log == [layout.root]
+
+
+def test_a_failing_cleanup_never_replaces_the_spawn_failed_outcome(layout, clock, monkeypatch):
+    real = os.fsync
+    armed = []
+
+    def failing_fsync(fd):
+        if armed:
+            raise OSError(errno.EIO, "disk gone")
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", failing_fsync)
+    spawner = RecordingSpawner(fail=True, before=lambda: armed.append(True))
+    assert try_launch(layout, WAKE, spawner, clock=clock) == "spawn_failed"
+    assert len(spawner.calls) == 1
     assert not layout.wake_token.exists()
 
 
