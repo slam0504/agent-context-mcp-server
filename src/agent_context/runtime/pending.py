@@ -227,6 +227,10 @@ def create_request(
 ) -> Request:
     if (scope == "sources") != bool(sources) or (operation == "rebuild" and scope != "all"):
         raise ValueError(f"invalid request: operation={operation!r} scope={scope!r} sources={sources!r}")
+    # _parse_request refuses anything else, so publishing it would read back as corrupt.
+    for name, items in (("sources", sources), ("reasons", reasons)):
+        if not all(isinstance(item, str) and item for item in items):
+            raise ValueError(f"invalid request: {name} must be non-empty strings, got {items!r}")
     for _ in range(_ID_ATTEMPTS):
         request = Request(
             new_request_id(clock), operation, scope, tuple(sorted(set(sources))), tuple(sorted(set(reasons))), clock.now(),

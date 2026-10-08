@@ -121,6 +121,24 @@ def test_create_request_rejects_inconsistent_scope(layout, clock, operation, sco
     assert _names(layout.requests_pending_dir) == []
 
 
+@pytest.mark.parametrize(
+    ("sources", "reasons"),
+    [(("",), ("r",)), (("a", ""), ("r",)), (("a",), ("",)), ((1,), ("r",)), (("a",), (None,)), (("a",), ("r", b"x"))],
+)
+def test_create_request_rejects_empty_or_non_string_items_that_its_own_reader_would_call_corrupt(
+    layout, clock, sources, reasons,
+):
+    with pytest.raises(ValueError):
+        _request(layout, clock, scope="sources", sources=sources, reasons=reasons)
+    assert _names(layout.requests_pending_dir) == []
+
+
+def test_create_request_rejects_an_empty_reason_with_scope_all(layout, clock):
+    with pytest.raises(ValueError):
+        _request(layout, clock, scope="all", sources=(), reasons=("",))
+    assert _names(layout.requests_pending_dir) == []
+
+
 def test_request_ids_stay_unique_even_when_the_clock_does_not_move(layout, clock):
     ids = {_request(layout, clock).request_id for _ in range(30)}
     assert len(ids) == 30
