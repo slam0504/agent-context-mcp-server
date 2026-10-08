@@ -9,13 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
-
-from functools import cached_property
-from typing import Any
 
 from agent_context.config.models import Overrides
 from agent_context.ownership.git import GitInfo, git_info
@@ -57,70 +54,34 @@ class SessionContext:
 
 
 # Bump when the ownership rules change. ownership_resolver_fingerprint() combines it with
-# the claude_project_slug alias set, so Plan 2 knows that a changed alias (or rule) means
-# every document's ownership must be resolved again (spec 3.7, ingest_fingerprint item 5).
-OWNERSHIP_RESOLVER_VERSION = "2"
+# the claude_project_slug alias set and the document's own slug topology, so Plan 2 knows
+# that a changed alias (or rule) means the affected documents' ownership must be resolved
+# again (spec 3.7, ingest_fingerprint item 5). "3": the topology narrowed from the whole
+# slug index to the document's own slug, and now carries each canonical directory string.
+OWNERSHIP_RESOLVER_VERSION = "3"
 
 
 def _resolve_directory_uncached(d: Path) -> tuple[str | None, str | None]:
     """Default, uncached directory_project_id(d) call: returns (project_id, None) on
-    success or (None, error_message) on OSError. The default `resolve` for both
-    _slug_index_topology() and ownership_resolver_fingerprint() when called standalone
-    (no ProjectResolver instance) -- there is nothing to share a cache with in that case."""
+    success or (None, error_message) on OSError. ProjectResolver._resolve_directory()
+    caches it per directory; its (project_id, error) pair is the single place the error
+    string is formatted, shared by the fingerprint topology and for_claude_slug()'s
+    evidence."""
     try:
         return directory_project_id(d), None
     except OSError as exc:
         return None, str(exc)
 
 
-def _slug_index_topology(
-    slug_index: SlugDirectoryIndex,
-    resolve: Callable[[Path], tuple[str | None, str | None]] = _resolve_directory_uncached,
-) -> list[list[Any]]:
-    """spec 3.7 item 5's second half: for each slug (sorted) and each directory the slug
-    index currently maps it to (already sorted by build_slug_index()), the resolved
-    project identity (or None) and status -- independent of claude_project_slug aliases
-    (the sibling component above already covers those) and NOT the same computation as
-    for_claude_slug()/for_path(): for_path() resolves a single given path directly via
-    git/directory identity and never consults the slug index at all. A repo appearing
-    under, disappearing from, or changing status in a scan root changes this list, which
-    is exactly what must invalidate every affected document's ingest_fingerprint.
-
-    `resolve` defaults to an uncached single call, but ProjectResolver.fingerprint passes
-    its own cached resolver (see ProjectResolver._resolve_directory) so that this topology
-    and for_claude_slug()'s forward-match claims observe the exact same per-directory
-    outcome within one resolver instance: the fingerprint must match the ownership it
-    characterizes, which two independent directory_project_id() calls could not guarantee."""
-    topology: list[list[Any]] = []
-    for slug in sorted(slug_index.dirs_by_slug):
-        for d in slug_index.dirs_by_slug[slug]:
-            project_id, error = resolve(d)
-            if project_id is None:
-                # Keep the SAME error string for_claude_slug() writes into
-                # OwnershipClaim.evidence (both come from the same resolve(d) call, cached
-                # per directory by ProjectResolver._resolve_directory) -- not a reformatted
-                # copy. Two resolvers that hit different OSErrors for the same directory
-                # must fingerprint differently, or a content-stable incremental reconcile
-                # would keep stale persisted evidence while a full rebuild overwrites it
-                # with new evidence, breaking canonical_dump() equivalence.
-                topology.append([slug, "error", error])
-            else:
-                topology.append([slug, "resolved", project_id])
-    return topology
-
-
-def ownership_resolver_fingerprint(
-    overrides: Overrides,
-    slug_index: SlugDirectoryIndex | None = None,
-    *,
-    resolve: Callable[[Path], tuple[str | None, str | None]] = _resolve_directory_uncached,
-) -> str:
-    index = slug_index if slug_index is not None else SlugDirectoryIndex(dirs_by_slug={})
+def ownership_resolver_fingerprint(overrides: Overrides, slug_topology: Sequence[Sequence[str]] = ()) -> str:
+    """slug_topology: one row per slug-index directory of the document's own claude_slug,
+    sorted by directory -- [directory, "resolved", project_id] or [directory, "error",
+    error]; empty for a document with no claude_slug (see ProjectResolver.fingerprint_for_slug)."""
     payload = json.dumps(
         {
             "version": OWNERSHIP_RESOLVER_VERSION,
             "claude_project_slug": sorted(overrides.claude_slug_aliases.items()),
-            "slug_index_topology": _slug_index_topology(index, resolve=resolve),
+            "slug_topology": [list(row) for row in slug_topology],
         },
         sort_keys=True, ensure_ascii=False,
     )
@@ -169,13 +130,14 @@ class ProjectResolver:
     def __init__(self, overrides: Overrides, slug_index: SlugDirectoryIndex | None = None) -> None:
         self._overrides = overrides
         self._slug_index = slug_index if slug_index is not None else SlugDirectoryIndex(dirs_by_slug={})
-        # Shared between the fingerprint's slug-index-topology component and
-        # for_claude_slug()'s forward-match claims -- see _resolve_directory() below.
+        # Shared between the fingerprint's per-slug topology and for_claude_slug()'s
+        # forward-match claims -- see _resolve_directory() below.
         self._directory_resolution_cache: dict[Path, tuple[str | None, str | None]] = {}
+        self._fingerprint_by_slug: dict[str | None, str] = {}
 
     def _resolve_directory(self, d: Path) -> tuple[str | None, str | None]:
         """Resolve directory_project_id(d) at most once per ProjectResolver instance.
-        Without this cache, the fingerprint property and for_claude_slug() each made their
+        Without this cache, the fingerprint and for_claude_slug() each made their
         own independent directory_project_id() call for the same directory; if that
         underlying resolution is not perfectly stable across calls (the directory changes
         between the two calls, a flaky filesystem/git lookup, ...), the fingerprint could
@@ -187,17 +149,25 @@ class ProjectResolver:
             self._directory_resolution_cache[d] = _resolve_directory_uncached(d)
         return self._directory_resolution_cache[d]
 
-    @cached_property
-    def fingerprint(self) -> str:
-        # Cached: spec 3.7 item 5's slug-index-topology component resolves every directory
-        # the slug index maps (via directory_project_id(), which can touch the filesystem/
-        # git), and fingerprint_for() reads this property once per document in a run --
-        # recomputing it from scratch per document would redo that work for every single
-        # file. A PlannedRun's ProjectResolver instance (and its slug index) is fixed for
-        # the lifetime of one run, so this value never needs to change after first access.
-        # Passing self._resolve_directory makes the topology share its per-directory cache
-        # with for_claude_slug() (see that method and _resolve_directory() above).
-        return ownership_resolver_fingerprint(self._overrides, self._slug_index, resolve=self._resolve_directory)
+    def fingerprint_for_slug(self, slug: str | None) -> str:
+        """spec 3.7 item 5 for one document: resolver version + the global alias set + the
+        topology of ONLY this slug's directories. slug=None (a document with no
+        claude_slug) resolves no directory at all. The directory string is part of each row
+        because the persisted ownership evidence contains it ("forward slug match: <d>"):
+        the same slug moving to another directory of the same identity must still
+        invalidate. Directories go through _resolve_directory(), so each is resolved once
+        per run and the error text is exactly what for_claude_slug() writes as evidence."""
+        if slug not in self._fingerprint_by_slug:
+            topology: list[list[str]] = []
+            if slug is not None:
+                for d in sorted(self._slug_index.dirs_by_slug.get(slug, ()), key=str):
+                    project_id, error = self._resolve_directory(d)
+                    if error is not None:
+                        topology.append([str(d), "error", error])
+                    else:
+                        topology.append([str(d), "resolved", str(project_id)])
+            self._fingerprint_by_slug[slug] = ownership_resolver_fingerprint(self._overrides, topology)
+        return self._fingerprint_by_slug[slug]
 
     def for_claude_slug(self, slug: str) -> OwnershipResult:
         # An alias must not silently override forward evidence: gather every applicable
@@ -227,7 +197,7 @@ class ProjectResolver:
             # it and fail closed instead of letting the alias or another matching
             # directory silently win. Routing through _resolve_directory() (rather than
             # calling directory_project_id() directly) means this observes the exact same
-            # outcome the fingerprint property already baked in for this directory.
+            # outcome the fingerprint already baked in for this directory.
             project_id, error = self._resolve_directory(d)
             if error is not None:
                 claims.append(OwnershipClaim(rule="resolution_error", project_id=None, evidence=error))

@@ -479,11 +479,11 @@ def test_equivalence_index_paths_static_root_overlapping_discovered_repo(tmp_pat
 
     # The new file goes into the SAME directory p.md already lives in (not a brand new
     # subdirectory): build_slug_index() indexes DIRECTORIES under the scan root, so a new
-    # subdirectory would itself change the slug index topology -- a scan-root-wide
-    # ownership_fingerprint change that only a full reconcile (not index --paths, by
-    # design -- spec 6.2's "完整性由reconciliation保證") propagates to OTHER documents.
-    # Keeping this step inside an existing directory isolates the thing index --paths
-    # actually promises: equivalence for the one path it was given.
+    # subdirectory would itself change the slug index topology (and the ownership_fingerprint
+    # of any document whose claude_slug maps to it), which only a full reconcile (not
+    # index --paths, by design -- spec 6.2's "完整性由reconciliation保證") propagates to
+    # OTHER documents. Keeping this step inside an existing directory isolates the thing
+    # index --paths actually promises: equivalence for the one path it was given.
     new_file = repo / "docs" / "superpowers" / "plans" / "s.md"
     _write(new_file, b"---\nname: s\n---\nBody.\n")
     assert sync.index_paths(config, [new_file], cwd=tmp_path).outcome == "succeeded"

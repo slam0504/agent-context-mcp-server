@@ -52,6 +52,9 @@ class ApprovedMemoryAdapter:
     version = "v1"
     emits_path_hints = False
 
+    def claude_slug_for(self, relative_path: str) -> str | None:
+        return None
+
     def enumerate(self, ctx: AdapterContext, root_path: Path) -> Iterator[SourceFile]:
         yield from _enumerate_with_policy(ctx, root_path)
 
@@ -72,6 +75,9 @@ class ReviewMemoryAdapter:
     kind = "review_memory"
     version = "v1"
     emits_path_hints = False
+
+    def claude_slug_for(self, relative_path: str) -> str | None:
+        return None
 
     def enumerate(self, ctx: AdapterContext, root_path: Path) -> Iterator[SourceFile]:
         yield from _enumerate_with_policy(ctx, root_path)
@@ -94,6 +100,9 @@ class ClaudeAutoMemoryAdapter:
     version = "v1"
     emits_path_hints = False
 
+    def claude_slug_for(self, relative_path: str) -> str | None:
+        return relative_path.split("/", 1)[0]
+
     def enumerate(self, ctx: AdapterContext, root_path: Path) -> Iterator[SourceFile]:
         yield from _enumerate_with_policy(ctx, root_path)
 
@@ -102,8 +111,10 @@ class ClaudeAutoMemoryAdapter:
         title, summary = title_and_summary(fm)
         doc_timestamp, doc_timestamp_source = _doc_timestamp(fm)
 
-        slug = snap.file.relative_path.split("/", 1)[0]
-        ownership_hints = (OwnershipHint(kind="claude_slug", value=slug, evidence=snap.file.relative_path),)
+        slug = self.claude_slug_for(snap.file.relative_path)
+        ownership_hints = (
+            (OwnershipHint(kind="claude_slug", value=slug, evidence=snap.file.relative_path),) if slug is not None else ()
+        )
 
         memory_type = None
         metadata_field = fm.data.get("metadata")

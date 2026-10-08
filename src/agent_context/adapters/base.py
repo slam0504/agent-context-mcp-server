@@ -88,6 +88,15 @@ class Adapter(Protocol):
     def enumerate(self, ctx: AdapterContext, root_path: Path) -> Iterator[SourceFile]: ...
     def parse(self, snap: SourceSnapshot, ctx: AdapterContext) -> ParsedDocument: ...
 
+    def claude_slug_for(self, relative_path: str) -> str | None:
+        """The ONLY source of a document's claude_slug (spec 3.7 item 5): decided from the
+        relative path alone, before the file is read, so fingerprint_for() can scope the
+        ownership fingerprint to that slug. parse() must derive its claude_slug hint from
+        this same method and emit none when it returns None. Concrete adapters do not
+        inherit this Protocol, so each one must define the method itself -- there is
+        deliberately no default and no 'missing means None' fallback."""
+        ...
+
 
 def _match_segments(pattern_segments: Sequence[str], path_segments: Sequence[str]) -> bool:
     if not pattern_segments:

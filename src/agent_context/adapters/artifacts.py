@@ -90,6 +90,9 @@ class SuperpowersDocsAdapter:
     version = "v1"
     emits_path_hints = False
 
+    def claude_slug_for(self, relative_path: str) -> str | None:
+        return None
+
     def enumerate(self, ctx: AdapterContext, root_path: Path) -> Iterator[SourceFile]:
         assert ctx.repo is not None
         yield from _enumerate_repo_files(ctx, root_path, repo_source_root_id(self.kind, ctx.repo.repo_identity))
@@ -120,6 +123,9 @@ class RememberNotesAdapter:
     kind = "remember_notes"
     version = "v1"
     emits_path_hints = False
+
+    def claude_slug_for(self, relative_path: str) -> str | None:
+        return None
 
     def enumerate(self, ctx: AdapterContext, root_path: Path) -> Iterator[SourceFile]:
         assert ctx.repo is not None

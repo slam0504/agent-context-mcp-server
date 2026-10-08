@@ -40,6 +40,9 @@ class CodexRolloutSummariesAdapter:
     version = "v1"
     emits_path_hints = True
 
+    def claude_slug_for(self, relative_path: str) -> str | None:
+        return None
+
     def enumerate(self, ctx: AdapterContext, root_path: Path) -> Iterator[SourceFile]:
         assert ctx.root is not None
         yield from enumerate_source_files(root_path, ctx.root.source_root_id, ctx.policy.include_globs, ctx.policy.exclude_globs)
@@ -78,6 +81,9 @@ class CodexRawMemoriesAdapter:
     kind = "codex_raw_memories"
     version = "v1"
     emits_path_hints = False
+
+    def claude_slug_for(self, relative_path: str) -> str | None:
+        return None
 
     def enumerate(self, ctx: AdapterContext, root_path: Path) -> Iterator[SourceFile]:
         assert ctx.root is not None
