@@ -35,8 +35,8 @@ from agent_context.store import schema
 from agent_context.store.lock import WriterLock
 
 
-def _summary(*, full_sync=0, incremental=0):
-    return PendingSummary(full_sync, incremental, 0, 0, None)
+def _summary(*, full_sync=0, incremental=0, processing=0):
+    return PendingSummary(full_sync, incremental, 0, processing, None, 0)
 
 
 def _failed_track(now, *, retry_in):
@@ -178,6 +178,32 @@ def test_due_tracks_only_reports_the_track_that_is_past_its_backoff(clock):
 def test_due_tracks_treats_a_deadline_far_in_the_future_as_due(clock):
     absurd = _idle(full_sync=_failed_track(clock.now(), retry_in=10**8))
     assert due_tracks(_summary(full_sync=1), absurd, "ok", now=clock.now()) == {"full_sync"}
+
+
+def test_due_tracks_is_empty_while_a_running_writer_has_a_fresh_heartbeat(clock):
+    own_processing_request = _summary(full_sync=1, incremental=1, processing=2)
+    assert due_tracks(own_processing_request, _running(clock, heartbeat_offset=-5), "ok", now=clock.now()) == frozenset()
+    assert due_tracks(own_processing_request, _running(clock), "missing", now=clock.now()) == frozenset()
+
+
+def test_due_tracks_falls_back_to_the_normal_rules_once_the_running_heartbeat_is_stale(clock):
+    stale = _running(clock, heartbeat_offset=-HEARTBEAT_STALE_SECONDS - 1)
+    assert due_tracks(_summary(full_sync=1, processing=1), stale, "ok", now=clock.now()) == {"full_sync"}
+    assert due_tracks(_summary(full_sync=1, incremental=1), stale, "ok", now=clock.now()) == {"full_sync", "incremental"}
+
+
+@pytest.mark.parametrize(
+    ("offset_seconds", "expected"),
+    [
+        (-HEARTBEAT_STALE_SECONDS, frozenset()),
+        (-HEARTBEAT_STALE_SECONDS - 0.000001, frozenset({"full_sync"})),
+        (HEARTBEAT_STALE_SECONDS, frozenset()),
+        (HEARTBEAT_STALE_SECONDS + 0.000001, frozenset({"full_sync"})),
+    ],
+)
+def test_due_tracks_uses_the_same_inclusive_heartbeat_boundary_as_observe(clock, offset_seconds, expected):
+    status = _running(clock, heartbeat_offset=offset_seconds)
+    assert due_tracks(_summary(full_sync=1, processing=1), status, "ok", now=clock.now()) == expected
 
 
 def _foreign_wal_with_minimal_meta(path):
@@ -352,6 +378,13 @@ def test_leftover_processing_files_count_as_pending_work(runtime_config, layout,
     )
     obs = _observe(runtime_config, layout, clock)
     assert (obs.state, obs.reason) == ("requested", "dirty_markers")
+
+
+def test_a_dot_prefixed_entry_in_processing_is_not_pending_work(runtime_config, layout, clock, make_db):
+    _ok_db(runtime_config, make_db)
+    (layout.processing_dir / ".DS_Store").write_bytes(b"\x00")
+    obs = _observe(runtime_config, layout, clock)
+    assert (obs.state, obs.reason) == ("clean", None)
 
 
 def test_a_database_that_never_completed_a_clean_reconcile_is_requested(runtime_config, layout, clock, make_db):

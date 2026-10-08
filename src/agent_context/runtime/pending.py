@@ -8,7 +8,8 @@ processing/ for the next writer to put back.
 Only files whose names follow the protocol (`<sha256>.json` markers, `<request_id>.yaml`
 requests, `<run_id>--<kind>--<id>` processing files) are pending work. A processing file
 whose NAME is unrecognizable is the one exception: it is reported as `unknown` instead of
-being ignored, because nothing else would ever look at it again.
+being ignored, because nothing else would ever look at it again. Dot-prefixed entries are
+never protocol files (valid names do not start with a dot), so they are ignored everywhere.
 """
 from __future__ import annotations
 
@@ -146,6 +147,9 @@ class PendingSummary:
     corrupt: int
     processing: int
     oldest_created_at: datetime | None
+    # Request files (parsable or corrupt) in requests/pending/ and processing/; markers and
+    # unknown-name processing files are not requests.
+    requests: int
 
 
 def new_marker(canonical_path: Path, *, reason: str, tool: str | None, clock: Clock) -> PathMarker:
@@ -387,6 +391,12 @@ def apply_dispositions(layout: StateLayout, dispositions: Mapping[Path, Disposit
                 os.rename(path, layout.requests_pending_dir / f"{match['request_id']}.yaml")
 
 
+def _is_processing_candidate(entry: Path) -> bool:
+    # Valid protocol names never start with a dot, so ".DS_Store" and ".tmp-*" are somebody
+    # else's files, not corrupt protocol files.
+    return not entry.name.startswith(".") and entry.is_file()
+
+
 def recover_orphans(layout: StateLayout, *, current_run_id: str) -> RecoveryReport:
     """Put processing files left behind by an earlier run back into pending (spec 6.3 step 6).
     Only call while holding the writer lease."""
@@ -396,7 +406,7 @@ def recover_orphans(layout: StateLayout, *, current_run_id: str) -> RecoveryRepo
     unknown: list[UnknownProcessing] = []
     with synced_dirs() as touched:
         for entry in list_entries(layout.processing_dir):
-            if not entry.is_file():
+            if not _is_processing_candidate(entry):
                 continue
             match = _PROCESSING_FILE.fullmatch(entry.name)
             if match is None:
@@ -420,7 +430,7 @@ def recover_orphans(layout: StateLayout, *, current_run_id: str) -> RecoveryRepo
 def pending_summary(layout: StateLayout) -> PendingSummary:
     """Read-only census of pending work by track (C21). Takes no lock and tolerates files
     that a writer claims or removes while it is looking."""
-    full_sync_work = incremental_work = corrupt = processing = 0
+    full_sync_work = incremental_work = corrupt = processing = requests = 0
     oldest: datetime | None = None
 
     def note(created_at: datetime) -> None:
@@ -442,12 +452,13 @@ def pending_summary(layout: StateLayout) -> PendingSummary:
             note(marker.created_at)
 
     def count_request(path: Path, request_id: str) -> None:
-        nonlocal full_sync_work, corrupt
+        nonlocal full_sync_work, corrupt, requests
         raw = _read_or_gone(path)
         if raw is None:
             return
         request = _parse_request(raw, request_id)
         full_sync_work += 1
+        requests += 1
         if request is None:
             corrupt += 1
             note(_mtime_utc(path))
@@ -463,7 +474,7 @@ def pending_summary(layout: StateLayout) -> PendingSummary:
         if match is not None and entry.is_file():
             count_request(entry, match["id"])
     for entry in list_entries(layout.processing_dir):
-        if not entry.is_file():
+        if not _is_processing_candidate(entry):
             continue
         processing += 1
         match = _PROCESSING_FILE.fullmatch(entry.name)
@@ -475,4 +486,4 @@ def pending_summary(layout: StateLayout) -> PendingSummary:
             count_marker(entry, match["key"])
         else:
             count_request(entry, match["request_id"])
-    return PendingSummary(full_sync_work, incremental_work, corrupt, processing, oldest)
+    return PendingSummary(full_sync_work, incremental_work, corrupt, processing, oldest, requests)

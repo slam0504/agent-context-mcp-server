@@ -105,6 +105,10 @@ def due_tracks(
     None when status.json is absent or unreadable: both tracks then count as due."""
     if is_fatal(db_state):
         return frozenset()
+    # The running writer's own processing files are pending work to a census, but a worker
+    # started for them could only time out on the lock. Only a stale heartbeat (recovery) lifts this.
+    if status is not None and status.state == "running" and not _heartbeat_is_stale(status, now):
+        return frozenset()
     full_sync = status.full_sync if status is not None else TrackState.initial()
     incremental = status.incremental if status is not None else TrackState.initial()
     due: set[TrackName] = set()

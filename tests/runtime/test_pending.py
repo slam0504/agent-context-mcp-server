@@ -649,6 +649,60 @@ def test_summary_counts_processing_files_by_what_they_hold(layout, clock):
     assert (summary.full_sync_work, summary.incremental_work, summary.corrupt, summary.processing) == (2, 1, 1, 3)
 
 
+def test_summary_tells_a_corrupt_request_from_a_corrupt_marker(layout, clock):
+    _raw_marker(layout, marker_key(Path("/w/bad")))
+    corrupt_marker = pending_summary(layout)
+    for entry in layout.dirty_dir.iterdir():
+        entry.unlink()
+    _raw_request(layout, clock)
+    corrupt_request = pending_summary(layout)
+    assert (corrupt_marker.full_sync_work, corrupt_marker.corrupt) == (corrupt_request.full_sync_work, corrupt_request.corrupt) == (1, 1)
+    assert (corrupt_marker.requests, corrupt_request.requests) == (0, 1)
+
+
+def test_summary_counts_parsable_and_corrupt_requests_in_pending_and_in_processing(layout, clock):
+    _request(layout, clock)
+    _raw_request(layout, clock)
+    assert pending_summary(layout).requests == 2
+    _claim(layout, clock)
+    claimed = pending_summary(layout)
+    assert (claimed.requests, claimed.processing) == (2, 2)
+    _request(layout, clock)
+    assert pending_summary(layout).requests == 3
+
+
+def test_summary_does_not_count_markers_or_unknown_processing_files_as_requests(layout, clock):
+    _marker(layout, clock)
+    _claim(layout, clock)
+    _marker(layout, clock, "b.md")
+    (layout.processing_dir / "mystery.bin").write_bytes(b"?")
+    (layout.requests_pending_dir / "stray.yaml").write_text("x")
+    summary = pending_summary(layout)
+    assert summary.requests == 0
+    assert (summary.full_sync_work, summary.incremental_work, summary.corrupt, summary.processing) == (1, 2, 1, 2)
+
+
+def test_dot_prefixed_entries_are_not_protocol_files_in_any_pending_directory(layout, clock):
+    for directory in (layout.dirty_dir, layout.requests_pending_dir, layout.processing_dir):
+        (directory / ".DS_Store").write_bytes(b"\x00")
+        (directory / ".tmp-leftover").write_bytes(b"\x00")
+    summary = pending_summary(layout)
+    assert (summary.full_sync_work, summary.incremental_work, summary.corrupt, summary.processing, summary.requests) == (0, 0, 0, 0, 0)
+    assert summary.oldest_created_at is None
+
+
+def test_recover_orphans_and_claim_leave_a_dot_prefixed_processing_entry_untouched(layout, clock):
+    stray = layout.processing_dir / ".DS_Store"
+    stray.write_bytes(b"\x00")
+    report = recover_orphans(layout, current_run_id=new_run_id(clock))
+    assert report.unknown == ()
+    claimed = _claim(layout, clock, unknown=report.unknown)
+    assert (claimed.requests, claimed.markers, claimed.unknown) == ((), (), ())
+    assert stray.read_bytes() == b"\x00" and _names(layout.processing_dir) == [".DS_Store"]
+    apply_dispositions(layout, decide(claimed, full_sync=_verdict("rebuild"), completed_marker_keys=frozenset()))
+    assert stray.exists()
+
+
 def test_summary_reports_the_oldest_created_at(layout, clock):
     _marker(layout, clock, "old.md")
     clock.advance(60)
