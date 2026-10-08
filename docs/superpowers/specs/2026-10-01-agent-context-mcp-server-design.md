@@ -1,6 +1,6 @@
 # agent-context-mcp-server 設計規格
 
-- 版本：v3.5（2026-10-05）
+- 版本：v3.6（2026-10-08）
 - 狀態：待使用者審閱（v1、v2 審閱未通過，修改內容見第 11 章）
 - 適用範圍：單機、本機使用；Claude Code 與 Codex 兩個 host
 
@@ -345,13 +345,14 @@ alias 必須一對一；同一個 slug 指向多個 project 時，設定驗證�
 2. chunker 版本與設定
 3. 該 source kind 的 policy hash
 4. 該文件相關 override 的 hash
-5. ownership resolver 指紋：resolver 版本、`claude_project_slug` alias 集合，以及本次 slug index 的拓撲（每個 slug 對應的 project identity 與解析狀態，依 slug 排序）；alias 改變或 scan root 下的 repo 新增、消失、改變狀態時指紋跟著改變，受影響文件的歸屬必須重新解析
+5. ownership resolver 指紋：resolver 版本、`claude_project_slug` alias 集合，以及**該文件自己的 `claude_slug` hint 所對應 slug 的拓撲**：slug index 中該 slug 對應的每個目錄各一列，每列包含 canonical 目錄字串本身，以及解析結果 `[canonical_directory, "resolved", project_id]` 或 `[canonical_directory, "error", 完整錯誤字串]`，依目錄排序。目錄字串必須納入，因為寫入 DB 的 ownership evidence 含有比對到的目錄路徑；同一個 slug 換成另一個屬於同一 identity 的目錄時，指紋也必須改變。沒有 `claude_slug` hint 的文件，這部分為空，不解析任何 slug 目錄。alias 改變，或該 slug 對應的目錄新增、消失、改變 identity、改變錯誤內容時，指紋都會改變，該文件的歸屬必須重新解析。同一次執行中，同一個目錄只解析一次，fingerprint 與 `for_claude_slug()` 共用同一個解析結果。
+   slug 只能有一個來源：每個具體 adapter 都必須明確實作同一個方法，依相對路徑在讀檔前決定 slug（Claude auto memory 為路徑第一段，其他 kind 一律回傳 None）；不得依賴「方法不存在時視為 None」這類靜默預設。`parse()` 產生的 `claude_slug` hint 必須呼叫同一個方法，不得另寫解析規則；該方法回傳 None 時，`parse()` 不得產生 `claude_slug` hint
 6. schema parser 版本
 7. 來源信任輸入：該 source root 的 `canonical` 設定（決定 trust ceiling，見 2.4）
 
 任一部分改變，都要重新解析受影響的文件；否則修改 alias、policy、chunk 大小、repo 拓撲或 root 信任設定時，hash 沒變的文件會保留舊結果，破壞等價性。
 
-第 5 項的 slug index 拓撲只影響 `claude_slug` hint 的歸屬；`repo_identity` hint 由 hint 值加上 resolver 規則決定，由 resolver 版本涵蓋。`path` hint（例如 Codex rollout summary 檔頭的 `cwd`）由 `ProjectResolver.for_path()` 直接對該路徑做 git／目錄解析，不經過 slug index，路徑可能在任何 scan root 之外，因此**不納入** fingerprint。改用重算 gate：adapter 宣告會產生 `path` hint 的 source kind，每次 reconcile 都重新 ingest 該 kind 的全部文件，再把結果經過與 writer **完全相同**的寫入前正規化（5.6；由單一共用函式產生，sync 與 writer 不得各自實作）之後的 `content_hash`、`ingest_fingerprint`、`project_id`、`ownership_status`、`ownership_evidence` 與 DB 比對，完全相同就不寫入、不遞增 `index_generation`。
+第 5 項只納入文件自己的 slug：一份文件的 `claude_slug` 歸屬只取決於它自己的 slug 在 slug index 中對應的目錄，其他 slug 的變化不會改變它的歸屬，因此不納入（v3.5 曾納入整個 slug index 的拓撲，真實資料上需要對約兩萬個目錄執行 git，單次執行約 8 分鐘）。`repo_identity` hint 由 hint 值加上 resolver 規則決定，由 resolver 版本涵蓋。`path` hint（例如 Codex rollout summary 檔頭的 `cwd`）由 `ProjectResolver.for_path()` 直接對該路徑做 git／目錄解析，不經過 slug index，路徑可能在任何 scan root 之外，因此**不納入** fingerprint。改用重算 gate：adapter 宣告會產生 `path` hint 的 source kind，每次 reconcile 都重新 ingest 該 kind 的全部文件，再把結果經過與 writer **完全相同**的寫入前正規化（5.6；由單一共用函式產生，sync 與 writer 不得各自實作）之後的 `content_hash`、`ingest_fingerprint`、`project_id`、`ownership_status`、`ownership_evidence` 與 DB 比對，完全相同就不寫入、不遞增 `index_generation`。
 
 ### 3.8 錯誤分類
 
@@ -1090,6 +1091,8 @@ eval/
 
 ## 11. 修訂紀錄
 
+- v3.6（2026-10-08）：依真實資料量測結果修正（使用者決定）。
+  - 3.7：ownership resolver 指紋的拓撲部分，從「整個 slug index」縮小為「該文件自己的 `claude_slug` 對應的 slug」。每列納入 canonical 目錄字串；pre-read slug 與 `parse()` 的 hint 共用同一個 adapter 方法，每個 adapter 都要明確實作（codex-reviewer msg 993）。v3.5 的做法在真實資料上，每次執行都要對約 20,000 個目錄執行 git（約 505 秒）；這只涉及被引用的 slug，正確性不變。
 - v3.5（2026-10-05）：依 Plan 2a Part A 複審意見修正（codex-reviewer，mailroom msg 938）。
   - 3.7：ownership resolver 指紋納入 slug index 拓撲；新增第 7 項「來源信任輸入」（root 的 `canonical` 設定）。
   - 3.7：明定 `path` hint 不納入 fingerprint，改以「宣告產生 path hint 的 kind 每次 reconcile 重新 ingest、結果相同不寫」的重算 gate 處理（msg 940）；比對前套用與 writer 共用的寫入前正規化；修正第 5 項只影響 `claude_slug` hint 的敘述（msg 942）。
