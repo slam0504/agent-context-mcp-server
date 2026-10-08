@@ -27,6 +27,15 @@ class StoredDocInfo:
     ownership_evidence: str | None
 
 
+@dataclass(frozen=True)
+class StoredErrorInfo:
+    """The comparable columns of an ingest_errors row (the time columns are not state)."""
+    canonical_path: str | None
+    error_kind: str
+    message: str
+    ingest_fingerprint: str
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -171,6 +180,20 @@ def apply_document(conn: sqlite3.Connection, doc: IngestedDocument, *, source_ki
         )
 
 
+def _failed_row(failed: FailedDocument, normalizer: PathNormalizer) -> StoredErrorInfo:
+    return StoredErrorInfo(
+        canonical_path=str(failed.file.canonical_path), error_kind=failed.error.error_kind,
+        message=normalizer.normalize(failed.error.message), ingest_fingerprint=failed.ingest_fingerprint,
+    )
+
+
+def failed_document_unchanged(stored: StoredErrorInfo | None, failed: FailedDocument, normalizer: PathNormalizer) -> bool:
+    """True when apply_failed_document() would rewrite the stored row to exactly what it
+    already holds. It builds the row through the same code path as the write, so the
+    comparison cannot drift from what is stored."""
+    return stored is not None and stored == _failed_row(failed, normalizer)
+
+
 def apply_failed_document(conn: sqlite3.Connection, failed: FailedDocument, *, normalizer: PathNormalizer) -> None:
     """Removes any prior documents/chunks/policy_adjustments/derived_signals row for this
     document_id, then upserts ingest_errors -- preserving first_seen across repeated
@@ -184,7 +207,7 @@ def apply_failed_document(conn: sqlite3.Connection, failed: FailedDocument, *, n
     """
     f = failed.file
     now = _now_iso()
-    message = normalizer.normalize(failed.error.message)
+    row = _failed_row(failed, normalizer)
 
     conn.execute("DELETE FROM documents WHERE source_root_id = ? AND relative_path = ?", (f.source_root_id, f.relative_path))
     _delete_document_dependents(conn, f.source_root_id, f.relative_path)
@@ -200,7 +223,7 @@ def apply_failed_document(conn: sqlite3.Connection, failed: FailedDocument, *, n
             ingest_fingerprint = excluded.ingest_fingerprint,
             last_seen = excluded.last_seen
         """,
-        (f.source_root_id, f.relative_path, str(f.canonical_path), failed.error.error_kind, message, failed.ingest_fingerprint, now, now),
+        (f.source_root_id, f.relative_path, row.canonical_path, row.error_kind, row.message, row.ingest_fingerprint, now, now),
     )
 
 
@@ -277,6 +300,19 @@ def stored_documents(conn: sqlite3.Connection, source_root_id: str) -> dict[str,
             project_id=project_id, ownership_status=ownership_status, ownership_evidence=ownership_evidence,
         )
         for relative_path, size, mtime_ns, content_hash, ingest_fingerprint, project_id, ownership_status, ownership_evidence in rows
+    }
+
+
+def stored_errors(conn: sqlite3.Connection, source_root_id: str) -> dict[str, StoredErrorInfo]:
+    """Paths whose last ingest failed. They have no documents row, yet they are still index
+    state: it has to go when the file does, and stays untouched while the failure repeats."""
+    rows = conn.execute(
+        "SELECT relative_path, canonical_path, error_kind, message, ingest_fingerprint FROM ingest_errors WHERE source_root_id = ?",
+        (source_root_id,),
+    ).fetchall()
+    return {
+        relative_path: StoredErrorInfo(canonical_path=canonical_path, error_kind=error_kind, message=message, ingest_fingerprint=ingest_fingerprint)
+        for relative_path, canonical_path, error_kind, message, ingest_fingerprint in rows
     }
 
 

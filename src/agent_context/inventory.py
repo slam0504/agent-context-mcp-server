@@ -5,7 +5,7 @@ import dataclasses
 import datetime
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,7 +16,16 @@ from agent_context.config.models import AppConfig, StatusMapping
 from agent_context.metadata.enums import Lifecycle, classify_enum_value
 from agent_context.metadata.frontmatter import QualityIssue
 from agent_context.ownership.slug import SlugIndexError
-from agent_context.pipeline import FailedDocument, PlannedRun, SourcePlan, enumerate_source, ingest_snapshot, plan_run
+from agent_context.pipeline import (
+    DuplicateSourceRootIdError,
+    FailedDocument,
+    PlannedRun,
+    SourcePlan,
+    check_unique_source_root_ids,
+    enumerate_source,
+    ingest_snapshot,
+    plan_run,
+)
 
 _TRACKED_FIELDS = ("name", "description", "type", "metadata.type", "status", "confidence", "verified_on", "supersedes", "lifecycle")
 _EXPECTED_TYPES: dict[str, type | tuple[type, ...]] = {"verified_on": (str, datetime.date)}
@@ -38,18 +47,6 @@ class FieldCounts:
     files_with_text_occurrence: int
     files_with_invalid_frontmatter_field: int
     occurrence_count: int
-
-
-class DuplicateSourceRootIdError(RuntimeError):
-    """Raised by run_inventory() when two report rows share one source_root_id (wave 4 W1
-    defense in depth). The id families are disjoint by construction (see
-    discovery.repo_source_root_id()), so this firing means an internal invariant broke;
-    the inventory fails loudly instead of returning a report whose rows -- and every
-    (source_root_id, relative_path) document identity derived from them -- are ambiguous."""
-
-    def __init__(self, duplicate_ids: list[str]) -> None:
-        self.duplicate_ids = duplicate_ids
-        super().__init__(f"duplicate source_root_id(s) in inventory report: {duplicate_ids}")
 
 
 @dataclass(frozen=True)
@@ -274,17 +271,6 @@ def _accumulate_inventory(run: PlannedRun, plan: SourcePlan, config: AppConfig) 
     )
 
 
-def _check_unique_source_root_ids(sources: Iterable[SourceInventory]) -> None:
-    seen: set[str] = set()
-    duplicates: set[str] = set()
-    for source in sources:
-        if source.source_root_id in seen:
-            duplicates.add(source.source_root_id)
-        seen.add(source.source_root_id)
-    if duplicates:
-        raise DuplicateSourceRootIdError(sorted(duplicates))
-
-
 def run_inventory(config: AppConfig) -> InventoryReport:
     """Orchestration per spec 2.8. Planning and per-document ingestion are fully shared
     with the rest of the pipeline via pipeline.plan_run()/enumerate_source()/
@@ -305,7 +291,7 @@ def run_inventory(config: AppConfig) -> InventoryReport:
     generated_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
     run = plan_run(config)
     sources = [_accumulate_inventory(run, plan, config) for plan in run.sources]
-    _check_unique_source_root_ids(sources)
+    check_unique_source_root_ids(s.source_root_id for s in sources)
     return InventoryReport(
         generated_at=generated_at, sources=tuple(sources), repos=run.repos,
         slug_index_errors=run.slug_index_errors,

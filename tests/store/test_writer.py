@@ -1,3 +1,4 @@
+import dataclasses
 import sqlite3
 
 import pytest
@@ -93,6 +94,58 @@ def test_apply_failed_document_writes_ingest_error_and_preserves_first_seen(tmp_
     assert second_seen_row[0] == first_seen
     assert conn.execute("SELECT COUNT(*) FROM documents WHERE relative_path = 'bad.md'").fetchone()[0] == 0
     conn.close()
+
+
+def _stored_failure(tmp_path, write_bytes_file, message=None):
+    write_bytes_file(tmp_path / "approved" / "bad.md", b"\xff\xfe not utf-8")
+    config = _approved_config(tmp_path)
+    run = plan_run(config)
+    plan = run.sources[0]
+    conn = _fresh_db(tmp_path)
+    normalizer = path_normalizer(run, config)
+    failed = ingest_document(run, plan, enumerate_source(plan).files[0], config)
+    assert isinstance(failed, FailedDocument)
+    if message is not None:
+        failed = dataclasses.replace(failed, error=dataclasses.replace(failed.error, message=message))
+    with writer.transaction(conn):
+        writer.apply_failed_document(conn, failed, normalizer=normalizer)
+    return conn, failed, normalizer
+
+
+def test_failed_document_unchanged_compares_against_what_apply_failed_document_stored(tmp_path, write_bytes_file):
+    raw_message = f"cannot read {tmp_path / 'approved' / 'bad.md'}"
+    conn, failed, normalizer = _stored_failure(tmp_path, write_bytes_file, message=raw_message)
+
+    stored = writer.stored_errors(conn, "approved-memory")
+
+    assert set(stored) == {"bad.md"}
+    assert stored["bad.md"].message != raw_message  # the stored form is normalized, so a raw comparison would never match
+    assert writer.failed_document_unchanged(stored["bad.md"], failed, normalizer) is True
+    conn.close()
+
+
+@pytest.mark.parametrize("field", ["error_kind", "message", "ingest_fingerprint", "canonical_path"])
+def test_failed_document_unchanged_is_false_when_any_stored_field_differs(tmp_path, write_bytes_file, field):
+    conn, failed, normalizer = _stored_failure(tmp_path, write_bytes_file)
+    stored = writer.stored_errors(conn, "approved-memory")["bad.md"]
+    conn.close()
+    if field == "error_kind":
+        changed = dataclasses.replace(failed, error=dataclasses.replace(failed.error, error_kind="read_error"))
+    elif field == "message":
+        changed = dataclasses.replace(failed, error=dataclasses.replace(failed.error, message="another message"))
+    elif field == "ingest_fingerprint":
+        changed = dataclasses.replace(failed, ingest_fingerprint="0" * 64)
+    else:
+        changed = dataclasses.replace(failed, file=dataclasses.replace(failed.file, canonical_path=tmp_path / "elsewhere" / "bad.md"))
+
+    assert writer.failed_document_unchanged(stored, changed, normalizer) is False
+
+
+def test_failed_document_unchanged_is_false_without_a_stored_error(tmp_path, write_bytes_file):
+    conn, failed, normalizer = _stored_failure(tmp_path, write_bytes_file)
+    conn.close()
+
+    assert writer.failed_document_unchanged(None, failed, normalizer) is False
 
 
 def test_apply_document_removes_a_prior_ingest_error_for_the_same_document_id(tmp_path, write_bytes_file):
