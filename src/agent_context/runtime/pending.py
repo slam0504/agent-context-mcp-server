@@ -171,10 +171,11 @@ def _parse_marker(raw: bytes, key: str) -> PathMarker | None:
         if not (isinstance(path, str) and isinstance(reason, str) and (tool is None or isinstance(tool, str))):
             return None
         marker = PathMarker(key, Path(path), reason, tool, parse_utc(data["created_at"]))
+        # The file name is the identity; a payload for a different path is not this marker.
+        # marker_key() can raise on a path that is not UTF-8 encodable (a ValueError).
+        if not marker.path.is_absolute() or marker_key(marker.path) != key:
+            return None
     except (ValueError, KeyError, TypeError, RecursionError):
-        return None
-    # The file name is the identity; a payload for a different path is not this marker.
-    if not marker.path.is_absolute() or marker_key(marker.path) != key:
         return None
     return marker
 

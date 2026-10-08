@@ -798,3 +798,30 @@ def test_recover_orphans_syncs_every_touched_directory_when_a_later_rename_fails
     assert len(_names(layout.processing_dir)) == 1 and len(_names(layout.requests_pending_dir)) == 1
     recover_orphans(layout, current_run_id=new_run_id(clock))
     assert sorted(_names(layout.requests_pending_dir)) == sorted(f"{r.request_id}.yaml" for r in requests)
+
+
+_SURROGATE_MARKER = b'{"path": "/w/\\ud800", "reason": "r", "tool": null, "created_at": "2026-10-08T00:00:00+00:00"}'
+
+
+def test_a_marker_whose_path_cannot_be_encoded_is_a_corrupt_marker(layout, clock):
+    key = marker_key(Path("/w/a"))
+    _raw_marker(layout, key, _SURROGATE_MARKER)
+    claimed = _claim(layout, clock)
+    assert [(m.key, m.marker) for m in claimed.markers] == [(key, None)]
+    merged = merge_claimed(claimed, full_sync_eligible=True)
+    assert (merged.operation, merged.scope, merged.reasons) == ("reconcile", "all", ("corrupt_marker",))
+
+
+def test_summary_counts_a_marker_whose_path_cannot_be_encoded_as_corrupt_full_sync_work(layout):
+    _raw_marker(layout, marker_key(Path("/w/a")), _SURROGATE_MARKER)
+    summary = pending_summary(layout)
+    assert (summary.full_sync_work, summary.incremental_work, summary.corrupt) == (1, 0, 1)
+
+
+def test_an_orphaned_marker_whose_path_cannot_be_encoded_is_recovered_and_claimed_as_corrupt(layout, clock):
+    key = marker_key(Path("/w/a"))
+    (layout.processing_dir / f"{new_run_id(clock)}--dirty--{key}.json").write_bytes(_SURROGATE_MARKER)
+    report = recover_orphans(layout, current_run_id=new_run_id(clock))
+    assert report.restored_markers == (layout.dirty_dir / f"{key}.json",)
+    claimed = _claim(layout, clock)
+    assert [(m.key, m.marker) for m in claimed.markers] == [(key, None)]
