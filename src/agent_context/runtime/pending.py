@@ -225,6 +225,9 @@ def create_request(
     layout: StateLayout, *, operation: RequestOperation, scope: RequestScope,
     sources: tuple[str, ...], reasons: tuple[str, ...], clock: Clock,
 ) -> Request:
+    # The Literal annotations are not enforced at runtime, and _parse_request refuses any other value.
+    if operation not in ("reconcile", "rebuild") or scope not in ("all", "sources"):
+        raise ValueError(f"invalid request: operation={operation!r} scope={scope!r}")
     if (scope == "sources") != bool(sources) or (operation == "rebuild" and scope != "all"):
         raise ValueError(f"invalid request: operation={operation!r} scope={scope!r} sources={sources!r}")
     # _parse_request refuses anything else, so publishing it would read back as corrupt.

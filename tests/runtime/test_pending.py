@@ -122,6 +122,17 @@ def test_create_request_rejects_inconsistent_scope(layout, clock, operation, sco
 
 
 @pytest.mark.parametrize(
+    ("operation", "scope"), [("refresh", "all"), ("", "all"), (None, "all"), ("reconcile", "everything"), ("reconcile", None)],
+)
+def test_create_request_rejects_an_operation_or_scope_that_its_own_reader_would_call_corrupt(
+    layout, clock, operation, scope,
+):
+    with pytest.raises(ValueError):
+        _request(layout, clock, operation=operation, scope=scope)
+    assert _names(layout.requests_pending_dir) == []
+
+
+@pytest.mark.parametrize(
     ("sources", "reasons"),
     [(("",), ("r",)), (("a", ""), ("r",)), (("a",), ("",)), ((1,), ("r",)), (("a",), (None,)), (("a",), ("r", b"x"))],
 )
