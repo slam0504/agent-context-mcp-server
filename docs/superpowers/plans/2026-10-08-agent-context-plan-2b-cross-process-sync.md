@@ -135,7 +135,7 @@
 - `unrecognized`（`found is None`：外來 SQLite、截斷或損壞）：immutable 探測即拒絕，DB 目錄的檔案集合、主 DB bytes 與 mtime 完全不變，不得出現 `-wal`／`-shm`。
 - `unrecognized`（`JournalModeError`：可辨識但不是 WAL）：主 DB bytes 與 mtime 不變，不得出現 `-wal`／`-shm` 或其他檔案。
 - `ok`／`older`／`newer`（可辨識為本工具的 WAL DB）：允許 SQLite 管理 `-wal`／`-shm`；主 DB bytes 與 mtime 不變；除了這兩個 sidecar 不得出現其他檔案。
-- 這個契約同樣適用 `observe`、Task 8 fatal DB 的目錄斷言、Task 10 `doctor` 的唯讀斷言；`state_dir` 一律檔案集合、內容與 mtime 完全不變。
+- 這個契約同樣適用 `observe`、Task 8 fatal DB 的目錄斷言、Task 10 `doctor` 的唯讀斷言。`state_dir` 與 DB 的關係：DB 位於 `state_dir` 之外時，整個 `state_dir` 的檔案集合、內容與 mtime 完全不變；DB 位於 `state_dir` 之內時，具名的協定狀態檔（`writer.lock`、`wake.lock`、`wake.token`、`status.json`，以及 `dirty/`、`requests/`、`processing/`、`logs/` 內的檔案）與 DB 主檔的內容和 mtime 不變，唯一允許新增的是該 DB 自己的 `-wal`／`-shm`。
 
 **C20 `manual_index` 依 DB 狀態的行為（r3 審查第 1 項）。** `manual_index` 永遠不合成、不認領、不執行 full sync；只有 `ok` 會同步處理 marker。CLI 先寫 marker，再呼叫 `run_writer(kind="manual_index")`；coordinator 在 lease 內以 `classify_db` 判定（取得 lease 前後 DB 可能改變，以 lease 內的結果為準）：
 
@@ -239,15 +239,15 @@ src/agent_context/
 
 | Task | 新增測試 | runtime 目錄累計 | 全套（含 Plan 2a 的 828 個） |
 |---|---|---|---|
-| 1 | 88（`test_statefiles` 20、`test_status` 66、分層 2） | 88 | 916 |
-| 2 | 71（`test_pending` 68、`test_pending_multiprocess` 2、分層 +1） | 159 | 987 |
-| 3 | 50（`test_observe` 49、分層 +1） | 209 | 1037 |
-| 4 | 29（`test_wake` 25、`test_wake_multiprocess` 3、分層 +1） | 238 | 1066 |
+| 1 | 99（`test_statefiles` 27、`test_status` 70、分層 2） | 99 | 927 |
+| 2 | 84（`test_pending` 81、`test_pending_multiprocess` 2、分層 +1） | 183 | 1011 |
+| 3 | 53（`test_observe` 52、分層 +1） | 236 | 1064 |
+| 4 | 31（`test_wake` 27、`test_wake_multiprocess` 3、分層 +1） | 267 | 1095 |
 
-另以變異檢查確認關鍵斷言有效：對 14 處核心邏輯（部分範圍成功不動 `full_sync`、`is_due` 的未來時間戳、退避飽和、放回 marker 的不覆蓋、`decide` 的損壞檔規則、請求認領資格、heartbeat 絕對距離、`missing`／`older` 下的 marker 歸屬、`status_corrupt` 判定、token 過期的雙向判定、只刪自己的 token、spawn 失敗清理、`link_new` 不覆蓋）各植入一個錯誤，對應的測試檔都會失敗。
+另以變異檢查確認關鍵斷言有效：對 22 處核心邏輯各植入一個錯誤（部分範圍成功不動 `full_sync`、`is_due` 的未來時間戳、放回 marker 的不覆蓋、`decide` 的損壞檔規則、請求認領資格、heartbeat 絕對距離、`missing`／`older` 下的 marker 歸屬、`status_corrupt` 判定、token 過期的雙向判定、只刪自己的 token、spawn 失敗清理、`link_new` 不覆蓋與衝突時的目錄 `fsync`、失敗路徑的目錄 `fsync`、ID 正規表示式只收 ASCII、`require_utc` 拒絕 naive datetime 等），19 處被測試抓到；未被抓到的 3 處是等價變更或只影響效能（`backoff_delay` 的指數上限守衛只影響運算量、`claim` 登記目錄的先後在單一 rename 之內不影響結果、`$` 錨點搭配 `fullmatch` 沒有差別）。
 
 **相對骨架補上的細節（不改變任何契約）**
-- `statefiles.py` 另提供 `format_utc`／`parse_utc`（C17 的嚴格時間戳）、`fsync_dir`、`TMP_PREFIX`；`TrackState.initial()`；`pending.py` 另提供 `new_marker`、`new_run_id`；`request_id`／`run_id` 的格式固定為 `YYYYMMDDTHHMMSSffffffZ-<16 hex>`。
+- `statefiles.py` 另提供 `require_utc`／`format_utc`（寫入端拒絕 naive datetime）、`parse_utc`（讀取端嚴格解析）、`fsync_dir`、`synced_dirs`（批次操作的目錄 `fsync`）、`TMP_PREFIX`；`TrackState.initial()`；`pending.py` 另提供 `new_marker`、`new_run_id`；`request_id`／`run_id` 的格式固定為 `YYYYMMDDTHHMMSSffffffZ-<16 位小寫十六進位>`（即 `[0-9]{8}T[0-9]{12}Z-[0-9a-f]{16}`，只接受 ASCII 數字，比對一律 `fullmatch`）。
 - `pending_summary`、`claim`、`recover_orphans` 讀檔時容忍檔案在列舉後被認領或刪除（視為已消失）；無法讀取的檔案與無法解析的檔案同樣視為損壞。
 - `observe.py` 的私有 `_probe_db` 讓 `classify_db` 與 `observe` 共用同一條唯讀連線（同時取得 `last_clean_generation`）。
 - `due_tracks` 的 `status` 參數在「不存在」與「損壞」時都傳 `None`（由呼叫端把 `StatusCorruptError` 轉成 `None`），兩條 track 皆視為到期。
@@ -256,13 +256,14 @@ src/agent_context/
 1. **協定檔名嚴格化**：`dirty/` 與 `requests/pending/` 中檔名不符 `<64 hex>.json`／`<request_id>.yaml` 的檔案不屬於 pending work，`claim` 與 `pending_summary` 一律忽略（因此也不會讓 observed state 變成 `requested`）。理由：這類檔案無法推導出 key 或 `request_id`，認領後放回時也沒有可用的名稱；若計入 pending，`due_tracks` 與 observed state 會永遠顯示有工作卻沒有任何程序能處理。因此 Task 0 的 E7a 與 E10b 把 v3.6 6.7 第 6 列的「任何檔案」改寫為「符合 6.3 檔名協定的檔案」。
 2. **marker 的 key 與 `path` 不一致視為損壞**（C1 的延伸）：檔名就是身分，內容指向別的路徑時不能當作該路徑的 marker 完成。寫入 Task 0 的 E5。
 3. **`create_request` 對不一致的 `scope`／`sources`／`rebuild` 組合拋 `ValueError`**，而不是靜默正規化，避免呼叫端的 bug 被吞掉。
-4. **`read_status` 的驗證範圍**：`running` 卻沒有 `heartbeat_at`、未知的 `last_result` 字串視為損壞；負數與極大的 `consecutive_failures` 則照常讀入（骨架 C4 要求「有界」，不是「拒絕」），在 `backoff_delay` 與 `record_track_outcome` 內處理（儲存上限 1,000,000）。
+4. **`read_status` 的驗證範圍**：`running` 卻沒有 `heartbeat_at`、未知的 `last_result` 字串視為損壞；負數與極大的 `consecutive_failures` 則照常讀入（骨架 C4 要求「有界」，不是「拒絕」）。`consecutive_failures` 運算有界：被更新且失敗的 track 上限為 1,000,000；未更新的 track 原樣保留（與 C7 一致，部分範圍的 `full_sync` 成功不動該 track 任何欄位）。
 5. **`Observation.status_generation`** 在 `unavailable`、`failed` 等 status 可讀的結果中也會填入（骨架未規定）；`status_corrupt` 時為 `None`。
 6. **Task 0 的 spec 文字以行為而非實作名稱描述**（例如 C21 的認領矩陣用「detached worker」「手動 `reconcile --source`」等欄位，不出現 `RunKind`、`Eligibility`、`allow_rebuild`）；6.2 第 5 步明寫 hook 路徑不輸出 stdout（v3.6 原文為「回報 `deferred`」，與 6.9 的 launcher 不得輸出相衝突，這裡只是對齊 Global Constraints）。
 7. 測試 guard 競爭時，`test_wake.py` 用同程序的第二個 file descriptor 持有 `wake.lock`，`test_wake_multiprocess.py` 才用真實子程序；骨架把「另一程序持有」都放在多程序檔，兩者對 `flock` 的語意相同，單程序版本較快且可決定性地控制釋放時間點。
-
-**審查時值得注意的契約細節（未更改契約，僅提出）**
-- C19 要求「`state_dir` 一律檔案集合、內容與 mtime 完全不變」，但設定允許 `db_path` 與 `state_dir` 在同一個目錄；此時 `ok`／`older`／`newer` 的 DB 會多出 `-wal`／`-shm`。Task 0 的 E10c 以「DB 與 `state_dir` 同目錄時，DB 的 sidecar 依 DB 規則處理」界定；測試把 DB 放在 `state_dir` 之外來斷言狀態檔不變。
+8. **寫入端拒絕 naive datetime**：`format_utc` 與 `new_request_id`／`new_run_id` 對沒有時區的 datetime 一律 `ValueError`，而不是用 `astimezone()` 當成本機時間轉換（在 `TZ=Asia/Taipei` 下 `datetime(2026,1,1)` 會被寫成 `2025-12-31T16:00:00+00:00`）。這是 C17「所有時間戳必須是 UTC-aware」在寫入端的落實；status、marker、request、token 四種寫入者都有 `taipei_tz` 下的測試。
+9. **失敗路徑也 `fsync` 目錄**：骨架只寫「完成後 `fsync` 目錄」。實作改用 `synced_dirs()`：呼叫端動手前登記目錄，成功或失敗都 `fsync`，原本的錯誤優先。涵蓋 `link_new` 的檔名衝突與其他失敗、`atomic_write_bytes` 失敗、`claim`／`apply_dispositions`／`recover_orphans` 的中途失敗；各有以 `fsync_log` 計數目錄的失敗注入測試。
+10. **ID 是 wire protocol**：`request_id`／`run_id` 的正規表示式固定為 `[0-9]{8}T[0-9]{12}Z-[0-9a-f]{16}`（只收 ASCII 數字，比對一律 `fullmatch`），已寫入 Task 0 的 6.3 文字，並有精確格式、大寫／非 ASCII 數字／結尾換行／長度錯誤等被忽略的測試。
+11. **C19 的 `state_dir` 敘述釐清**（審查項目 3）：骨架的 C19 段落與 Task 10 的唯讀斷言改為：DB 位於 `state_dir` 之外時整個 `state_dir` 完全不變；DB 位於 `state_dir` 之內時，具名協定狀態檔與 DB 主檔的內容和 mtime 不變，唯一允許新增的是該 DB 自己的 `-wal`／`-shm`。Task 3 兩個方向都有測試（DB 在內：`test_with_the_database_inside_state_dir_only_that_databases_sidecars_may_appear`、`test_with_an_unrecognized_database_inside_state_dir_nothing_at_all_appears`；DB 在外：`test_observe_changes_nothing_in_the_state_dir`）。
 
 ### Task 0：spec v3.7 與前置文件
 
@@ -411,10 +412,10 @@ DB 不是 `ok` 的四列都不寫 `running` status，也不執行任何同步核
 新文字：
 
 ````markdown
-- 路徑：`state/dirty/<sha256(canonical_abs_path)>.json`。key 是 canonical 絕對路徑字串（UTF-8）的 SHA-256 十六進位值；路徑本身不存在時，依 3.3 的 canonical 規則以最近的既有祖先正規化。同一個路徑只會有一個 marker。
+- 路徑：`state/dirty/<sha256(canonical_abs_path)>.json`。key 是 canonical 絕對路徑字串（UTF-8）的 SHA-256，以 64 位小寫十六進位表示；路徑本身不存在時，依 3.3 的 canonical 規則以最近的既有祖先正規化。同一個路徑只會有一個 marker。
 - Payload（JSON）：`path`（canonical 絕對路徑）、`reason`（例如 `post_tool_use`）、`tool`、`created_at`。檔名中的 key 必須等於 `path` 的 SHA-256；兩者不一致視為損壞（見下方「損壞的 pending 檔案」）。
 - Hook 只做輕量的前置過濾：路徑位於任一 `roots[].path` 或 `scan_roots[].path` 之下才建立 marker，否則不建立。路徑對應哪些 document identity、是否被 exclude，在 writer 持有 lock 後由同步核心判斷。
-- 所有狀態檔（marker、request、status、wake token）都以「同目錄暫存檔 → `fsync` → `rename`（覆蓋）或 `link`（不覆蓋）→ 清理暫存檔 → `fsync` 目錄」寫入，讀者只會看到完整的檔案；列舉時一律忽略 `.tmp-` 開頭的暫存檔。
+- 所有狀態檔（marker、request、status、wake token）都以「同目錄暫存檔 → `fsync` → `rename`（覆蓋）或 `link`（不覆蓋）→ 清理暫存檔 → `fsync` 目錄」寫入，讀者只會看到完整的檔案；列舉時一律忽略 `.tmp-` 開頭的暫存檔。批次操作（認領、放回、套用處置）以及 request 發布遇到檔名衝突時，凡是已經建立、改名或刪除過項目的目錄都會 `fsync`，中途失敗也一樣，並保留原本的錯誤。
 ````
 
 - [ ] **Step 8：編輯 E6a——6.3 request 發布方式（對應 C9）**
@@ -430,7 +431,7 @@ DB 不是 `ok` 的四列都不寫 `running` status，也不執行任何同步核
 新文字：
 
 ````markdown
-- 每個請求是一筆獨立紀錄：`state/requests/pending/<request_id>.yaml`。發布方式為先把完整內容寫入同目錄暫存檔並 `fsync`，再以 `link`（不覆蓋）發布成正式檔名，刪除暫存檔後 `fsync` 目錄；`request_id` 由 UTC 時間與隨機值組成，不會碰撞。多個 launcher 同時建立請求時，各自產生不同檔案，不會互相覆蓋。
+- 每個請求是一筆獨立紀錄：`state/requests/pending/<request_id>.yaml`。發布方式為先把完整內容寫入同目錄暫存檔並 `fsync`，再以 `link`（不覆蓋）發布成正式檔名，刪除暫存檔後 `fsync` 目錄；`request_id` 的格式固定為 `YYYYMMDDTHHMMSSffffffZ-<16 位小寫十六進位>`（UTC 時間，`ffffff` 為微秒，後面接隨機值，不會碰撞），也就是正規表示式 `[0-9]{8}T[0-9]{12}Z-[0-9a-f]{16}`：只接受 ASCII 數字與小寫十六進位，整個檔名必須完全符合。多個 launcher 同時建立請求時，各自產生不同檔案，不會互相覆蓋。
 ````
 
 - [ ] **Step 9：編輯 E6b——6.3 DB 不存在或不相容時的觸發（對應 C5、C11）**
@@ -462,7 +463,7 @@ DB 不是 `ok` 的四列都不寫 `running` status，也不執行任何同步核
 新文字：
 
 ````markdown
-1. Writer 取得 lock 後，先把上一個 run 遺留在 `processing/` 的檔案放回 pending（見第 6 點），再把本次要處理的檔案從 `dirty/`、`requests/pending/` 原子改名到 `processing/` 下才開始讀取與處理：marker 命名為 `<run_id>--dirty--<key>.json`，request 命名為 `<run_id>--request--<request_id>.yaml`。`dirty/` 與 `requests/pending/` 中檔名不符合上述格式的檔案不屬於這個協定，所有程序一律忽略，也不計入 pending work；`processing/` 中檔名無法辨識的檔案例外，依下方「損壞的 pending 檔案」處理。
+1. Writer 取得 lock 後，先把上一個 run 遺留在 `processing/` 的檔案放回 pending（見第 6 點），再把本次要處理的檔案從 `dirty/`、`requests/pending/` 原子改名到 `processing/` 下才開始讀取與處理：marker 命名為 `<run_id>--dirty--<key>.json`，request 命名為 `<run_id>--request--<request_id>.yaml`；`run_id` 與 `request_id` 使用同一個格式（見下方 request 的說明），`key` 為 64 位小寫十六進位。`dirty/` 與 `requests/pending/` 中檔名不完全符合協定格式的檔案（包含大寫、非 ASCII 數字或結尾多出換行的名稱）不屬於這個協定，所有程序一律忽略，也不計入 pending work；`processing/` 中檔名無法辨識的檔案（包含 `run_id` 格式不符的）例外，依下方「損壞的 pending 檔案」處理。
 ````
 
 - [ ] **Step 11：編輯 E7b——6.3 認領與完成：第 4–6 點，以及新增三個小節（對應 C2、C5、C8、C15、C21）**
@@ -667,7 +668,7 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關�
 ````markdown
 **Heartbeat**：writer 在寫入 `running` 後啟動 heartbeat 執行緒，每 5 秒更新一次 `heartbeat_at`，涵蓋 full-sync 與 marker 兩個階段；逾時門檻為 60 秒。這兩個值是常數，不開放設定。程序內對 status 的寫入以 mutex 序列化。正常結束時必須先通知 heartbeat 執行緒停止並等它結束，才寫入最後的 idle status，避免晚到的 heartbeat 把 `idle` 覆寫回 `running`。
 
-**時間戳**：status、marker、request、wake token 中所有時間戳都必須帶有 UTC offset；出現沒有時區的時間戳視為該檔損壞（status 見下表第 2 列，其餘見 6.3 與 6.4）。未來的時間戳只影響到期判定，本身不增加失敗次數。等號邊界一律是「仍有效」：`heartbeat_at` 與現在相差剛好 60 秒（不論過去或未來）仍視為 `running`，超過才是 `stale_worker`。
+**時間戳**：status、marker、request、wake token 中所有時間戳都必須帶有 UTC offset；出現沒有時區的時間戳視為該檔損壞（status 見下表第 2 列，其餘見 6.3 與 6.4）。寫入這些時間戳的程式遇到沒有時區的 datetime 時直接拒絕，不會把它當成本機時間轉換。未來的時間戳只影響到期判定，本身不增加失敗次數。等號邊界一律是「仍有效」：`heartbeat_at` 與現在相差剛好 60 秒（不論過去或未來）仍視為 `running`，超過才是 `stale_worker`。
 ````
 
 - [ ] **Step 18：編輯 E10b——6.7 observed state 判定順序（對應 C7、C5）**
@@ -727,7 +728,7 @@ Reader（hook、MCP、search CLI）只能讀 status、request 與 marker，**不
 - `unrecognized`（可辨識為本工具，但不是 WAL）：主檔內容與 mtime 不變，不出現 `-wal`、`-shm` 或其他檔案。
 - `ok`、`older`、`newer`（可辨識為本工具的 WAL DB）：允許 SQLite 管理 `-wal`、`-shm`；主檔內容與 mtime 不變，除這兩個檔案外不出現其他檔案。
 
-`state_dir` 內的狀態檔（`writer.lock`、`wake.lock`、`wake.token`、`status.json`、`dirty/`、`requests/`、`processing/`、`logs/`）在 reader 執行前後，檔案集合、內容與 mtime 完全不變；DB 與 `state_dir` 位於同一個目錄時，DB 的 `-wal`、`-shm` 依上列規則處理。
+DB 位於 `state_dir` 之外時，整個 `state_dir` 的檔案集合、內容與 mtime 在 reader 執行前後完全不變。DB 位於 `state_dir` 之內時，具名的協定狀態檔（`writer.lock`、`wake.lock`、`wake.token`、`status.json`，以及 `dirty/`、`requests/`、`processing/`、`logs/` 內的檔案）與 DB 主檔的內容和 mtime 不變，唯一允許新增的是該 DB 自己的 `-wal`、`-shm`。
 ````
 
 - [ ] **Step 20：編輯 E11——6.8 退避（對應 C4、C10、C17、C5）**
@@ -749,7 +750,7 @@ Reader（hook、MCP、search CLI）只能讀 status、request 與 marker，**不
 新文字：
 
 ````markdown
-- `base_delay` 為 30 秒、`max_delay` 為 1800 秒，兩者是常數，不開放設定。計算以飽和方式進行：連續失敗次數大到讓延遲必然達到上限時直接回傳上限，不計算任意大的次方；次數小於或等於 0 時延遲為 0。`status.json` 中損壞的極大或負數整數因此不會造成溢位。
+- `base_delay` 為 30 秒、`max_delay` 為 1800 秒，兩者是常數，不開放設定。計算以飽和方式進行：連續失敗次數大到讓延遲必然達到上限時直接回傳上限，不計算任意大的次方；次數小於或等於 0 時延遲為 0。`status.json` 中損壞的極大或負數整數因此不會造成溢位。連續失敗次數的運算有界；被更新且失敗的 track，記錄的次數上限為 1,000,000；沒有被更新的 track 原樣保留（6.6）。
 - 失敗的 worker 寫入該 track 的 `next_retry_after` 後直接結束，不自行重啟。
 - 依 pending work 的種類套用退避：request 套用 `full_sync` 的期限，dirty marker 套用 `incremental` 的期限；DB 為 `missing` 或 `older` 時，marker 也套用 `full_sync` 的期限（6.3）。
 - 所有自動啟動的 worker（6.4 的喚醒、SessionStart、`UserPromptSubmit`、writer 釋放後與 worker 逾時後的重新檢查）都受退避限制；只要有任一種 pending work 的期限已過就可以啟動，worker 只處理期限已過的那幾種工作，其餘保留。DB 為 fatal（6.3）時一律不啟動。
@@ -809,10 +810,10 @@ Reader（hook、MCP、search CLI）只能讀 status、request 與 marker，**不
 ````markdown
 - v3.7（2026-10-08）：依 Plan 2b 跨程序同步協定的審查裁決修正（codex-reviewer，mailroom msg 1001、1004、1006、1008、1010；骨架於 msg 1012 通過審查）與使用者 2026-10-08 的決定。
   - 6.2：PostToolUse、SessionStart、`UserPromptSubmit` 的 launcher 只寫 marker 或 request，並依 DB 狀態與退避喚醒 worker，不取得 writer lock、不同步執行同步核心（使用者決定）；只有 DB 為 `missing`、`older` 時建立 request，`newer`、`unrecognized` 不建 request 也不喚醒；新增手動 `index --paths` 依 DB 狀態的行為表。
-  - 6.3：marker 改以 canonical 路徑為 key；request 以 `link` 不覆蓋發布；新增損壞的 pending 檔案處理、DB 狀態分類與「只剩 marker 時合成 full-sync 工作」、track 歸屬與到期判定、認領矩陣；處置延後到最後的 status 寫入成功之後。
+  - 6.3：marker 改以 canonical 路徑為 key；request 以 `link` 不覆蓋發布；新增損壞的 pending 檔案處理、DB 狀態分類與「只剩 marker 時合成 full-sync 工作」、track 歸屬與到期判定、認領矩陣；處置延後到最後的 status 寫入成功之後；固定 `request_id`／`run_id` 的檔名格式；批次操作中途失敗時仍 `fsync` 已動過的目錄。
   - 6.4：釋放 lock 後的重新檢查改用到期判定，fatal DB 不喚醒；新增 worker 等待逾時後的交接與重新檢查。
   - 6.6：marker 的完成條件由同步核心逐路徑回報；部分範圍的成功執行不改動 `full_sync`；新增取得 lock 後 `deferred` 的記帳、status 寫入失敗的處理、合併 outcome 表（新增 `backoff`、`state_write_failed` 兩個回報用 `reason_code`）、DB 無法使用時的記帳。
-  - 6.7：新增 heartbeat 的間隔、逾時門檻與停止順序；observed state 判定順序新增 `status_corrupt`，第 5、6 列涵蓋 `partial`；新增 UTC offset 要求與等號邊界；新增唯讀探測的檔案副作用契約。
+  - 6.7：新增 heartbeat 的間隔、逾時門檻與停止順序；observed state 判定順序新增 `status_corrupt`，第 5、6 列涵蓋 `partial`；新增 UTC offset 要求（寫入端拒絕沒有時區的時間戳）與等號邊界；新增唯讀探測的檔案副作用契約。
   - 6.8：退避參數固定為常數並以飽和方式計算；手動 `--ignore-backoff` 同時略過兩條 track；新增時鐘不一致的處理。
   - 6.1：`reconcile`、`rebuild` 在退避期間回報 `deferred`／`backoff`；新增 `doctor` 的 exit code。
   - 6.9：DB 為 fatal 時仍建立 request，但不啟動 worker。
@@ -876,19 +877,21 @@ git commit -m "Specify the cross-process sync protocol in spec v3.7" -m "Launche
 
 **Interfaces:**
 - Produces:
-  - `Clock`（`now() -> datetime`，UTC aware）、`SYSTEM_CLOCK`；`format_utc`／`parse_utc`（嚴格的 UTC-aware 時間戳讀寫，naive 或超出範圍一律 `ValueError`，C17）。
+  - `Clock`（`now() -> datetime`，UTC aware）、`SYSTEM_CLOCK`；`require_utc`／`format_utc`（寫入端：遇到 naive datetime 一律 `ValueError`，不會當成本機時間轉換，C17）與 `parse_utc`（讀取端：naive 或超出範圍一律 `ValueError`）。
   - `StateLayout(root)`：`writer_lock`、`wake_lock`、`wake_token`、`status`、`dirty_dir`、`requests_pending_dir`、`processing_dir`、`logs_dir`；`StateLayout.for_config(config)`（`writer_lock` 與 Plan 2a `sync._writer_lock_path` 相同，由測試固定）；`ensure_dirs()`（只有 launcher 與 writer 呼叫）。
-  - `atomic_write_bytes`、`atomic_write_json`（覆蓋）、`link_new`（不覆蓋，已存在回 `False`）、`fsync_dir`、`list_entries`（排序、忽略 `.tmp-*`、目錄不存在回空）。
+  - `atomic_write_bytes`、`atomic_write_json`（覆蓋）、`link_new`（不覆蓋，已存在回 `False`）、`fsync_dir`、`synced_dirs`（批次操作的目錄 `fsync`，見下）、`list_entries`（排序、忽略 `.tmp-*`、目錄不存在回空）。
   - `TrackName`、`TrackOutcome`、`TrackState`（含 `TrackState.initial()`）、`StatusFile`（含 `StatusFile.initial()`）、`StatusCorruptError`、`read_status`、`write_status`。
   - 常數 `BASE_DELAY_SECONDS = 30`、`MAX_DELAY_SECONDS = 1800`、`HEARTBEAT_INTERVAL_SECONDS = 5`、`HEARTBEAT_STALE_SECONDS = 60`；`backoff_delay(n)`（飽和）、`is_due(track, now)`、`record_track_outcome(track, name, outcome, *, now)`。
 - 設計要點：
   - `status.py` 不 import `store.sync`；`TrackOutcome` 是 runtime 自己的快照，由 Part B 的 coordinator 轉換。
-  - 部分範圍的 `full_sync` 成功原樣回傳同一個 `TrackState` 物件（測試以 `is` 斷言）；`consecutive_failures` 儲存值上限 1,000,000，讀入時接受任何整數（含負數與極大值），因此損壞檔不會造成溢位或 crash。
+  - 部分範圍的 `full_sync` 成功原樣回傳同一個 `TrackState` 物件（測試以 `is` 斷言）；`consecutive_failures` 運算有界：被更新且失敗的 track 上限為 1,000,000，未更新的 track 原樣保留（C7）；讀入時接受任何整數（含負數與極大值），因此損壞檔不會造成溢位或 crash。
+  - 時間戳：寫入端 `format_utc`／`require_utc` 拒絕 naive datetime（`astimezone()` 會把它當成本機時間，在 `TZ=Asia/Taipei` 下 `datetime(2026,1,1)` 會變成 `2025-12-31T16:00:00+00:00`）。測試用 `taipei_tz` fixture 把本機時區設成 Asia/Taipei，涵蓋 status、marker、request、token 四種寫入者。
+  - 目錄 `fsync`：`synced_dirs()` 讓呼叫端在動手之前先登記會被改動的目錄，離開時（成功或失敗都一樣）逐一 `fsync`；失敗時原本的錯誤優先，`fsync` 自己的錯誤不會蓋掉它。`atomic_write_bytes`、`link_new`（包含檔名衝突回 `False` 的路徑）都走這個機制。測試的 `fsync_log` fixture 記錄每次 `statefiles.fsync_dir` 的目錄，供失敗路徑的計數斷言。
   - `read_status` 對 `running` 卻沒有 `heartbeat_at`、未知的 `last_result`、naive 時間戳一律視為損壞。
 
 - [ ] **Step 1：寫測試與 fixtures**
 
-建立 `tests/runtime/conftest.py`（本 Task 只放通用 fixture；Task 3 再加 `make_db`）：
+建立 `tests/runtime/conftest.py`（本 Task 只放通用 fixture，包含 `taipei_tz` 與 `fsync_log`；Task 3 再加 `make_db`）：
 
 ```python
 """Shared fixtures for the runtime package tests. Everything lives under tmp_path; nothing
@@ -897,6 +900,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -904,6 +908,7 @@ from pathlib import Path
 import pytest
 
 from agent_context.config.models import AppConfig, LocalConfig, Overrides, WakeSettings
+from agent_context.runtime import statefiles
 from agent_context.runtime.statefiles import StateLayout
 
 T0 = datetime(2026, 10, 8, 0, 0, 0, tzinfo=timezone.utc)
@@ -921,6 +926,35 @@ class FakeClock:
 
     def set(self, value: datetime) -> None:
         self._now = value
+
+
+@pytest.fixture
+def taipei_tz():
+    """Run with the machine-local zone set to Asia/Taipei (UTC+8), so a naive datetime that
+    is wrongly read as local time shifts by 8 hours instead of silently matching UTC."""
+    patch = pytest.MonkeyPatch()
+    patch.setenv("TZ", "Asia/Taipei")
+    time.tzset()
+    try:
+        yield
+    finally:
+        patch.undo()
+        time.tzset()
+
+
+@pytest.fixture
+def fsync_log(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """Every directory passed to statefiles.fsync_dir, in order. The runtime package fsyncs
+    directories only through that function."""
+    log: list[Path] = []
+    real = statefiles.fsync_dir
+
+    def recording(directory: Path) -> None:
+        log.append(Path(directory))
+        real(directory)
+
+    monkeypatch.setattr(statefiles, "fsync_dir", recording)
+    return log
 
 
 @pytest.fixture
@@ -982,7 +1016,8 @@ def dir_snapshot() -> Callable[[Path], dict[str, tuple[str, int] | None]]:
 ```python
 import os
 import stat
-from datetime import datetime, timedelta, timezone
+from collections import Counter
+from datetime import datetime, timedelta, timezone, tzinfo
 
 import pytest
 
@@ -996,6 +1031,8 @@ from agent_context.runtime.statefiles import (
     link_new,
     list_entries,
     parse_utc,
+    require_utc,
+    synced_dirs,
 )
 from agent_context.store import sync
 
@@ -1042,7 +1079,7 @@ def test_atomic_write_bytes_creates_then_replaces_without_leftovers(tmp_path):
     assert [p.name for p in tmp_path.iterdir()] == ["file.bin"]
 
 
-def test_atomic_write_bytes_failure_keeps_the_old_file_and_removes_the_temp_file(tmp_path, monkeypatch):
+def test_atomic_write_bytes_failure_keeps_the_old_file_and_removes_the_temp_file(tmp_path, monkeypatch, fsync_log):
     target = tmp_path / "file.bin"
     atomic_write_bytes(target, b"old")
 
@@ -1055,6 +1092,7 @@ def test_atomic_write_bytes_failure_keeps_the_old_file_and_removes_the_temp_file
     monkeypatch.undo()
     assert target.read_bytes() == b"old"
     assert [p.name for p in tmp_path.iterdir()] == ["file.bin"]
+    assert fsync_log[-1:] == [tmp_path]
 
 
 def test_atomic_write_json_round_trips_unicode(tmp_path):
@@ -1085,21 +1123,49 @@ def test_link_new_publishes_once_and_never_overwrites(tmp_path):
     assert [p.name for p in tmp_path.iterdir()] == ["request.yaml"]
 
 
-def test_link_new_syncs_the_directory_only_when_it_published(tmp_path, monkeypatch):
-    synced_directory_flags = []
-    real_fsync = os.fsync
-
-    def recording_fsync(fd):
-        synced_directory_flags.append(stat.S_ISDIR(os.fstat(fd).st_mode))
-        real_fsync(fd)
-
+def test_link_new_syncs_the_directory_whether_or_not_it_published(tmp_path, fsync_log):
     target = tmp_path / "request.yaml"
-    monkeypatch.setattr(statefiles.os, "fsync", recording_fsync)
     assert link_new(target, b"first") is True
-    assert synced_directory_flags == [False, True]
-    synced_directory_flags.clear()
+    assert fsync_log == [tmp_path]
+    fsync_log.clear()
     assert link_new(target, b"second") is False
-    assert synced_directory_flags == [False]
+    assert fsync_log == [tmp_path]
+    assert target.read_bytes() == b"first"
+    assert [p.name for p in tmp_path.iterdir()] == ["request.yaml"]
+
+
+def test_link_new_syncs_the_directory_when_linking_fails_for_another_reason(tmp_path, fsync_log, monkeypatch):
+    def broken_link(src, dst):
+        raise PermissionError("no links here")
+
+    monkeypatch.setattr(statefiles.os, "link", broken_link)
+    with pytest.raises(PermissionError, match="no links here"):
+        link_new(tmp_path / "request.yaml", b"data")
+    monkeypatch.undo()
+    assert fsync_log == [tmp_path]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_failing_directory_sync_never_hides_the_original_error(tmp_path, monkeypatch):
+    def broken_link(src, dst):
+        raise PermissionError("no links here")
+
+    def broken_fsync_dir(directory):
+        raise OSError("fsync failed")
+
+    monkeypatch.setattr(statefiles.os, "link", broken_link)
+    monkeypatch.setattr(statefiles, "fsync_dir", broken_fsync_dir)
+    with pytest.raises(PermissionError, match="no links here"):
+        link_new(tmp_path / "request.yaml", b"data")
+
+
+def test_a_failing_directory_sync_is_reported_when_nothing_else_failed(tmp_path, monkeypatch):
+    def broken_fsync_dir(directory):
+        raise OSError("fsync failed")
+
+    monkeypatch.setattr(statefiles, "fsync_dir", broken_fsync_dir)
+    with pytest.raises(OSError, match="fsync failed"):
+        atomic_write_bytes(tmp_path / "file.bin", b"data")
 
 
 def test_list_entries_sorts_and_ignores_temp_files(tmp_path):
@@ -1129,6 +1195,49 @@ def test_format_utc_round_trips_through_parse_utc():
 def test_system_clock_is_utc_aware():
     now = SYSTEM_CLOCK.now()
     assert now.utcoffset() == timedelta(0)
+
+
+def test_synced_dirs_counts_each_directory_exactly_once(tmp_path, fsync_log):
+    first, second = tmp_path / "a", tmp_path / "b"
+    first.mkdir()
+    second.mkdir()
+    with synced_dirs() as touched:
+        touched.update((first, second, first))
+    assert Counter(fsync_log) == Counter({first: 1, second: 1})
+    fsync_log.clear()
+    with pytest.raises(RuntimeError):
+        with synced_dirs() as touched:
+            touched.update((first, second))
+            raise RuntimeError("mid-batch")
+    assert Counter(fsync_log) == Counter({first: 1, second: 1})
+
+
+def test_format_utc_refuses_a_naive_datetime_instead_of_reading_it_as_local_time():
+    with pytest.raises(ValueError):
+        format_utc(datetime(2026, 1, 1))
+
+
+def test_format_utc_refuses_a_tzinfo_that_reports_no_offset():
+    class NoOffset(tzinfo):
+        def utcoffset(self, dt):
+            return None
+
+        def dst(self, dt):
+            return None
+
+    with pytest.raises(ValueError):
+        format_utc(datetime(2026, 1, 1, tzinfo=NoOffset()))
+
+
+def test_utc_handling_does_not_depend_on_the_machine_local_zone(taipei_tz):
+    naive = datetime(2026, 1, 1)
+    assert naive.astimezone(timezone.utc) == datetime(2025, 12, 31, 16, tzinfo=timezone.utc)
+    with pytest.raises(ValueError):
+        format_utc(naive)
+    with pytest.raises(ValueError):
+        require_utc(naive)
+    assert format_utc(datetime(2026, 1, 1, tzinfo=timezone.utc)) == "2026-01-01T00:00:00+00:00"
+    assert format_utc(datetime(2026, 1, 1, 8, tzinfo=timezone(timedelta(hours=8)))) == "2026-01-01T00:00:00+00:00"
 ```
 
 建立 `tests/runtime/test_status.py`：
@@ -1399,6 +1508,28 @@ def test_extreme_integers_are_readable_and_stay_bounded(layout):
     assert status.full_sync.consecutive_failures == 10**30
     assert backoff_delay(status.full_sync.consecutive_failures) == timedelta(seconds=MAX_DELAY_SECONDS)
     assert backoff_delay(status.incremental.consecutive_failures) == timedelta(0)
+
+
+@pytest.mark.parametrize("field", ["started_at", "heartbeat_at"])
+def test_write_status_refuses_a_naive_timestamp_even_when_the_local_zone_is_not_utc(layout, taipei_tz, field):
+    status = dataclasses.replace(StatusFile.initial(), **{field: datetime(2026, 10, 8)})
+    with pytest.raises(ValueError):
+        write_status(layout, status)
+    assert not layout.status.exists()
+
+
+def test_write_status_refuses_a_naive_retry_deadline_in_a_track(layout, taipei_tz):
+    track = TrackState("failed", 1, datetime(2026, 10, 8), None, None, ())
+    with pytest.raises(ValueError):
+        write_status(layout, dataclasses.replace(StatusFile.initial(), full_sync=track))
+    assert not layout.status.exists()
+
+
+def test_aware_timestamps_round_trip_unchanged_under_a_non_utc_local_zone(layout, taipei_tz):
+    status = dataclasses.replace(StatusFile.initial(), started_at=NOW, heartbeat_at=NOW, state="running")
+    write_status(layout, status)
+    assert '"started_at": "2026-10-08T12:00:00+00:00"' in layout.status.read_text(encoding="utf-8")
+    assert read_status(layout) == status
 ```
 
 建立 `tests/runtime/test_runtime_import_layering.py`（每個模組在獨立的子程序 import，違規時直接指出是哪個模組；後續 Task 擴充 `LAYERED_MODULES`）：
@@ -1451,8 +1582,8 @@ PYTHONPATH=src .venv/bin/pytest tests/runtime -q -W error
 
 ```text
 ImportError while loading conftest '/private/tmp/plan2b-parta-verify/tests/runtime/conftest.py'.
-tests/runtime/conftest.py:14: in <module>
-    from agent_context.runtime.statefiles import StateLayout
+tests/runtime/conftest.py:15: in <module>
+    from agent_context.runtime import statefiles
 E   ModuleNotFoundError: No module named 'agent_context.runtime'
 ```
 
@@ -1480,6 +1611,8 @@ from __future__ import annotations
 import json
 import os
 import secrets
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1503,8 +1636,16 @@ class _SystemClock:
 SYSTEM_CLOCK: Clock = _SystemClock()
 
 
+def require_utc(value: datetime) -> datetime:
+    """Normalize an aware datetime to UTC. A naive one is refused: astimezone() would read it
+    as machine-local time and silently shift every timestamp we persist."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"naive datetime {value!r} cannot be written to a state file")
+    return value.astimezone(timezone.utc)
+
+
 def format_utc(value: datetime) -> str:
-    return value.astimezone(timezone.utc).isoformat()
+    return require_utc(value).isoformat()
 
 
 def parse_utc(value: object) -> datetime:
@@ -1575,6 +1716,32 @@ def fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
+@contextmanager
+def synced_dirs() -> Iterator[set[Path]]:
+    """Batch of directory mutations: callers add every directory BEFORE touching it, and all
+    of them are fsynced on exit, failure included, so entries already created, renamed or
+    removed before a mid-batch error are durable. The original error always wins over an
+    fsync error raised while unwinding."""
+    touched: set[Path] = set()
+    try:
+        yield touched
+    except BaseException:
+        for directory in sorted(touched):
+            try:
+                fsync_dir(directory)
+            except OSError:
+                pass
+        raise
+    first_error: OSError | None = None
+    for directory in sorted(touched):
+        try:
+            fsync_dir(directory)
+        except OSError as exc:
+            first_error = first_error or exc
+    if first_error is not None:
+        raise first_error
+
+
 def _write_temp(path: Path, data: bytes) -> Path:
     temp = path.with_name(f"{TMP_PREFIX}{path.name}-{secrets.token_hex(8)}")
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1593,13 +1760,14 @@ def _write_temp(path: Path, data: bytes) -> Path:
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
-    temp = _write_temp(path, data)
-    try:
-        os.replace(temp, path)
-    except BaseException:
-        temp.unlink(missing_ok=True)
-        raise
-    fsync_dir(path.parent)
+    with synced_dirs() as touched:
+        touched.add(path.parent)
+        temp = _write_temp(path, data)
+        try:
+            os.replace(temp, path)
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
 
 
 def atomic_write_json(path: Path, obj: object) -> None:
@@ -1608,15 +1776,17 @@ def atomic_write_json(path: Path, obj: object) -> None:
 
 def link_new(path: Path, data: bytes) -> bool:
     """Publish `data` at `path` only if nothing is there yet. Returns False, leaving the
-    existing file untouched, when `path` already exists."""
-    temp = _write_temp(path, data)
-    try:
-        os.link(temp, path)
-    except FileExistsError:
-        return False
-    finally:
-        temp.unlink(missing_ok=True)
-    fsync_dir(path.parent)
+    existing file untouched, when `path` already exists. The directory is synced either way:
+    the temporary entry was created and removed in it."""
+    with synced_dirs() as touched:
+        touched.add(path.parent)
+        temp = _write_temp(path, data)
+        try:
+            os.link(temp, path)
+        except FileExistsError:
+            return False
+        finally:
+            temp.unlink(missing_ok=True)
     return True
 
 
@@ -1639,7 +1809,7 @@ PYTHONPATH=src .venv/bin/pytest tests/runtime/test_statefiles.py tests/runtime/t
 ```text
 =========================== short test summary info ============================
 FAILED tests/runtime/test_runtime_import_layering.py::test_module_does_not_load_the_sync_core[agent_context.runtime.status]
-1 failed, 21 passed in 0.76s
+1 failed, 28 passed in 0.89s
 ```
 
 - [ ] **Step 5：實作 `status.py`**
@@ -1868,13 +2038,13 @@ def write_status(layout: StateLayout, status: StatusFile) -> None:
 PYTHONPATH=src .venv/bin/pytest tests/runtime -q -W error
 ```
 
-預期：`88 passed`（`test_statefiles.py` 20、`test_status.py` 66、分層測試 2）。接著全套：
+預期：`99 passed`（`test_statefiles.py` 27、`test_status.py` 70、分層測試 2）。接著全套：
 
 ```bash
 .venv/bin/pytest -q -W error
 PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
 ```
-預期：兩個環境都是 `916 passed`（Plan 2a 結束時的 828 個加上本 Task 累計的新測試），沒有 failed、error 或 warning。
+預期：兩個環境都是 `927 passed`（Plan 2a 結束時的 828 個加上本 Task 累計的新測試），沒有 failed、error 或 warning。
 
 （3.13 的 venv 沒有安裝 `agent_context`，所以用 `PYTHONPATH=src`；3.14 的 `.venv` 是指向本 repo 的 editable install，不需要。）
 
@@ -1897,9 +2067,10 @@ git commit -m "Add runtime state-file primitives, status.json and backoff" -m "A
 - Consumes: Task 1 的 `StateLayout`、`atomic_write_json`、`link_new`、`list_entries`、`fsync_dir`、`parse_utc`、`format_utc`、`Clock`。
 - Produces（與骨架相同，另補下列公開細節）：
   - `marker_key`、`PathMarker`、`new_marker(canonical_path, *, reason, tool, clock)`（算出 key 的建構輔助）、`write_marker`（key 與 path 不符或路徑非絕對 → `ValueError`）。
-  - `Request`、`create_request`（`rebuild` 必須 `scope: all`、`scope` 與 `sources` 必須一致，否則 `ValueError`）、`new_request_id(clock)`、`new_run_id(clock)`（兩者格式 `YYYYMMDDTHHMMSSffffffZ-<16 hex>`，不含連續的 `-`，所以 `--` 可作為 processing 檔名的分隔）。
+  - `Request`、`create_request`（`rebuild` 必須 `scope: all`、`scope` 與 `sources` 必須一致，否則 `ValueError`）、`new_request_id(clock)`、`new_run_id(clock)`（兩者格式固定為 `YYYYMMDDTHHMMSSffffffZ-<16 位小寫十六進位>`，即 `[0-9]8T[0-9]12Z-[0-9a-f]16`，不含連續的 `-`，所以 `--` 可作為 processing 檔名的分隔）。
   - `Claimed`、`ClaimedMarker`、`ClaimedRequest`、`UnknownProcessing`、`RecoveryReport`、`claim`、`MergedRequest`、`merge_claimed`、`synthesize_full_sync`、`Disposition`、`FullSyncVerdict`、`decide`、`apply_dispositions`、`recover_orphans`、`PendingSummary`、`pending_summary`。
-- 檔名協定（`pending.py` 模組 docstring 同樣說明）：`dirty/<64 hex>.json`、`requests/pending/<request_id>.yaml`、`processing/<run_id>--dirty--<key>.json`、`processing/<run_id>--request--<request_id>.yaml`。`dirty/` 與 `requests/pending/` 中檔名不符的檔案不屬於協定，`claim` 與 `pending_summary` 一律忽略；`processing/` 中檔名無法辨識的檔案回報為 `unknown`。
+- 檔名協定（`pending.py` 模組 docstring 同樣說明）。因為檔名不符的檔案會被忽略，ID 格式就是 wire protocol：正規表示式只用 `[0-9]`（不用會匹配全形或阿拉伯數字的 `\d`），比對一律 `fullmatch`（`$` 會接受結尾多出的換行）；`new_request_id`／`new_run_id` 以 `require_utc` 取時間，naive clock 直接 `ValueError`：`dirty/<64 hex>.json`、`requests/pending/<request_id>.yaml`、`processing/<run_id>--dirty--<key>.json`、`processing/<run_id>--request--<request_id>.yaml`。`dirty/` 與 `requests/pending/` 中檔名不符的檔案不屬於協定，`claim` 與 `pending_summary` 一律忽略；`processing/` 中檔名無法辨識的檔案回報為 `unknown`。
+- 目錄 `fsync`：`claim`、`apply_dispositions`、`recover_orphans` 都在動手之前登記要改動的目錄（`synced_dirs`），所以中途某個 rename／unlink 失敗時，已經完成的搬移與刪除仍會 `fsync` 對應目錄，並重新引發原本的錯誤；認領到一半失敗留在 `processing/` 的檔案，由下一個 writer 的 `recover_orphans` 放回。
 - 放回 marker 使用 `os.link`（不覆蓋）後刪除 processing 檔：`dirty/` 已有同 key 的 marker 時，舊的那份直接刪除，絕不蓋掉較新的 marker。
 - 損壞的 request／marker 的 `created_at`（`pending_summary.oldest_created_at` 與 `ClaimedRequest.request.created_at`）取檔案 mtime。
 
@@ -1910,7 +2081,8 @@ git commit -m "Add runtime state-file primitives, status.json and backoff" -m "A
 ```python
 import hashlib
 import re
-from datetime import timedelta
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -1941,9 +2113,11 @@ from agent_context.runtime.pending import (
     synthesize_full_sync,
     write_marker,
 )
+from agent_context.runtime import pending as pending_module
+from agent_context.runtime import statefiles
 from agent_context.runtime.statefiles import StateLayout, parse_utc
 
-ID_PATTERN = re.compile(r"^\d{8}T\d{12}Z-[0-9a-f]{16}$")
+ID_PATTERN = re.compile(r"[0-9]{8}T[0-9]{12}Z-[0-9a-f]{16}")
 
 
 def _marker(layout, clock, name="a.md", *, reason="post_tool_use"):
@@ -2008,7 +2182,7 @@ def test_write_marker_rejects_a_key_that_does_not_belong_to_the_path_or_a_relati
 
 def test_create_request_publishes_a_yaml_file_named_after_its_id(layout, clock):
     request = _request(layout, clock, scope="sources", sources=("b", "a", "a"), reasons=("z", "a", "a"))
-    assert ID_PATTERN.match(request.request_id)
+    assert ID_PATTERN.fullmatch(request.request_id)
     assert _names(layout.requests_pending_dir) == [f"{request.request_id}.yaml"]
     payload = yaml.safe_load((layout.requests_pending_dir / f"{request.request_id}.yaml").read_text(encoding="utf-8"))
     assert payload == {
@@ -2541,6 +2715,170 @@ def test_summary_does_not_modify_the_state_dir(layout, clock, dir_snapshot):
     before = dir_snapshot(layout.root)
     pending_summary(layout)
     assert dir_snapshot(layout.root) == before
+
+
+def test_request_and_run_ids_follow_the_exact_wire_format(clock):
+    clock.set(datetime(2026, 10, 8, 0, 0, 0, 123456, tzinfo=timezone.utc))
+    for make_id in (new_request_id, new_run_id):
+        value = make_id(clock)
+        assert re.fullmatch(r"[0-9]{8}T[0-9]{12}Z-[0-9a-f]{16}", value)
+        assert value.startswith("20261008T000000123456Z-")
+        assert len({make_id(clock) for _ in range(50)}) == 50
+
+
+def test_ids_are_stamped_in_utc_even_when_the_clock_reports_another_offset(clock):
+    clock.set(datetime(2026, 10, 8, 8, 0, 0, tzinfo=timezone(timedelta(hours=8))))
+    assert new_request_id(clock).startswith("20261008T000000000000Z-")
+    assert new_run_id(clock).startswith("20261008T000000000000Z-")
+
+
+def test_names_that_are_not_exactly_the_wire_format_are_not_protocol_files(layout, clock):
+    request_id = new_request_id(clock)
+    key = marker_key(Path("/w/a"))
+    bad_request_names = [
+        request_id.upper() + ".yaml",
+        "\u0662" + request_id[1:] + ".yaml",
+        request_id + ".yaml\n",
+        request_id[:-1] + ".yaml",
+        request_id + "0.yaml",
+        request_id + ".yml",
+    ]
+    bad_marker_names = [key.upper() + ".json", key[:-1] + ".json", key + ".json\n", key + "0.json", key + ".yaml"]
+    for name in bad_request_names:
+        (layout.requests_pending_dir / name).write_text("operation: rebuild\n", encoding="utf-8")
+    for name in bad_marker_names:
+        (layout.dirty_dir / name).write_text("{}", encoding="utf-8")
+    claimed = _claim(layout, clock)
+    assert (claimed.requests, claimed.markers) == ((), ())
+    summary = pending_summary(layout)
+    assert (summary.full_sync_work, summary.incremental_work, summary.corrupt) == (0, 0, 0)
+    assert len(_names(layout.requests_pending_dir)) == len(bad_request_names)
+    assert len(_names(layout.dirty_dir)) == len(bad_marker_names)
+
+
+def test_a_processing_file_with_a_malformed_run_id_is_unknown(layout, clock):
+    key = marker_key(Path("/w/a"))
+    odd = layout.processing_dir / f"\u0662{new_run_id(clock)[1:]}--dirty--{key}.json"
+    odd.write_text("{}", encoding="utf-8")
+    report = recover_orphans(layout, current_run_id=new_run_id(clock))
+    assert report.unknown == (UnknownProcessing(odd),)
+    assert odd.exists()
+
+
+class _NaiveClock:
+    def now(self):
+        return datetime(2026, 10, 8)
+
+
+def test_ids_are_never_stamped_from_a_naive_clock(taipei_tz):
+    for make_id in (new_request_id, new_run_id):
+        with pytest.raises(ValueError):
+            make_id(_NaiveClock())
+
+
+def test_a_marker_with_a_naive_timestamp_is_refused_and_leaves_nothing_behind(layout, taipei_tz):
+    marker = new_marker(Path("/work/a.md"), reason="r", tool=None, clock=_NaiveClock())
+    with pytest.raises(ValueError):
+        write_marker(layout, marker)
+    assert _names(layout.dirty_dir) == []
+
+
+def test_a_request_from_a_naive_clock_is_refused_and_leaves_nothing_behind(layout, taipei_tz):
+    with pytest.raises(ValueError):
+        create_request(layout, operation="reconcile", scope="all", sources=(), reasons=("r",), clock=_NaiveClock())
+    assert _names(layout.requests_pending_dir) == []
+
+
+def test_timestamps_written_under_a_non_utc_local_zone_stay_utc(layout, clock, taipei_tz):
+    marker = _marker(layout, clock)
+    request = _request(layout, clock)
+    assert '"created_at": "2026-10-08T00:00:00+00:00"' in (layout.dirty_dir / f"{marker.key}.json").read_text(encoding="utf-8")
+    claimed = _claim(layout, clock)
+    assert claimed.markers[0].marker == marker and claimed.requests[0].request == request
+
+
+def _fail_on_call(monkeypatch, number):
+    """Make the number-th os.rename (counting from 1) raise; the others run for real."""
+    real = pending_module.os.rename
+    calls = []
+
+    def flaky(src, dst):
+        calls.append(src)
+        if len(calls) == number:
+            raise OSError("rename failed")
+        real(src, dst)
+
+    monkeypatch.setattr(pending_module.os, "rename", flaky)
+
+
+def test_apply_dispositions_syncs_every_touched_directory_when_a_later_item_fails(layout, clock, fsync_log, monkeypatch):
+    _marker(layout, clock)
+    _request(layout, clock)
+    claimed = _claim(layout, clock)
+    fsync_log.clear()
+    _fail_on_call(monkeypatch, 1)
+    dispositions = {
+        claimed.markers[0].processing_path: "delete",
+        claimed.requests[0].processing_path: "restore",
+    }
+    with pytest.raises(OSError, match="rename failed"):
+        apply_dispositions(layout, dispositions)
+    assert not claimed.markers[0].processing_path.exists()
+    assert claimed.requests[0].processing_path.exists()
+    assert Counter(fsync_log) == Counter({layout.processing_dir: 1, layout.requests_pending_dir: 1})
+
+
+def test_apply_dispositions_reports_the_original_error_even_if_syncing_fails_too(layout, clock, monkeypatch):
+    _request(layout, clock)
+    claimed = _claim(layout, clock)
+    _fail_on_call(monkeypatch, 1)
+
+    def broken_fsync_dir(directory):
+        raise OSError("fsync failed")
+
+    monkeypatch.setattr(statefiles, "fsync_dir", broken_fsync_dir)
+    with pytest.raises(OSError, match="rename failed"):
+        apply_dispositions(layout, {claimed.requests[0].processing_path: "restore"})
+
+
+def test_claim_syncs_every_touched_directory_when_a_later_rename_fails_and_nothing_is_lost(
+    layout, clock, fsync_log, monkeypatch,
+):
+    markers = [_marker(layout, clock, f"doc-{i}.md") for i in range(3)]
+    fsync_log.clear()
+    _fail_on_call(monkeypatch, 2)
+    with pytest.raises(OSError, match="rename failed"):
+        _claim(layout, clock)
+    monkeypatch.undo()
+    assert Counter(fsync_log) == Counter({layout.dirty_dir: 1, layout.processing_dir: 1})
+    assert len(_names(layout.processing_dir)) == 1 and len(_names(layout.dirty_dir)) == 2
+    report = recover_orphans(layout, current_run_id=new_run_id(clock))
+    assert len(report.restored_markers) == 1
+    assert {m.key for m in _claim(layout, clock).markers} == {m.key for m in markers}
+
+
+def test_claim_of_requests_syncs_its_directories_when_a_later_rename_fails(layout, clock, fsync_log, monkeypatch):
+    for _ in range(3):
+        _request(layout, clock)
+    fsync_log.clear()
+    _fail_on_call(monkeypatch, 3)
+    with pytest.raises(OSError, match="rename failed"):
+        _claim(layout, clock)
+    assert Counter(fsync_log) == Counter({layout.requests_pending_dir: 1, layout.processing_dir: 1})
+
+
+def test_recover_orphans_syncs_every_touched_directory_when_a_later_rename_fails(layout, clock, fsync_log, monkeypatch):
+    requests = [_request(layout, clock) for _ in range(2)]
+    _claim(layout, clock)
+    fsync_log.clear()
+    _fail_on_call(monkeypatch, 2)
+    with pytest.raises(OSError, match="rename failed"):
+        recover_orphans(layout, current_run_id=new_run_id(clock))
+    monkeypatch.undo()
+    assert Counter(fsync_log) == Counter({layout.processing_dir: 1, layout.requests_pending_dir: 1})
+    assert len(_names(layout.processing_dir)) == 1 and len(_names(layout.requests_pending_dir)) == 1
+    recover_orphans(layout, current_run_id=new_run_id(clock))
+    assert sorted(_names(layout.requests_pending_dir)) == sorted(f"{r.request_id}.yaml" for r in requests)
 ```
 
 建立 `tests/runtime/test_pending_multiprocess.py`（以 `python -c` 子程序執行，因為專案使用 `--import-mode=importlib`，測試模組內的函式無法被 `multiprocessing` 的 spawn 模式 pickle）：
@@ -2656,7 +2994,7 @@ ________________ ERROR collecting tests/runtime/test_pending.py ________________
 ImportError while importing test module '/private/tmp/plan2b-parta-verify/tests/runtime/test_pending.py'.
 Hint: make sure your test modules/packages have valid Python names.
 Traceback:
-tests/runtime/test_pending.py:11: in <module>
+tests/runtime/test_pending.py:12: in <module>
     from agent_context.runtime.pending import (
 E   ModuleNotFoundError: No module named 'agent_context.runtime.pending'
 _________ ERROR collecting tests/runtime/test_pending_multiprocess.py __________
@@ -2670,7 +3008,7 @@ E   ModuleNotFoundError: No module named 'agent_context.runtime.pending'
 ERROR tests/runtime/test_pending.py
 ERROR tests/runtime/test_pending_multiprocess.py
 !!!!!!!!!!!!!!!!!!! Interrupted: 2 errors during collection !!!!!!!!!!!!!!!!!!!!
-2 errors in 2.42s
+2 errors in 0.81s
 ```
 
 - [ ] **Step 3：實作 `pending.py`**
@@ -2710,10 +3048,11 @@ from agent_context.runtime.statefiles import (
     StateLayout,
     atomic_write_json,
     format_utc,
-    fsync_dir,
     link_new,
     list_entries,
     parse_utc,
+    require_utc,
+    synced_dirs,
 )
 
 RequestOperation = Literal["reconcile", "rebuild"]
@@ -2721,17 +3060,20 @@ RequestScope = Literal["all", "sources"]
 Disposition = Literal["delete", "restore", "keep"]
 SynthesizedKind = Literal["no_index", "schema_older"]
 
-_ID = r"\d{8}T\d{12}Z-[0-9a-f]{16}"
-_MARKER_FILE = re.compile(r"^(?P<key>[0-9a-f]{64})\.json$")
-_REQUEST_FILE = re.compile(rf"^(?P<id>{_ID})\.yaml$")
+# The wire format of request_id / run_id: YYYYMMDDTHHMMSSffffffZ-<16 lowercase hex>. Invalid
+# names are ignored by the protocol, so the pattern is ASCII-only ([0-9], not \d) and every
+# match uses fullmatch (a `$` would also accept a trailing newline).
+_ID = r"[0-9]{8}T[0-9]{12}Z-[0-9a-f]{16}"
+_MARKER_FILE = re.compile(r"(?P<key>[0-9a-f]{64})\.json")
+_REQUEST_FILE = re.compile(rf"(?P<id>{_ID})\.yaml")
 _PROCESSING_FILE = re.compile(
-    rf"^(?P<run_id>{_ID})--(?:dirty--(?P<key>[0-9a-f]{{64}})\.json|request--(?P<request_id>{_ID})\.yaml)$"
+    rf"(?P<run_id>{_ID})--(?:dirty--(?P<key>[0-9a-f]{{64}})\.json|request--(?P<request_id>{_ID})\.yaml)"
 )
 _ID_ATTEMPTS = 8
 
 
 def _new_id(clock: Clock) -> str:
-    return f"{clock.now().astimezone(timezone.utc).strftime('%Y%m%dT%H%M%S%f')}Z-{secrets.token_hex(8)}"
+    return f"{require_utc(clock.now()).strftime('%Y%m%dT%H%M%S%f')}Z-{secrets.token_hex(8)}"
 
 
 def new_request_id(clock: Clock) -> str:
@@ -2936,41 +3278,41 @@ def claim(
     come from the C21 claim matrix; claiming is deliberately separate from which phases will
     run, so a stage that does not run simply puts its files back (see decide())."""
     requests: list[ClaimedRequest] = []
-    if claim_requests:
-        for entry in list_entries(layout.requests_pending_dir):
-            match = _REQUEST_FILE.match(entry.name)
-            if match is None or not entry.is_file():
-                continue
-            request_id = match["id"]
-            raw = _read_or_gone(entry)
-            if raw is None:
-                continue
-            parsed = _parse_request(raw, request_id)
-            request = parsed or _corrupt_request(request_id, "corrupt_request", entry)
-            if not _request_is_claimable(
-                request, corrupt=parsed is None, full_scope=full_scope, sources=sources, allow_rebuild=allow_rebuild,
-            ):
-                continue
-            target = layout.processing_dir / f"{run_id}--request--{request_id}.yaml"
-            os.rename(entry, target)
-            requests.append(ClaimedRequest(target, request, corrupt=parsed is None))
     markers: list[ClaimedMarker] = []
-    if claim_markers:
-        for entry in list_entries(layout.dirty_dir):
-            match = _MARKER_FILE.match(entry.name)
-            if match is None or not entry.is_file():
-                continue
-            key = match["key"]
-            target = layout.processing_dir / f"{run_id}--dirty--{key}.json"
-            try:
+    with synced_dirs() as touched:
+        if claim_requests:
+            for entry in list_entries(layout.requests_pending_dir):
+                match = _REQUEST_FILE.fullmatch(entry.name)
+                if match is None or not entry.is_file():
+                    continue
+                request_id = match["id"]
+                raw = _read_or_gone(entry)
+                if raw is None:
+                    continue
+                parsed = _parse_request(raw, request_id)
+                request = parsed or _corrupt_request(request_id, "corrupt_request", entry)
+                if not _request_is_claimable(
+                    request, corrupt=parsed is None, full_scope=full_scope, sources=sources, allow_rebuild=allow_rebuild,
+                ):
+                    continue
+                target = layout.processing_dir / f"{run_id}--request--{request_id}.yaml"
+                touched.update((layout.requests_pending_dir, layout.processing_dir))
                 os.rename(entry, target)
-            except FileNotFoundError:
-                continue
-            raw = _read_or_gone(target)
-            markers.append(ClaimedMarker(target, key, None if raw is None else _parse_marker(raw, key)))
-    if requests or markers:
-        for directory in (layout.requests_pending_dir, layout.dirty_dir, layout.processing_dir):
-            fsync_dir(directory)
+                requests.append(ClaimedRequest(target, request, corrupt=parsed is None))
+        if claim_markers:
+            for entry in list_entries(layout.dirty_dir):
+                match = _MARKER_FILE.fullmatch(entry.name)
+                if match is None or not entry.is_file():
+                    continue
+                key = match["key"]
+                target = layout.processing_dir / f"{run_id}--dirty--{key}.json"
+                touched.update((layout.dirty_dir, layout.processing_dir))
+                try:
+                    os.rename(entry, target)
+                except FileNotFoundError:
+                    continue
+                raw = _read_or_gone(target)
+                markers.append(ClaimedMarker(target, key, None if raw is None else _parse_marker(raw, key)))
     return Claimed(run_id, tuple(requests), tuple(markers), unknown if allow_rebuild else ())
 
 
@@ -3035,26 +3377,24 @@ def _restore_marker(layout: StateLayout, processing_path: Path, key: str) -> boo
 
 
 def apply_dispositions(layout: StateLayout, dispositions: Mapping[Path, Disposition]) -> None:
-    touched: set[Path] = set()
-    for path in sorted(dispositions):
-        action = dispositions[path]
-        if action == "keep":
-            continue
-        touched.add(layout.processing_dir)
-        if action == "delete":
-            path.unlink(missing_ok=True)
-            continue
-        match = _PROCESSING_FILE.match(path.name)
-        if match is None:
-            raise ValueError(f"cannot restore unrecognized processing file {path.name!r}")
-        if match["key"] is not None:
-            _restore_marker(layout, path, match["key"])
-            touched.add(layout.dirty_dir)
-        else:
-            os.rename(path, layout.requests_pending_dir / f"{match['request_id']}.yaml")
-            touched.add(layout.requests_pending_dir)
-    for directory in sorted(touched):
-        fsync_dir(directory)
+    with synced_dirs() as touched:
+        for path in sorted(dispositions):
+            action = dispositions[path]
+            if action == "keep":
+                continue
+            touched.add(layout.processing_dir)
+            if action == "delete":
+                path.unlink(missing_ok=True)
+                continue
+            match = _PROCESSING_FILE.fullmatch(path.name)
+            if match is None:
+                raise ValueError(f"cannot restore unrecognized processing file {path.name!r}")
+            if match["key"] is not None:
+                touched.add(layout.dirty_dir)
+                _restore_marker(layout, path, match["key"])
+            else:
+                touched.add(layout.requests_pending_dir)
+                os.rename(path, layout.requests_pending_dir / f"{match['request_id']}.yaml")
 
 
 def recover_orphans(layout: StateLayout, *, current_run_id: str) -> RecoveryReport:
@@ -3064,26 +3404,26 @@ def recover_orphans(layout: StateLayout, *, current_run_id: str) -> RecoveryRepo
     restored_markers: list[Path] = []
     dropped: list[Path] = []
     unknown: list[UnknownProcessing] = []
-    for entry in list_entries(layout.processing_dir):
-        if not entry.is_file():
-            continue
-        match = _PROCESSING_FILE.match(entry.name)
-        if match is None:
-            unknown.append(UnknownProcessing(entry))
-        elif match["run_id"] == current_run_id:
-            continue
-        elif match["key"] is not None:
-            if _restore_marker(layout, entry, match["key"]):
-                restored_markers.append(layout.dirty_dir / f"{match['key']}.json")
+    with synced_dirs() as touched:
+        for entry in list_entries(layout.processing_dir):
+            if not entry.is_file():
+                continue
+            match = _PROCESSING_FILE.fullmatch(entry.name)
+            if match is None:
+                unknown.append(UnknownProcessing(entry))
+            elif match["run_id"] == current_run_id:
+                continue
+            elif match["key"] is not None:
+                touched.update((layout.processing_dir, layout.dirty_dir))
+                if _restore_marker(layout, entry, match["key"]):
+                    restored_markers.append(layout.dirty_dir / f"{match['key']}.json")
+                else:
+                    dropped.append(entry)
             else:
-                dropped.append(entry)
-        else:
-            target = layout.requests_pending_dir / f"{match['request_id']}.yaml"
-            os.rename(entry, target)
-            restored_requests.append(target)
-    if restored_requests or restored_markers or dropped:
-        for directory in (layout.processing_dir, layout.dirty_dir, layout.requests_pending_dir):
-            fsync_dir(directory)
+                target = layout.requests_pending_dir / f"{match['request_id']}.yaml"
+                touched.update((layout.processing_dir, layout.requests_pending_dir))
+                os.rename(entry, target)
+                restored_requests.append(target)
     return RecoveryReport(tuple(restored_requests), tuple(restored_markers), tuple(dropped), tuple(unknown))
 
 
@@ -3125,18 +3465,18 @@ def pending_summary(layout: StateLayout) -> PendingSummary:
             note(request.created_at)
 
     for entry in list_entries(layout.dirty_dir):
-        match = _MARKER_FILE.match(entry.name)
+        match = _MARKER_FILE.fullmatch(entry.name)
         if match is not None and entry.is_file():
             count_marker(entry, match["key"])
     for entry in list_entries(layout.requests_pending_dir):
-        match = _REQUEST_FILE.match(entry.name)
+        match = _REQUEST_FILE.fullmatch(entry.name)
         if match is not None and entry.is_file():
             count_request(entry, match["id"])
     for entry in list_entries(layout.processing_dir):
         if not entry.is_file():
             continue
         processing += 1
-        match = _PROCESSING_FILE.match(entry.name)
+        match = _PROCESSING_FILE.fullmatch(entry.name)
         if match is None:
             full_sync_work += 1
             corrupt += 1
@@ -3154,7 +3494,7 @@ def pending_summary(layout: StateLayout) -> PendingSummary:
 PYTHONPATH=src .venv/bin/pytest tests/runtime -q -W error
 ```
 
-預期：`159 passed`（本 Task 新增 `test_pending.py` 68、`test_pending_multiprocess.py` 2、分層測試 1）。
+預期：`183 passed`（本 Task 新增 `test_pending.py` 81、`test_pending_multiprocess.py` 2、分層測試 1）。
 
 - [ ] **Step 5：全套測試**
 
@@ -3162,7 +3502,7 @@ PYTHONPATH=src .venv/bin/pytest tests/runtime -q -W error
 .venv/bin/pytest -q -W error
 PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
 ```
-預期：兩個環境都是 `987 passed`（Plan 2a 結束時的 828 個加上本 Task 累計的新測試），沒有 failed、error 或 warning。
+預期：兩個環境都是 `1011 passed`（Plan 2a 結束時的 828 個加上本 Task 累計的新測試），沒有 failed、error 或 warning。
 
 - [ ] **Step 6：commit**
 
@@ -3184,6 +3524,7 @@ git commit -m "Add pending work protocol: markers, requests, claim and dispositi
 - 設計要點：
   - `classify_db` 與 `observe` 共用私有的 `_probe_db(db_path) -> (DbState, last_clean_generation)`，在同一條唯讀連線上讀 `last_clean_generation`，不需要第二次開啟 DB。DB 檔案不存在 → `missing`（先以 `Path.exists()` 判斷，不嘗試連線，所以不會建立任何檔案）；`sqlite3.Error`（例如路徑是目錄）→ 路徑仍存在時是 `unrecognized`，不會被誤判為 `missing` 而被 rebuild 覆蓋。
   - `observe` 先讀 `status.json`；`status_generation` 在 status 可讀時也會填入 `unavailable` 與 `failed` 的結果（`status_corrupt` 為 `None`），讓 `notice_key` 在 DB 狀態與 status 都變動時仍能區分。
+  - DB 位於 `state_dir` 之外時，整個 `state_dir` 在 `observe` 前後完全不變；DB 位於 `state_dir` 之內時（`LocalConfig` 允許，測試的預設 `runtime_config` 就是這樣），協定狀態檔與 DB 主檔的內容和 mtime 不變，只允許新增該 DB 自己的 `index.db-wal`、`index.db-shm`（C19）；無法辨識的 DB 在 `state_dir` 內時什麼都不會新增。
   - heartbeat 逾時以 `abs(now - heartbeat_at) > 60 秒` 判定，涵蓋時鐘回撥的未來時間戳，剛好 60 秒仍是 `running`（C17）。
 
 - [ ] **Step 1：寫測試**
@@ -3196,6 +3537,7 @@ git commit -m "Add pending work protocol: markers, requests, claim and dispositi
 import hashlib
 import os
 import sqlite3
+import time
 from collections.abc import Callable
 ```
 
@@ -3631,6 +3973,38 @@ def test_observe_neither_waits_for_nor_takes_the_writer_or_guard_lock(runtime_co
             worker.join(timeout=10)
             assert not worker.is_alive()
     assert results[0].state == "clean"
+
+
+def test_with_the_database_inside_state_dir_only_that_databases_sidecars_may_appear(
+    runtime_config, layout, clock, make_db, dir_snapshot,
+):
+    db_path = make_db(runtime_config.local.db_path, last_clean_generation=1)
+    assert db_path.parent == layout.root
+    _marker(layout, clock)
+    create_request(layout, operation="reconcile", scope="all", sources=(), reasons=("x",), clock=clock)
+    write_status(layout, _running(clock))
+    before = dir_snapshot(layout.root)
+    for _ in range(2):
+        _observe(runtime_config, layout, clock)
+    after = dir_snapshot(layout.root)
+    assert {name: after[name] for name in before} == before
+    assert set(after) - set(before) <= {"index.db-wal", "index.db-shm"}
+    assert before["index.db"] == after["index.db"]
+    assert before["status.json"] == after["status.json"]
+    assert not any((layout.root / name).exists() for name in ("wake.token", "wake.lock", "writer.lock"))
+
+
+@pytest.mark.parametrize("kind", ["foreign_sqlite", "non_wal"])
+def test_with_an_unrecognized_database_inside_state_dir_nothing_at_all_appears(
+    runtime_config, layout, clock, make_db, dir_snapshot, kind,
+):
+    db_path = runtime_config.local.db_path
+    _foreign_sqlite(db_path) if kind == "foreign_sqlite" else make_db(db_path, journal_mode="DELETE")
+    write_status(layout, dataclasses.replace(StatusFile.initial(), status_generation=2))
+    before = dir_snapshot(layout.root)
+    obs = _observe(runtime_config, layout, clock)
+    assert (obs.state, obs.reason) == ("unavailable", "schema_mismatch")
+    assert dir_snapshot(layout.root) == before
 ```
 
 在 `LAYERED_MODULES` 加入 `observe`：
@@ -3664,7 +4038,7 @@ E   ModuleNotFoundError: No module named 'agent_context.runtime.observe'
 =========================== short test summary info ============================
 ERROR tests/runtime/test_observe.py
 !!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
-1 error in 0.61s
+1 error in 0.70s
 ```
 
 - [ ] **Step 3：實作 `observe.py`**
@@ -3820,7 +4194,7 @@ def notice_key(observation: Observation) -> tuple[int | None, str, str | None]:
 PYTHONPATH=src .venv/bin/pytest tests/runtime -q -W error
 ```
 
-預期：`209 passed`（本 Task 新增 `test_observe.py` 49、分層測試 1）。
+預期：`236 passed`（本 Task 新增 `test_observe.py` 52、分層測試 1）。
 
 - [ ] **Step 5：全套測試**
 
@@ -3828,7 +4202,7 @@ PYTHONPATH=src .venv/bin/pytest tests/runtime -q -W error
 .venv/bin/pytest -q -W error
 PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
 ```
-預期：兩個環境都是 `1037 passed`（Plan 2a 結束時的 828 個加上本 Task 累計的新測試），沒有 failed、error 或 warning。
+預期：兩個環境都是 `1064 passed`（Plan 2a 結束時的 828 個加上本 Task 累計的新測試），沒有 failed、error 或 warning。
 
 - [ ] **Step 6：commit**
 
@@ -3862,7 +4236,7 @@ import os
 import threading
 import time
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -4044,6 +4418,26 @@ def test_release_stops_once_the_token_turns_out_to_belong_to_someone_else(layout
     release_own_token(layout, "A", retry_interval_seconds=0.005)
     timer.join()
     assert read_token(layout).token_id == "B"
+
+
+class _NaiveClock:
+    def now(self):
+        return datetime(2026, 10, 8)
+
+
+def test_a_launcher_with_a_naive_clock_writes_no_token_and_spawns_nothing(layout, taipei_tz):
+    spawner = RecordingSpawner()
+    with pytest.raises(ValueError):
+        try_launch(layout, WAKE, spawner, clock=_NaiveClock())
+    assert spawner.calls == [] and not layout.wake_token.exists()
+    with open(layout.wake_lock, "a+") as guard:
+        fcntl.flock(guard.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_a_token_written_under_a_non_utc_local_zone_carries_the_utc_time(layout, clock, taipei_tz):
+    assert try_launch(layout, WAKE, RecordingSpawner(), clock=clock) == "spawned"
+    assert '"created_at": "2026-10-08T00:00:00+00:00"' in layout.wake_token.read_text(encoding="utf-8")
+    assert read_token(layout).created_at == clock.now()
 ```
 
 建立 `tests/runtime/test_wake_multiprocess.py`：
@@ -4181,7 +4575,7 @@ E   ModuleNotFoundError: No module named 'agent_context.runtime.wake'
 ERROR tests/runtime/test_wake.py
 ERROR tests/runtime/test_wake_multiprocess.py
 !!!!!!!!!!!!!!!!!!! Interrupted: 2 errors during collection !!!!!!!!!!!!!!!!!!!!
-2 errors in 0.95s
+2 errors in 1.06s
 ```
 
 - [ ] **Step 3：實作 `wake.py`**
@@ -4322,7 +4716,7 @@ def release_own_token(layout: StateLayout, token_id: str, *, retry_interval_seco
 PYTHONPATH=src .venv/bin/pytest tests/runtime -q -W error
 ```
 
-預期：`238 passed`（本 Task 新增 `test_wake.py` 25、`test_wake_multiprocess.py` 3、分層測試 1）。
+預期：`267 passed`（本 Task 新增 `test_wake.py` 27、`test_wake_multiprocess.py` 3、分層測試 1）。
 
 - [ ] **Step 5：全套測試與 Part A 驗收**
 
@@ -4330,7 +4724,7 @@ PYTHONPATH=src .venv/bin/pytest tests/runtime -q -W error
 .venv/bin/pytest -q -W error
 PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
 ```
-預期：兩個環境都是 `1066 passed`（Plan 2a 結束時的 828 個加上本 Task 累計的新測試），沒有 failed、error 或 warning。
+預期：兩個環境都是 `1095 passed`（Plan 2a 結束時的 828 個加上本 Task 累計的新測試），沒有 failed、error 或 warning。
 
 Part A 驗收：
 
@@ -4521,7 +4915,7 @@ git commit -m "Add wake token and guard lock" -m "try_launch elects at most one 
 - exit code 依 C14。
 
 **測試要點：**
-- 唯讀：執行前後 `state_dir` 的檔案集合、內容 hash、mtime 完全相同；DB 目錄依 C19 斷言；另一程序持有 writer lock 或 guard lock 時 `doctor` 照常完成。
+- 唯讀（C19）：DB 位於 `state_dir` 之外時，執行前後整個 `state_dir` 的檔案集合、內容 hash、mtime 完全相同；DB 位於 `state_dir` 之內時，協定狀態檔與 DB 主檔的內容和 mtime 不變，只允許新增該 DB 自己的 `-wal`／`-shm`；DB 目錄的其餘斷言依 C19；另一程序持有 writer lock 或 guard lock 時 `doctor` 照常完成。
 - 每種 observed state（含 `status_corrupt`）各一個 JSON 快照與 exit code；discovery 新增／消失／ambiguous／無 baseline 各一例。
 
 ---
