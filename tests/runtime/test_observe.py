@@ -1,5 +1,6 @@
 import dataclasses
 import fcntl
+import os
 import sqlite3
 import threading
 from datetime import timedelta
@@ -177,6 +178,49 @@ def test_due_tracks_only_reports_the_track_that_is_past_its_backoff(clock):
 def test_due_tracks_treats_a_deadline_far_in_the_future_as_due(clock):
     absurd = _idle(full_sync=_failed_track(clock.now(), retry_in=10**8))
     assert due_tracks(_summary(full_sync=1), absurd, "ok", now=clock.now()) == {"full_sync"}
+
+
+def _foreign_wal_with_minimal_meta(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE meta (schema_version INTEGER)")
+    conn.execute("INSERT INTO meta VALUES (?)", (schema.SCHEMA_VERSION,))
+    conn.commit()
+    conn.close()
+    return path
+
+
+def test_classify_a_foreign_wal_database_with_a_minimal_meta_table_is_unrecognized(tmp_path, dir_snapshot):
+    path = _foreign_wal_with_minimal_meta(tmp_path / "db" / "index.db")
+    before = dir_snapshot(path.parent)
+    assert classify_db(path) == "unrecognized"
+    after = dir_snapshot(path.parent)
+    assert {name: after[name] for name in before} == before
+    assert set(after) - set(before) <= {"index.db-wal", "index.db-shm"}
+
+
+def test_observe_reports_a_foreign_wal_database_as_unavailable_without_raising(runtime_config, layout, clock):
+    _foreign_wal_with_minimal_meta(runtime_config.local.db_path)
+    obs = _observe(runtime_config, layout, clock)
+    assert (obs.state, obs.reason) == ("unavailable", "schema_mismatch")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_classify_with_an_unsearchable_parent_directory_is_unrecognized_never_missing(tmp_path):
+    parent = tmp_path / "locked"
+    parent.mkdir()
+    (parent / "index.db").write_bytes(b"x")
+    parent.chmod(0)
+    try:
+        assert classify_db(parent / "index.db") == "unrecognized"
+    finally:
+        parent.chmod(0o700)
+
+
+def test_classify_a_path_below_a_regular_file_is_missing(tmp_path):
+    (tmp_path / "file").write_bytes(b"x")
+    assert classify_db(tmp_path / "file" / "index.db") == "missing"
 
 
 def test_missing_database_is_unavailable_no_index(runtime_config, layout, clock):

@@ -7,6 +7,7 @@ import store.schema; importing the sync core would make every hook pay for it.
 """
 from __future__ import annotations
 
+import os
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -52,11 +53,25 @@ def is_fatal(state: DbState) -> bool:
     return state in ("newer", "unrecognized")
 
 
+def _path_state(db_path: Path) -> Literal["missing", "present", "unreadable"]:
+    # os.stat rather than Path.exists(): exists() swallows PermissionError on 3.14 but raises
+    # it on 3.13, and an unreadable path must never be mistaken for "no index yet".
+    try:
+        os.stat(db_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    except OSError:
+        return "unreadable"
+    return "present"
+
+
 def _probe_db(db_path: Path) -> tuple[DbState, int | None]:
     """Classify the database and, when it is ours and current, return its
-    last_clean_generation from the same read-only connection."""
-    if not db_path.exists():
-        return "missing", None
+    last_clean_generation from the same read-only connection. Never raises: anything odd at
+    db_path is a DbState."""
+    path_state = _path_state(db_path)
+    if path_state != "present":
+        return ("missing" if path_state == "missing" else "unrecognized"), None
     try:
         conn = schema.open_reader(db_path)
     except schema.SchemaMismatchError as exc:
@@ -68,9 +83,13 @@ def _probe_db(db_path: Path) -> tuple[DbState, int | None]:
     except sqlite3.Error:
         # Lost a race with a deletion, or the path is unreadable; the second case must
         # never be mistaken for "no index yet" and rebuilt over.
-        return ("missing" if not db_path.exists() else "unrecognized"), None
+        return ("missing" if _path_state(db_path) == "missing" else "unrecognized"), None
     try:
         return "ok", schema.read_meta(conn)["last_clean_generation"]
+    except (sqlite3.Error, TypeError, KeyError):
+        # Passed the identity check but is not our meta layout (a foreign file that happens
+        # to carry a matching schema_version).
+        return "unrecognized", None
     finally:
         conn.close()
 
