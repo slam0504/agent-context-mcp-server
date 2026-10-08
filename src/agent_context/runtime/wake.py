@@ -1,0 +1,125 @@
+"""Wake token and guard lock (spec 6.4, C12, C17): at most one detached worker is started
+per burst of pending work, and a worker only ever removes its own token.
+
+Every create / replace / delete of wake.token happens inside the guard lock (wake.lock),
+which is held for microseconds. A launcher gives up after guard_wait_ms and leaves the
+work pending; a worker cleaning up its own token must not give up (release_own_token).
+"""
+from __future__ import annotations
+
+import errno
+import fcntl
+import json
+import os
+import secrets
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Literal, Protocol
+
+from agent_context.runtime.statefiles import Clock, StateLayout, atomic_write_json, format_utc, fsync_dir, parse_utc
+
+if TYPE_CHECKING:
+    from agent_context.config.models import WakeSettings
+
+LaunchOutcome = Literal["spawned", "already_pending", "guard_busy", "spawn_failed"]
+
+_GUARD_POLL_SECONDS = 0.002
+
+
+@dataclass(frozen=True)
+class WakeToken:
+    token_id: str
+    owner_pid: int
+    created_at: datetime
+
+
+class Spawner(Protocol):
+    def __call__(self, token_id: str) -> None: ...
+
+
+class _GuardBusy(Exception):
+    pass
+
+
+@contextmanager
+def _guard(layout: StateLayout, *, wait_seconds: float, poll_seconds: float = _GUARD_POLL_SECONDS) -> Iterator[None]:
+    handle = open(layout.wake_lock, "a+")
+    try:
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise _GuardBusy from exc
+                time.sleep(poll_seconds)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
+def read_token(layout: StateLayout) -> WakeToken | None:
+    """Unlocked read. A token that is missing, unparseable, incomplete or carries a naive
+    timestamp is None: all of them mean "no worker is responsible"."""
+    try:
+        data = json.loads(layout.wake_token.read_bytes())
+        token_id, owner_pid = data["token_id"], data["owner_pid"]
+        if not isinstance(token_id, str) or not token_id or isinstance(owner_pid, bool) or not isinstance(owner_pid, int):
+            return None
+        return WakeToken(token_id, owner_pid, parse_utc(data["created_at"]))
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+
+
+def _is_live(token: WakeToken, now: datetime, stale_seconds: int) -> bool:
+    # A creation time more than stale_seconds in the future (clock moved back) is as
+    # untrustworthy as one that old, so the distance is measured in both directions.
+    return abs(now - token.created_at) <= timedelta(seconds=stale_seconds)
+
+
+def try_launch(layout: StateLayout, wake: WakeSettings, spawner: Spawner, *, clock: Clock) -> LaunchOutcome:
+    now = clock.now()
+    try:
+        with _guard(layout, wait_seconds=wake.guard_wait_ms / 1000):
+            existing = read_token(layout)
+            if existing is not None and _is_live(existing, now, wake.stale_seconds):
+                return "already_pending"
+            token = WakeToken(secrets.token_hex(16), os.getpid(), now)
+            atomic_write_json(
+                layout.wake_token,
+                {"token_id": token.token_id, "owner_pid": token.owner_pid, "created_at": format_utc(token.created_at)},
+            )
+    except _GuardBusy:
+        return "guard_busy"
+    # Outside the guard on purpose: starting a process must never hold up other launchers.
+    try:
+        spawner(token.token_id)
+    except Exception:
+        release_own_token(layout, token.token_id)
+        return "spawn_failed"
+    return "spawned"
+
+
+def release_own_token(layout: StateLayout, token_id: str, *, retry_interval_seconds: float = 0.01) -> None:
+    """Delete wake.token only if it still carries `token_id`. Unlike a launcher this never
+    gives up on a busy guard lock: leaving a live token behind would make later launchers
+    believe a worker is on its way (spec 6.4)."""
+    while True:
+        try:
+            with _guard(layout, wait_seconds=0, poll_seconds=retry_interval_seconds):
+                current = read_token(layout)
+                if current is not None and current.token_id == token_id:
+                    layout.wake_token.unlink(missing_ok=True)
+                    fsync_dir(layout.root)
+                return
+        except _GuardBusy:
+            time.sleep(retry_interval_seconds)
