@@ -1,6 +1,6 @@
 # agent-context-mcp-server 設計規格
 
-- 版本：v3.6（2026-10-08）
+- 版本：v3.7（2026-10-08）
 - 狀態：待使用者審閱（v1、v2 審閱未通過，修改內容見第 11 章）
 - 適用範圍：單機、本機使用；Claude Code 與 Codex 兩個 host
 
@@ -543,23 +543,42 @@ Golden test 使用正規化後的 logical identity。同一台機器上的等價
 | `reconcile [--source <id>...] [--ignore-backoff] [--wait N]` | 是 | 列舉來源並補齊差異；`--ignore-backoff` 只能手動使用 |
 | `rebuild [--ignore-backoff] [--wait N]` | 是 | 全量重建（5.5） |
 | `inventory` | 否 | metadata 盤點（2.8） |
-| `doctor` | 否 | 唯讀健康檢查：同步狀態、失敗原因、下次重試時間、建議指令、discovery 變化 |
+| `doctor` | 否 | 唯讀健康檢查：observed state 與原因、兩條 track 的狀態、下次重試時間、pending work 摘要（含損壞的 pending 檔案）、建議指令、discovery 變化；輸出明列 observed state，exit code 見下方 |
 | `search` | 否 | 與 MCP 相同的查詢 |
 | `get` | 否 | 與 MCP 相同的取得正文 |
+
+手動 `reconcile`／`rebuild` 一律先依 6.3 建立自己的 request，再取得 writer lock 執行。`full_sync` 仍在退避期限內（6.8）且未帶 `--ignore-backoff` 時不執行：request 留在 `requests/pending/`，以 `outcome: deferred`、`reason_code: backoff` 回報，exit 0，輸出的 JSON 帶有 `next_retry_after` 與提示。帶 `--ignore-backoff` 時，同一次持有 writer lock 的期間內，`full_sync` 與後續 marker 階段的 `incremental` 兩條 track 都略過退避。`index --paths` 沒有這個旗標。
+
+`doctor` 的 exit code：observed state（6.7）為 `clean`、`running`、`requested` 時為 0；`failed`、`unavailable` 時為 1；設定檔錯誤為 2；identity invariant 違反為 3。JSON 與文字輸出都明列 observed state；需要「只接受 clean」的腳本應讀輸出中的 state 欄位，不能只看 exit code。
 
 ### 6.2 `index --paths`（PostToolUse 路徑）
 
 1. 以**每種工具各自的 decoder** 從 hook payload 取得路徑，不假設所有 payload 都使用 `tool_input.file_path`。MVP matcher 為 `Write|Edit|MultiEdit|NotebookEdit`；各工具的真實 payload 存成 fixture。
 2. 相對路徑以 hook 的 `cwd` 正規化，並重新驗證位於設定的 root 內、符合白名單，再換算成 `document_id`。不符合就立刻以 exit 0 結束，且不 import 重的模組。
-3. 先依 6.3 建立或更新 dirty marker。
-4. **DB 不存在或 schema version 不相容時**：`index --paths` 不能執行 full sync，因此不嘗試取得 writer lock、不執行 incremental transaction，也不記錄 incremental failure。它只做以下動作後回報 `deferred`，以 exit 0 結束：
-   - 依 6.3 建立 request：DB 不存在時為 `operation: reconcile`、`reasons: [no_index]`；schema 不相容時為 `operation: rebuild`、`reasons: [schema_mismatch]`；scope 皆為 `all`。若 `requests/pending/` 已有涵蓋相同 operation 與 `scope: all` 的 request，可略過建立（重複建立也無害，認領時會合併）。
-   - 依 `full_sync` 的退避期限與 6.4 的 wake token 規則啟動 worker。
-   - 首次建置或重建完成後，writer 在同一次持有 lock 的期間處理保留下來的 marker（5.5 第 5 步）。
-5. 其餘情況以非阻塞方式嘗試取得 writer lock。取不到就依 6.4 留下喚醒機制，回報 `deferred`，以 exit 0 結束，不擋工具執行。
-6. 取得 lock 後處理**所有** marker，不只自己這一個；完成後依 6.4 的釋放流程結束。
+3. 先依 6.3 建立或更新 dirty marker。marker 以 canonical 路徑為 key；hook 路徑只做第 2 步的輕量前置過濾，不在這裡換算 `document_id`，路徑對應到哪些 document identity 由 writer 持有 lock 後決定。
+4. **hook 路徑（PostToolUse launcher）不取得 writer lock，也不同步執行同步核心**（reconcile、rebuild 與 marker 處理共用、必須在 writer lock 內執行的那一段）。寫完 marker 後，只依 6.3 的「DB 狀態分類」決定是否建立 request：
+   - `missing`（DB 不存在）：建立 `operation: reconcile`、`scope: all`、`reasons: [no_index]` 的 request。
+   - `older`（schema version 可辨識，且小於目前版本）：建立 `operation: rebuild`、`scope: all`、`reasons: [schema_mismatch]` 的 request。
+   - `ok`：不建立 request。
+   - `newer`、`unrecognized`（合稱 fatal）：不建立任何 request，也不喚醒 worker，只留下 marker，由人工依 `doctor` 的指示處理。
+
+   若 `requests/pending/` 已有涵蓋相同 operation 與 `scope: all` 的 request，可略過建立（重複建立也無害，認領時會合併）。
+5. 非 fatal 時，依對應 track 的退避期限（`missing`／`older` 看 `full_sync`，`ok` 看 `incremental`）與 6.4 的 wake token 規則啟動 detached worker，然後立刻以 exit 0 結束，不擋工具執行，也不輸出任何內容到 stdout（6.9）。launcher 不記錄任何失敗。`SessionStart`（6.9）與 `UserPromptSubmit`（7.6）的 launcher 同樣只寫 marker 或 request 並做喚醒，不同步執行同步核心。
+6. 處理 marker 只發生在持有 writer lock 的程序：detached worker，或手動 CLI（見下方）。取得 lock 後處理**所有**可處理的 marker，不只自己這一個；DB 為 `missing` 或 `older` 時，先在同一次持有 lock 的期間完成首次建置或升級（5.5 第 5 步），再處理保留下來的 marker。完成後依 6.4 的釋放流程結束。
 
 `--paths` 指向的檔案已不存在時，只有在所屬 root 本身能正常列舉的情況下，才刪除對應文件。
+
+**手動 `agent-context index --paths`**（含 `--wait N`）：CLI 先依 6.3 寫入 marker，再取得 writer lock，並在 lock 內重新判定 DB 狀態（取得 lock 前後 DB 可能改變，以 lock 內的結果為準）。手動 `index --paths` 永遠不執行 full sync，也不認領 request 與損壞的 pending 檔案；只有 DB 為 `ok` 時才同步處理 marker：
+
+| DB 狀態 | marker | request | 喚醒 | 結果 |
+|---|---|---|---|---|
+| `ok` | `incremental` 已到期時認領並同步處理；仍在退避期限內則留在 `dirty/` | 不建立 | 釋放 lock 後依 6.4 重新檢查（寫入 status 失敗時依 6.6 不喚醒） | 依 6.6 的合併 outcome；仍在退避期限內為 `deferred`／`backoff` |
+| `missing` | 留在 `dirty/` | 建立（或保留既有的）`reconcile`／`all`／`no_index` | 依 `full_sync` 退避做喚醒 | `deferred`／`no_index` |
+| `older` | 留在 `dirty/` | 建立（或保留既有的）`rebuild`／`all`／`schema_mismatch` | 依 `full_sync` 退避做喚醒 | `deferred`／`schema_mismatch` |
+| `newer` | 留在 `dirty/` | 不建立 | 不喚醒 | `deferred`／`schema_newer` |
+| `unrecognized` | 留在 `dirty/` | 不建立 | 不喚醒 | `deferred`／`schema_mismatch` |
+
+DB 不是 `ok` 的四列都不寫 `running` status，也不執行任何同步核心。
 
 Bash 寫檔、編輯器修改、`git pull`、刪檔與搬檔可能繞過 PostToolUse，因此 PostToolUse 只是加速，完整性由 reconciliation 保證。
 
@@ -569,13 +588,14 @@ Dirty marker 與 reconcile request 都放在 DB 外，因為取不到 lock 的�
 
 **Dirty marker**
 
-- 路徑：`state/dirty/<hash(document_id)>`；同一份文件只會有一個 marker。
-- Payload（JSON）：`source_root_id`、`relative_path`、`reason`（例如 `post_tool_use`）、`tool`、`created_at`。
-- Hook 以「寫入暫存檔再 rename」的方式建立或更新 marker。
+- 路徑：`state/dirty/<sha256(canonical_abs_path)>.json`。key 是 canonical 絕對路徑字串（UTF-8）的 SHA-256，以 64 位小寫十六進位表示；路徑本身不存在時，依 3.3 的 canonical 規則以最近的既有祖先正規化。同一個路徑只會有一個 marker。
+- Payload（JSON）：`path`（canonical 絕對路徑）、`reason`（例如 `post_tool_use`）、`tool`、`created_at`。檔名中的 key 必須等於 `path` 的 SHA-256；兩者不一致視為損壞（見下方「損壞的 pending 檔案」）。
+- Hook 只做輕量的前置過濾：路徑位於任一 `roots[].path` 或 `scan_roots[].path` 之下才建立 marker，否則不建立。路徑對應哪些 document identity、是否被 exclude，在 writer 持有 lock 後由同步核心判斷。
+- 所有狀態檔（marker、request、status、wake token）都以「同目錄暫存檔 → `fsync` → `rename`（覆蓋）或 `link`（不覆蓋）→ 清理暫存檔 → `fsync` 目錄」寫入，讀者只會看到完整的檔案；列舉時一律忽略 `.tmp-` 開頭的暫存檔。批次操作（認領、放回、套用處置）以及 request 發布遇到檔名衝突時，凡是已經建立、改名或刪除過項目的目錄都會 `fsync`，中途失敗也一樣，並保留原本的錯誤。
 
 **Reconcile request**
 
-- 每個請求是一筆獨立紀錄：`state/requests/pending/<request_id>.yaml`，以 `O_CREAT|O_EXCL` 建立；`request_id` 由時間與隨機值組成，不會碰撞。多個 launcher 同時建立請求時，各自產生不同檔案，不會互相覆蓋。
+- 每個請求是一筆獨立紀錄：`state/requests/pending/<request_id>.yaml`。發布方式為先把完整內容寫入同目錄暫存檔並 `fsync`，再以 `link`（不覆蓋）發布成正式檔名，刪除暫存檔後 `fsync` 目錄；`request_id` 的格式固定為 `YYYYMMDDTHHMMSSffffffZ-<16 位小寫十六進位>`（UTC 時間，`ffffff` 為微秒，後面接隨機值，不會碰撞），也就是正規表示式 `[0-9]{8}T[0-9]{12}Z-[0-9a-f]{16}`：只接受 ASCII 數字與小寫十六進位，整個檔名必須完全符合。多個 launcher 同時建立請求時，各自產生不同檔案，不會互相覆蓋。
 - Payload：
 
   ```yaml
@@ -588,20 +608,73 @@ Dirty marker 與 reconcile request 都放在 DB 外，因為取不到 lock 的�
   ```
 
 - 所有 `reconcile` 與 `rebuild`（包括手動執行）在開始前一定會建立自己的 request，並寫入對應的 `operation`，因此每次執行都有對應的 request 可以保留或清除，失敗後的自動重試也知道要執行哪一種操作。
-- DB 不存在或 schema 不相容時，`index --paths` 依 6.2 第 4 步留下 dirty marker 與 request，確保首次建置或重建一定有人觸發。
+- DB 不存在或 schema 版本較舊時，PostToolUse launcher 依 6.2 第 4 步與下方「DB 狀態分類」留下 marker 與 request，確保首次建置或升級一定有人觸發。
 
 **認領與完成**
 
-1. Writer 取得 lock 後，把要處理的檔案從 `dirty/`、`requests/pending/` 原子改名到 `processing/` 下（檔名加上 `run_id`），才開始讀取與處理。
+1. Writer 取得 lock 後，先把上一個 run 遺留在 `processing/` 的檔案放回 pending（見第 6 點），再把本次要處理的檔案從 `dirty/`、`requests/pending/` 原子改名到 `processing/` 下才開始讀取與處理：marker 命名為 `<run_id>--dirty--<key>.json`，request 命名為 `<run_id>--request--<request_id>.yaml`；`run_id` 與 `request_id` 使用同一個格式（見下方 request 的說明），`key` 為 64 位小寫十六進位。`dirty/` 與 `requests/pending/` 中檔名不完全符合協定格式的檔案（包含大寫、非 ASCII 數字或結尾多出換行的名稱）不屬於這個協定，所有程序一律忽略，也不計入 pending work；`processing/` 中檔名無法辨識的檔案（包含 `run_id` 格式不符的）例外，依下方「損壞的 pending 檔案」處理。
 2. 多筆 request 合併：
    - `operation`：任一筆為 `rebuild` 時，合併結果為 `rebuild`（scope 為 `all`）；否則為 `reconcile`。
    - `scope`：任一筆為 `all` 時，合併結果為 `all`；否則 `sources` 取聯集。
    - `reasons` 取聯集。
    - DB 不存在時，不論合併結果是 `reconcile` 或 `rebuild`，一律執行 5.5 的首次建置流程。
 3. 只處理部分 source 的執行（例如 `reconcile --source X`），只認領 `operation: reconcile` 且 scope 完全被涵蓋的 request；`scope: all` 的 request 只能由完整範圍的執行認領；`operation: rebuild` 的 request 只能由 rebuild 認領。
-4. 執行成功時，只刪除本次認領、且已涵蓋的 processing 檔案；執行期間新出現在 `dirty/` 或 `requests/pending/` 的檔案不受影響。
-5. 執行失敗時，把本次認領的 request 改名回 `requests/pending/`；dirty marker 也改名回 `dirty/`，但若 `dirty/` 已有同一份文件的新 marker，則刪除舊的那份。
-6. Writer 中途結束時，下一個取得 lock 的 writer 把遺留的 `processing/*` 視為 pending 重新處理。
+4. 一次執行包含兩個階段：full-sync 階段（reconcile 或 rebuild）與 marker 階段（6.6 的 `incremental`）。哪些階段會執行，取決於各 track 的退避期限與 DB 狀態（見下方「Pending work 的 track 歸屬與認領資格」）；沒有執行的階段，其認領的檔案一律放回或留在原處。
+5. Writer 先在記憶體中算出每個認領檔案的處置（刪除、放回、留在 `processing/`），停止 heartbeat 並成功寫入最後的 idle status（6.7）之後，才實際套用處置：
+   - 執行成功：只刪除本次認領、且已涵蓋的 processing 檔案；marker 只有在同步核心明確回報該路徑為 `completed`（6.6）時才刪除。執行期間新出現在 `dirty/` 或 `requests/pending/` 的檔案不受影響。
+   - 執行失敗：把本次認領的 request 改名回 `requests/pending/`；dirty marker 也放回 `dirty/`，但若 `dirty/` 已有同一個 key 的新 marker，則刪除舊的那份。放回 marker 時使用不覆蓋的 `link`，確保不會蓋掉較新的 marker。
+   - 最後的 status 寫入失敗：不套用任何處置，本次認領的檔案全部留在 `processing/`，由下一個 writer 放回後重跑。已 commit 的 DB 變更不回報成失敗（同步核心重複處理已 commit 的結果不會出錯），並寫入 log。
+   - 寫入最後的 status 之後、套用處置之前被終止：status 已是 idle；下一個 writer 放回並重跑同一批工作，不會留下沒有 pending work 的 `running` 或 `stale_worker`。
+   - 開始時寫入 `running` status 失敗：不執行任何同步核心，認領的檔案全部留在 `processing/`。
+6. Writer 中途結束時，下一個取得 lock 的 writer 把遺留的 `processing/*`（檔名可辨識者）視為 pending 重新放回：request 改名回 `requests/pending/`，marker 放回 `dirty/`（`dirty/` 已有同一個 key 的 marker 時刪除舊的那份），放回後才開始本次的認領。
+
+**損壞的 pending 檔案**
+
+任何一種損壞都不得讓 writer 崩潰，也不得被靜默丟棄。writer 一律把它轉成保守的 full-sync 工作，工作成功之前不刪除原檔：
+
+| 損壞的檔案 | 轉換成的工作 | 刪除條件 | 失敗時 |
+|---|---|---|---|
+| `requests/pending/` 中無法解析的 request（欄位缺漏、型別錯誤、沒有時區的時間戳等） | `rebuild`／`all`／`corrupt_request` | 該次 `rebuild` 成功 | 放回 `requests/pending/`，記 `full_sync` 失敗與退避 |
+| `dirty/` 中無法解析的 marker（包含 key 與 `path` 不一致） | `reconcile`／`all`／`corrupt_marker` | 完整範圍的 full sync 成功 | 依檔名放回 `dirty/`，記 `full_sync` 失敗與退避 |
+| `processing/` 中檔名可辨識、內容損壞的檔案 | 先依檔名放回 pending，再依上面兩列處理 | 同上 | 同上 |
+| `processing/` 中檔名無法辨識的檔案 | `rebuild`／`all`／`corrupt_processing` | 該次 `rebuild` 成功 | 原檔留在 `processing/`，不移動 |
+
+**DB 狀態分類**
+
+launcher、writer 與 reader（observed state、`doctor`）共用同一個唯讀判定，不取得任何 lock，也不改動 DB：
+
+| 狀態 | 條件 | 處理 |
+|---|---|---|
+| `missing` | DB 檔案不存在 | 任何 full sync 都走 5.5 的首次建置 |
+| `ok` | schema version 與目前版本相同，且為 WAL | 正常處理 |
+| `older` | schema version 可辨識，且小於目前版本 | 合併結果升級為 `rebuild`，`reasons` 加入 `schema_mismatch` |
+| `newer` | schema version 大於目前版本 | 不降版 |
+| `unrecognized` | 外來 SQLite、損壞或無法辨識；或可辨識為本工具的 DB，但不是 WAL | 保留檔案，不 rebuild、不覆寫（沿用 5.4 的 fail-closed 契約），由人工確認後移除 |
+
+`newer` 與 `unrecognized` 合稱 fatal。fatal 時：PostToolUse launcher 與手動 `index --paths` 只寫 marker，不建立任何 request；SessionStart launcher 依 6.9 照常建立 request（留待修復後處理）；所有 launcher、writer 釋放後的重新檢查、worker 逾時後的重新檢查（6.4）一律不啟動 worker，避免 worker 反覆執行必然失敗的工作；observed state 為 `unavailable`（6.7）；`doctor` 給出人工處理指示；writer 的記帳見 6.6。
+
+DB 為 `missing` 或 `older`，而 pending 只有 marker、沒有 request（例如 launcher 在寫完 marker 與建立 request 之間被終止）時，detached worker 與手動 `reconcile`／`rebuild` 的 writer 會在記憶體中合成一筆 full-sync 工作（`missing` → `reconcile`／`all`／`no_index`，走首次建置；`older` → `rebuild`／`all`／`schema_mismatch`），在同一次持有 lock 的期間先完成 full sync，再處理 marker。合成的工作不落檔；失敗時照常記錄 `full_sync` 失敗與退避，marker 放回 `dirty/`。手動 `index --paths` 不合成、不執行 full sync（6.2）。
+
+**Pending work 的 track 歸屬與認領資格**
+
+track 歸屬：可解析的 request、損壞的 request、損壞的 marker、檔名無法辨識的 processing 檔屬於 `full_sync`；可解析的 marker（包含 `processing/` 中的）屬於 `incremental`。DB 為 `missing` 或 `older` 時，可解析的 marker 也必須先完成 `full_sync`。
+
+到期判定（launcher、writer 釋放後的重新檢查、`UserPromptSubmit`、worker 逾時後的重新檢查共用）：DB 為 fatal 時沒有任何 track 到期；`full_sync` 到期的條件是：有 `full_sync` 工作（或 DB 為 `missing`／`older` 且有 marker），而且已過 `full_sync` 的退避期限；`incremental` 到期的條件是：DB 為 `ok`、有可解析的 marker，而且已過 `incremental` 的退避期限。兩個條件缺一不可。`status.json` 不存在或無法解析時，兩條 track 都視為已到期。
+
+認領與階段資格分開：writer 可以一次原子認領全部 marker，但哪些階段會執行由下表決定；沒有執行的階段，其認領的檔案（包括損壞的 marker、損壞的 request、檔名無法辨識的檔案）一律放回或留在原處，不記失敗。手動 `--ignore-backoff` 視同兩條 track 都已到期，只對手動 `reconcile`／`rebuild` 有效。
+
+| 執行種類 | DB 狀態 | full-sync 階段 | marker 階段 | 可認領 `rebuild` 與損壞檔 | 可認領 `scope: all` | 認領 marker |
+|---|---|---|---|---|---|---|
+| detached worker | `ok` | `full_sync` 到期且有 full-sync 工作 | `incremental` 到期 | 是 | 是 | 任一階段有資格時 |
+| detached worker | `missing`／`older` | `full_sync` 到期（有 request 或 marker） | 同一次持有 lock 的期間 full sync 成功，且 `incremental` 到期 | 是 | 是 | full-sync 階段有資格時 |
+| detached worker | fatal | 否（記帳見 6.6） | 否 | — | — | 否 |
+| 手動 `reconcile`（無 `--source`） | `ok` | 到期或帶 `--ignore-backoff` | 到期或帶 `--ignore-backoff` | 否 | 是 | 任一階段有資格時 |
+| 手動 `reconcile`（無 `--source`） | `missing`／`older` | 到期或帶 `--ignore-backoff` | 同 detached worker 的 `missing`／`older` 列；帶 `--ignore-backoff` 時視同已到期 | 是（合併結果為首次建置或升級的 `rebuild`） | 是 | full-sync 階段有資格時 |
+| 手動 `reconcile --source` | `ok` | 到期或帶 `--ignore-backoff` | 到期或帶 `--ignore-backoff` | 否 | 否 | 任一階段有資格時 |
+| 手動 `reconcile --source` | `missing`／`older` | 否：部分範圍不能首次建置或升級，自己的 request 留在 pending，釋放後依 `full_sync` 退避喚醒 worker | 否 | 否 | 否 | 否 |
+| 手動 `rebuild` | `ok`／`missing`／`older` | 到期或帶 `--ignore-backoff` | 同 detached worker；帶 `--ignore-backoff` 時視同已到期 | 是 | 是 | full-sync 階段有資格時 |
+| 手動 `reconcile`／`rebuild` | fatal | 否（記帳見 6.6） | 否 | — | — | 否 |
+| 手動 `index --paths` | 任一 | 否 | 只有 `ok` 且 `incremental` 到期（6.2） | 否 | 否 | 只有 `ok` 且 `incremental` 到期 |
 
 ### 6.4 喚醒機制與 lock 釋放流程
 
@@ -611,7 +684,7 @@ Dirty marker 與 reconcile request 都放在 DB 外，因為取不到 lock 的�
 
 1. Writer 完成工作後先釋放 lock。
 2. 釋放後重新列出 `dirty/`、`requests/pending/` 與遺留的 `processing/*`。
-3. 若仍有 pending work，且退避期限已過（6.8），依下方的 wake token 規則啟動 detached worker。
+3. 依 6.3 的到期判定：DB 不是 fatal，且有對應 track 已過退避期限（6.8）的 pending work 時，依下方的 wake token 規則啟動 detached worker。最後的 status 寫入失敗或套用處置失敗（6.6）時，本次不做這項喚醒，等下一次外部觸發。
 
 任何在步驟 2 之前出現的 marker 會被這次檢查看到；在步驟 2 之後出現的 marker，其 hook 嘗試取 lock 時要嘛成功（自行處理），要嘛遇到另一個 writer（該 writer 釋放時同樣會重新檢查）。因此 pending work 不會在沒有任何程序負責的情況下留下。
 
@@ -629,7 +702,7 @@ Dirty marker 與 reconcile request 都放在 DB 外，因為取不到 lock 的�
   - 存在且未過期：不啟動。
   - 存在且已過期（`created_at` 超過 `stale_seconds`）：以新 token 取代，再啟動 worker。
 - **刪除 token**：一律在 guard lock 內讀取 `wake.token`，只有 `token_id` 等於自己持有的值時才刪除；不相等表示 token 已被取代，不做任何動作。
-- **Worker**：以設有上限的方式等待 writer lock（`lock_wait_seconds`）。取得 lock 後依上述規則刪除自己的 token，再處理 pending work，最後依上方流程釋放並重新檢查。等待逾時時同樣只刪除自己的 token 後結束，pending work 保留。
+- **Worker**：以設有上限的方式等待 writer lock（`lock_wait_seconds`）。取得 lock 後依上述規則刪除自己的 token，再處理 pending work，最後依上方流程釋放並重新檢查。等待逾時時：先依上述規則刪除自己的 token，再重新列出 pending work；DB 不是 fatal 且有對應 track 已過退避期限的工作時，再做一次完整的 wake token 規則（同樣受 `guard_wait_ms` 限制），然後結束，pending work 保留。這一步避免「釋放 lock 的 writer 看到舊 token 而不啟動，緊接著等待中的 worker 逾時並刪除 token」造成 pending work 無人負責。
 - **啟動失敗**：launcher 啟動 detached worker 失敗時，只能依上述規則刪除自己剛建立的 token。
 - 被暫停後恢復的舊 worker，即使 token 已被取代，仍可能取得 writer lock 並處理 pending work；writer lock 保證同一時間只有一個 writer，因此不影響正確性。
 
@@ -684,15 +757,51 @@ PostToolUse 取不到 lock、`UserPromptSubmit`、`SessionStart` 看到 pending 
 | `partial` | 部分認領的文件未能處理（所屬 source 列舉失敗、帶有 planned_error、無法從本次規劃還原等） | 只刪除執行結果明列為已處理的 marker，其餘依 6.3 改名回 `dirty/` | +1 |
 | `failed` | DB transaction 失敗等 | 本次認領的 marker 全部依 6.3 改名回 `dirty/`（重跑是安全的） | +1 |
 
-incremental 的結果只依本次認領的目標文件判定；與目標無關的全域 discovery／ownership 不完整屬於 `full_sync` 的責任，不影響 incremental 的分類。「已處理」以正向證明表示：執行結果列出確定處理完成的 document identity（內容未變而不寫入、刪除、寫入、寫入 `ingest_errors` 都算已處理），Plan 2b 只刪除明列的 marker，沒有列出的一律保留。
+incremental 的結果只依本次認領的目標路徑判定；與目標無關的全域 discovery／ownership 不完整屬於 `full_sync` 的責任，不影響 incremental 的分類。marker 的完成條件由同步核心以同一份分類逐一回報，而不是由呼叫端自行推算。每個 marker 路徑只會是下列兩種之一，且只有 `completed` 的 marker 會被刪除：
+
+- `completed`：該路徑對應到的每個 document identity 都已處理（內容未變而不寫入、刪除、寫入、寫入 `ingest_errors` 都算已處理）或已確認不是文件（例如存在但被 exclude）；或路徑可證明不屬於任何來源（對應到零個 identity，且不位於任何列舉失敗的 scan root 之下，也不位於任何 `ambiguous`／`git_error` repo 之下）。
+- `unresolved`：任一對應的 identity 被 blocked（帶有 `planned_error`、`root_path` 為 `None`、不在本次規劃中）或所屬 source 無法列舉；或對應到零個 identity，但路徑位於列舉失敗的 scan root 之下，或位於 `ambiguous`／`git_error` repo 之下。同一個 scan root 內與壞 repo 無關的路徑不受影響。
+
+只要有 `unresolved` 的路徑，incremental 的結果就是 `partial`。「已處理」以正向證明表示：沒有被明確回報為 `completed` 的 marker 一律保留。
 
 不變式：
 
 - 每次執行，每條 track 的 `consecutive_failures` 最多增加 1，不依失敗的 root 或 marker 數量累加。
 - 成功的 incremental 執行清除 `incremental` 的失敗狀態；不得清除 `full_sync` 尚未恢復的失敗。
-- `full_sync` 只有完整範圍的 reconcile 或 rebuild 成功才會歸零；部分 source 的成功執行不歸零。
+- `full_sync` 只有完整範圍的 reconcile 或 rebuild 成功才會歸零；部分 source 的成功執行不歸零，而且 `full_sync` 的 track 狀態（`last_result`、`consecutive_failures`、`next_retry_after`、原因與 `failed_sources`）完全不變，避免隱藏既有的失敗。
 - 兩次 incremental 失敗之間只要有一次成功的 incremental 執行，連續失敗次數就從頭計算。
 - 退避依目前要重試的工作所屬 track 計算（6.8）。
+
+**取得 lock 後的 `deferred`**：writer 已持有 lock，卻從同步核心得到 `deferred` 時，只有實際認領並放回工作的那條 track 記一次 `failed`（保留原 `reason_code`）並設定退避；`lock_busy`（沒有取得 lock）不記失敗。對外的 outcome 仍是 `deferred`（exit 0），track 的 `last_result` 記為 `failed`。這個對應避免「某筆 pending work 每次都無法處理、卻沒有失敗記帳與退避」造成 worker 被無限喚醒。
+
+**status 寫入失敗**：
+
+- 開始時寫入 `running` status 失敗：不執行任何同步核心，outcome 為 `failed`、`reason_code: state_write_failed`，本次結束後不做 6.4 的喚醒。
+- 最後的 status 寫入失敗，或套用處置中途失敗：outcome 仍依下方的合併規則由同步核心的結果決定（不把已 commit 的 DB 變更改報成失敗），但本次結束後不做喚醒，等下一次外部觸發復原；已套用的處置不回退，其餘檔案留在 `processing/`，並寫入 log。
+
+**合併 outcome**：一次執行可能包含 full-sync 與 marker 兩個階段，每個階段的狀態為「已執行」（帶有上方的結果分類）、`skipped_backoff`（仍在退避期限內）、`skipped_unavailable`（因 DB 狀態而不能執行，原因為 `no_index`、`schema_mismatch` 或 `schema_newer`），或 `not_needed`（沒有工作）。「主要階段」：手動 `reconcile`／`rebuild` 為 full-sync 階段，手動 `index --paths` 為 marker 階段，detached worker 沒有主要階段。對外 outcome 依序套用第一條成立的規則：
+
+| 順序 | 條件 | outcome | reason_code |
+|---|---|---|---|
+| 1 | 任一階段 `failed` | `failed` | 該階段的 reason；兩段都 failed 取 full-sync 階段 |
+| 2 | 任一階段 `partial` | `partial` | 同上 |
+| 3 | 任一階段為取得 lock 後的 `deferred` | `deferred` | 該階段的 reason |
+| 4 | 主要階段 `skipped_unavailable` | `deferred` | 該階段的 reason |
+| 5 | 主要階段 `skipped_backoff` | `deferred` | `backoff` |
+| 6 | 任一階段 `completed_with_errors` | `completed_with_errors` | 無 |
+| 7 | 任一階段 `succeeded` | `succeeded` | 無 |
+| 8 | 任一階段 `skipped_unavailable` | `deferred` | 該階段的 reason；兩段都是時取 full-sync 階段 |
+| 9 | 所有需要執行的階段都 `skipped_backoff` | `deferred` | `backoff` |
+| 10 | 兩段都 `not_needed` | `succeeded` | 無 |
+
+`backoff` 與 `state_write_failed` 是這張表新增的 `reason_code`，只用於對外回報，不寫入 DB。回報的 `next_retry_after` 是執行後仍在退避期限內的 track 中最早的期限，沒有則為空。`deferred` 一律以 exit 0 結束。
+
+**DB 無法使用時的記帳**：writer 取得 lock 後判定 DB 為 fatal（6.3）時，不認領任何 marker 與 request（request 留在 `requests/pending/`），也不執行任何同步核心：
+
+- 同一階段內，backoff 優先於 unavailable：有 full-sync request（手動 `reconcile`／`rebuild` 自己剛建立的，或 pending 中的），且 `full_sync` 仍在退避期限內、又沒有手動 `--ignore-backoff` 時，該階段為 `skipped_backoff`，不再增加失敗次數。
+- 有 full-sync request，且 `full_sync` 已到期或帶有 `--ignore-backoff` 時，`full_sync` 記一次 `failed`（`reason_code` 為 `schema_newer` 或 `schema_mismatch`）、`consecutive_failures` 加 1、設定 `next_retry_after`，該階段為 `skipped_unavailable`；status 照常先寫 `running`，再寫最後的 idle。
+- 只有一般 marker、沒有 full-sync request（在途的 detached worker）時，不記帳也不寫 status；full-sync 階段為 `not_needed`，marker 階段為 `skipped_unavailable`，outcome 依上表第 8 列回報 `deferred`。
+- 一律不做 6.4 的喚醒。
 
 ### 6.7 Status file 與 observed state
 
@@ -702,20 +811,36 @@ Writer 以原子方式更新 `state/status.json`，內容包含：`run_id`、`st
 
 兩條 track 的 `last_result` 只由各自的工作更新，規則見 6.6。
 
+**Heartbeat**：writer 在寫入 `running` 後啟動 heartbeat 執行緒，每 5 秒更新一次 `heartbeat_at`，涵蓋 full-sync 與 marker 兩個階段；逾時門檻為 60 秒。這兩個值是常數，不開放設定。程序內對 status 的寫入以 mutex 序列化。正常結束時必須先通知 heartbeat 執行緒停止並等它結束，才寫入最後的 idle status，避免晚到的 heartbeat 把 `idle` 覆寫回 `running`。
+
+**時間戳**：status、marker、request、wake token 中所有時間戳都必須帶有 UTC offset；出現沒有時區的時間戳視為該檔損壞（status 見下表第 2 列，其餘見 6.3 與 6.4）。寫入這些時間戳的程式遇到沒有時區的 datetime 時直接拒絕，不會把它當成本機時間轉換。未來的時間戳只影響到期判定，本身不增加失敗次數。等號邊界一律是「仍有效」：`heartbeat_at` 與現在相差剛好 60 秒（不論過去或未來）仍視為 `running`，超過才是 `stale_worker`。
+
 **Observed state 判定順序**（reader 依序檢查，採用第一個成立的結果）：
 
 | 順序 | 條件 | observed state | reason |
 |---|---|---|---|
-| 1 | DB 不存在、無法開啟或 schema version 不相容 | `unavailable` | `no_index`／`schema_mismatch` |
-| 2 | `state: running` 且 heartbeat 未逾時 | `running` | — |
-| 3 | `state: running` 但 heartbeat 已逾時 | `failed` | `stale_worker` |
-| 4 | `full_sync.last_result` 為 `failed` 或 `partial` | `failed` | `full_sync_failed` |
-| 5 | `incremental.last_result` 為 `failed` | `failed` | `incremental_failed` |
-| 6 | 有 pending work：`requests/pending/`、`dirty/` 或 `processing/` 中有任何檔案 | `requested` | `reconcile_request`／`dirty_markers` |
-| 7 | `last_clean_generation` 尚未設定 | `requested` | `never_reconciled` |
-| 8 | 以上皆不成立 | `clean` | — |
+| 1 | DB 狀態（6.3）不是 `ok` | `unavailable` | `missing` → `no_index`；`older`、`unrecognized` → `schema_mismatch`；`newer` → `schema_newer` |
+| 2 | `status.json` 存在但無法解析 | `failed` | `status_corrupt` |
+| 3 | `state: running` 且 heartbeat 未逾時 | `running` | — |
+| 4 | `state: running` 但 heartbeat 已逾時（包含 `heartbeat_at` 比現在晚超過 60 秒） | `failed` | `stale_worker` |
+| 5 | `full_sync.last_result` 為 `failed` 或 `partial` | `failed` | `full_sync_failed` |
+| 6 | `incremental.last_result` 為 `failed` 或 `partial` | `failed` | `incremental_failed` |
+| 7 | 有 pending work：`requests/pending/`、`dirty/` 或 `processing/` 中有符合 6.3 檔名協定的檔案（包含損壞的 pending 檔案） | `requested` | `reconcile_request`（有 full-sync 工作）／`dirty_markers` |
+| 8 | `last_clean_generation` 尚未設定 | `requested` | `never_reconciled` |
+| 9 | 以上皆不成立 | `clean` | — |
 
 Reader（hook、MCP、search CLI）只能讀 status、request 與 marker，**不能**嘗試取得 flock，也不能改寫任何狀態檔；若用 flock 檢查是否有 writer，reader 短暫持有 lock 的瞬間會讓真正的 writer 因取不到 lock 而延後。`stale_worker` 只是唯讀判斷，下一個真正取得 writer lock 的程序負責復原 `processing/*`、更新正式狀態並執行重試。Heartbeat 逾時門檻必須高於正常更新間隔，並在實際的睡眠與喚醒情境中測試。
+
+`status.json` 無法解析時，reader 回報 `failed`／`status_corrupt`，不改動任何檔案；只有取得 writer lock 的程序能以初始狀態重建它並寫入 log。`doctor` 在這個狀態下 exit 1。
+
+**唯讀探測的檔案副作用**：reader 與 launcher 判定 DB 狀態時，採用兩階段判定：先以 immutable 連線只確認主檔是否帶有本工具的 `meta`，再以 `mode=ro` 連線讀取 schema version 與 journal mode。保證如下：
+
+- `missing`：不建立任何檔案，包括 DB 所在的目錄。
+- `unrecognized`（外來 SQLite、截斷或損壞）：第一階段即拒絕；DB 目錄的檔案集合、主檔內容與 mtime 完全不變，不出現 `-wal`、`-shm`。
+- `unrecognized`（可辨識為本工具，但不是 WAL）：主檔內容與 mtime 不變，不出現 `-wal`、`-shm` 或其他檔案。
+- `ok`、`older`、`newer`（可辨識為本工具的 WAL DB）：允許 SQLite 管理 `-wal`、`-shm`；主檔內容與 mtime 不變，除這兩個檔案外不出現其他檔案。
+
+DB 位於 `state_dir` 之外時，整個 `state_dir` 的檔案集合、內容與 mtime 在 reader 執行前後完全不變。DB 位於 `state_dir` 之內時，具名的協定狀態檔（`writer.lock`、`wake.lock`、`wake.token`、`status.json`，以及 `dirty/`、`requests/`、`processing/`、`logs/` 內的檔案）與 DB 主檔的內容和 mtime 不變，唯一允許新增的是該 DB 自己的 `-wal`、`-shm`。
 
 **通知去重鍵**：`notice_key = (status_generation, observed_state, reason)`。reader 把 `running` 觀察成 `failed`／`stale_worker` 時，雖然無權更新 `status_generation`，`notice_key` 仍會改變，因此可以再次通知。
 
@@ -727,20 +852,22 @@ Reader（hook、MCP、search CLI）只能讀 status、request 與 marker，**不
 delay = min(base_delay * 2^(consecutive_failures - 1), max_delay)
 ```
 
+- `base_delay` 為 30 秒、`max_delay` 為 1800 秒，兩者是常數，不開放設定。計算以飽和方式進行：連續失敗次數大到讓延遲必然達到上限時直接回傳上限，不計算任意大的次方；次數小於或等於 0 時延遲為 0。`status.json` 中損壞的極大或負數整數因此不會造成溢位。連續失敗次數的運算有界；被更新且失敗的 track，記錄的次數上限為 1,000,000；沒有被更新的 track 原樣保留（6.6）。
 - 失敗的 worker 寫入該 track 的 `next_retry_after` 後直接結束，不自行重啟。
-- 依 pending work 的種類套用退避：request 套用 `full_sync` 的期限，dirty marker 套用 `incremental` 的期限。
-- 所有自動啟動的 worker（6.4 的喚醒、SessionStart、`UserPromptSubmit`）都受退避限制；只要有任一種 pending work 的期限已過就可以啟動，worker 只處理期限已過的那幾種工作，其餘保留。
-- `index --paths` 取得 lock 時，若 `incremental` 仍在退避期限內，只留下 marker，不處理。
+- 依 pending work 的種類套用退避：request 套用 `full_sync` 的期限，dirty marker 套用 `incremental` 的期限；DB 為 `missing` 或 `older` 時，marker 也套用 `full_sync` 的期限（6.3）。
+- 所有自動啟動的 worker（6.4 的喚醒、SessionStart、`UserPromptSubmit`、writer 釋放後與 worker 逾時後的重新檢查）都受退避限制；只要有任一種 pending work 的期限已過就可以啟動，worker 只處理期限已過的那幾種工作，其餘保留。DB 為 fatal（6.3）時一律不啟動。
+- 手動 `index --paths` 取得 lock 時，若 `incremental` 仍在退避期限內，只留下 marker，不處理，回報 `deferred`／`backoff`。
 - 系統沒有計時器：退避期限到了之後，要等下一次 PostToolUse、`UserPromptSubmit` 或 SessionStart 觸發才會啟動 worker。
 - 自動事件不能帶 `--ignore-backoff`。
-- 手動執行 `agent-context reconcile --ignore-backoff` 或 `agent-context rebuild --ignore-backoff` 可以略過等待（兩條 track 都適用）。
+- 手動執行 `agent-context reconcile --ignore-backoff` 或 `agent-context rebuild --ignore-backoff` 可以略過等待；在同一次持有 lock 的期間，`full_sync` 與後續 marker 階段的 `incremental` 兩條 track 都略過退避。`index --paths` 沒有這個旗標。
+- 時鐘不一致：`next_retry_after` 比現在晚超過 `max_delay`（時鐘回撥或損壞的未來時間戳）時視為已到期；剛好等於 `max_delay` 仍未到期。未來的時間戳本身不增加失敗次數。
 
 ### 6.9 SessionStart 協定
 
 `source` 為 `startup`、`resume`、`clear`、`fork` 時建立 request；`fork` 比照 `resume`，因為分支出的 session 啟動時磁碟內容可能已經改變，而多筆 request 會在認領時合併，額外成本很低。`compact` 不觸發 reconcile，只清空該 session 的注入去重紀錄（見 7.6）。
 
 1. Hook 依 6.3 建立 `scope: all`、`reasons: [session_start]` 的 request 紀錄。
-2. 若退避期限已過，依 6.4 的 wake token 規則啟動 detached worker，hook 立即返回。
+2. 若退避期限已過，依 6.4 的 wake token 規則啟動 detached worker，hook 立即返回。DB 為 fatal（6.3）時仍照常建立第 1 步的 request（留待修復後處理），但不啟動 worker。
 3. Reconcile 失敗時，request 依 6.3 改名回 pending，並更新失敗狀態供 `doctor` 顯示。
 
 Detached process 的要求：
@@ -976,7 +1103,9 @@ hook payload 的 `cwd` 套用 3.4 的歸屬流程；無法解析時只看 global
 | 第一輪建置失敗 | 不留下可被 reader 開啟的半成品 DB | 改名回 pending；重試時依 6.3 執行首次建置 | `full_sync` +1 | `unavailable` |
 | `index --paths` 的 transaction 失敗 | rollback，保留舊版本；marker 改名回 `dirty/` | 無（`index --paths` 不建立 request） | `incremental` +1 | `failed`（`incremental_failed`），下一次成功的 incremental 執行後恢復 |
 | `rebuild` 失敗後自動重試 | 重試時執行 `rebuild`，不是 `reconcile` | 改名回 pending，保留 `operation: rebuild` | `full_sync` +1 | `failed` |
-| writer 在 processing 階段被終止 | 未 commit 的 transaction 不生效；marker 留在 `processing/`，由下一個 writer 重新認領 | 不受影響（維持終止前的狀態） | 由下一個 writer 依其執行結果判定 | heartbeat 逾時後，reader 觀察為 `failed`（`stale_worker`） |
+| writer 認領後、DB commit 前被終止 | 未 commit 的 transaction 不生效；marker 與 request 留在 `processing/`，由下一個 writer 重新認領 | 不受影響（維持終止前的狀態） | 由下一個 writer 依其執行結果判定 | heartbeat 逾時後，reader 觀察為 `failed`（`stale_worker`） |
+| writer 在 DB commit 後、最後的 status 寫入前被終止 | 已 commit 的變更保留；認領的檔案留在 `processing/`，下一個 writer 放回並重跑，同步核心重複處理已 commit 的結果不會出錯 | 由下一個 writer 放回 pending 後重跑 | 由下一個 writer 依其執行結果判定 | heartbeat 逾時後，reader 觀察為 `failed`（`stale_worker`） |
+| writer 在最後的 status 寫入後、套用處置前被終止 | 已 commit 的變更保留；認領的檔案留在 `processing/`，下一個 writer 放回並重跑同一批工作 | 由下一個 writer 放回 pending 後重跑 | 本次結果已記入最後的 status（成功時歸零，失敗時已加 1）；下一個 writer 重跑後再依結果判定 | 依最後寫入的 status 判定，不會出現 `running` 或 `stale_worker` |
 
 ### 8.4 環境驗證
 
@@ -1090,6 +1219,17 @@ eval/
 ---
 
 ## 11. 修訂紀錄
+
+- v3.7（2026-10-08）：依 Plan 2b 跨程序同步協定的審查裁決修正（codex-reviewer，mailroom msg 1001、1004、1006、1008、1010；骨架於 msg 1012 通過審查）與使用者 2026-10-08 的決定。
+  - 6.2：PostToolUse、SessionStart、`UserPromptSubmit` 的 launcher 只寫 marker 或 request，並依 DB 狀態與退避喚醒 worker，不取得 writer lock、不同步執行同步核心（使用者決定）；只有 DB 為 `missing`、`older` 時建立 request，`newer`、`unrecognized` 不建 request 也不喚醒；新增手動 `index --paths` 依 DB 狀態的行為表。
+  - 6.3：marker 改以 canonical 路徑為 key；request 以 `link` 不覆蓋發布；新增損壞的 pending 檔案處理、DB 狀態分類與「只剩 marker 時合成 full-sync 工作」、track 歸屬與到期判定、認領矩陣；處置延後到最後的 status 寫入成功之後；固定 `request_id`／`run_id` 的檔名格式；批次操作中途失敗時仍 `fsync` 已動過的目錄。
+  - 6.4：釋放 lock 後的重新檢查改用到期判定，fatal DB 不喚醒；新增 worker 等待逾時後的交接與重新檢查。
+  - 6.6：marker 的完成條件由同步核心逐路徑回報；部分範圍的成功執行不改動 `full_sync`；新增取得 lock 後 `deferred` 的記帳、status 寫入失敗的處理、合併 outcome 表（新增 `backoff`、`state_write_failed` 兩個回報用 `reason_code`）、DB 無法使用時的記帳。
+  - 6.7：新增 heartbeat 的間隔、逾時門檻與停止順序；observed state 判定順序新增 `status_corrupt`，第 5、6 列涵蓋 `partial`；新增 UTC offset 要求（寫入端拒絕沒有時區的時間戳）與等號邊界；新增唯讀探測的檔案副作用契約。
+  - 6.8：退避參數固定為常數並以飽和方式計算；手動 `--ignore-backoff` 同時略過兩條 track；新增時鐘不一致的處理。
+  - 6.1：`reconcile`、`rebuild` 在退避期間回報 `deferred`／`backoff`；新增 `doctor` 的 exit code。
+  - 6.9：DB 為 fatal 時仍建立 request，但不啟動 worker。
+  - 8.3：補 writer 被終止的三個時間點（認領後、DB commit 後、最後的 status 寫入後）。
 
 - v3.6（2026-10-08）：依真實資料量測結果修正（使用者決定）。
   - 3.7：ownership resolver 指紋的拓撲部分，從「整個 slug index」縮小為「該文件自己的 `claude_slug` 對應的 slug」。每列納入 canonical 目錄字串；pre-read slug 與 `parse()` 的 hint 共用同一個 adapter 方法，每個 adapter 都要明確實作（codex-reviewer msg 993）。v3.5 的做法在真實資料上，每次執行都要對約 20,000 個目錄執行 git（約 505 秒）；這只涉及被引用的 slug，正確性不變。
