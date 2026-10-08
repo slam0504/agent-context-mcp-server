@@ -2067,7 +2067,7 @@ git commit -m "Add runtime state-file primitives, status.json and backoff" -m "A
 - Consumes: Task 1 的 `StateLayout`、`atomic_write_json`、`link_new`、`list_entries`、`fsync_dir`、`parse_utc`、`format_utc`、`Clock`。
 - Produces（與骨架相同，另補下列公開細節）：
   - `marker_key`、`PathMarker`、`new_marker(canonical_path, *, reason, tool, clock)`（算出 key 的建構輔助）、`write_marker`（key 與 path 不符或路徑非絕對 → `ValueError`）。
-  - `Request`、`create_request`（`rebuild` 必須 `scope: all`、`scope` 與 `sources` 必須一致，否則 `ValueError`）、`new_request_id(clock)`、`new_run_id(clock)`（兩者格式固定為 `YYYYMMDDTHHMMSSffffffZ-<16 位小寫十六進位>`，即 `[0-9]8T[0-9]12Z-[0-9a-f]16`，不含連續的 `-`，所以 `--` 可作為 processing 檔名的分隔）。
+  - `Request`、`create_request`（`rebuild` 必須 `scope: all`、`scope` 與 `sources` 必須一致，否則 `ValueError`）、`new_request_id(clock)`、`new_run_id(clock)`（兩者格式固定為 `YYYYMMDDTHHMMSSffffffZ-<16 位小寫十六進位>`，即 `[0-9]{8}T[0-9]{12}Z-[0-9a-f]{16}`，不含連續的 `-`，所以 `--` 可作為 processing 檔名的分隔）。
   - `Claimed`、`ClaimedMarker`、`ClaimedRequest`、`UnknownProcessing`、`RecoveryReport`、`claim`、`MergedRequest`、`merge_claimed`、`synthesize_full_sync`、`Disposition`、`FullSyncVerdict`、`decide`、`apply_dispositions`、`recover_orphans`、`PendingSummary`、`pending_summary`。
 - 檔名協定（`pending.py` 模組 docstring 同樣說明）。因為檔名不符的檔案會被忽略，ID 格式就是 wire protocol：正規表示式只用 `[0-9]`（不用會匹配全形或阿拉伯數字的 `\d`），比對一律 `fullmatch`（`$` 會接受結尾多出的換行）；`new_request_id`／`new_run_id` 以 `require_utc` 取時間，naive clock 直接 `ValueError`：`dirty/<64 hex>.json`、`requests/pending/<request_id>.yaml`、`processing/<run_id>--dirty--<key>.json`、`processing/<run_id>--request--<request_id>.yaml`。`dirty/` 與 `requests/pending/` 中檔名不符的檔案不屬於協定，`claim` 與 `pending_summary` 一律忽略；`processing/` 中檔名無法辨識的檔案回報為 `unknown`。
 - 目錄 `fsync`：`claim`、`apply_dispositions`、`recover_orphans` 都在動手之前登記要改動的目錄（`synced_dirs`），所以中途某個 rename／unlink 失敗時，已經完成的搬移與刪除仍會 `fsync` 對應目錄，並重新引發原本的錯誤；認領到一半失敗留在 `processing/` 的檔案，由下一個 writer 的 `recover_orphans` 放回。
@@ -2736,14 +2736,14 @@ def test_names_that_are_not_exactly_the_wire_format_are_not_protocol_files(layou
     request_id = new_request_id(clock)
     key = marker_key(Path("/w/a"))
     bad_request_names = [
-        request_id.upper() + ".yaml",
+        request_id[:-1] + "A" + ".yaml",
         "\u0662" + request_id[1:] + ".yaml",
         request_id + ".yaml\n",
         request_id[:-1] + ".yaml",
         request_id + "0.yaml",
         request_id + ".yml",
     ]
-    bad_marker_names = [key.upper() + ".json", key[:-1] + ".json", key + ".json\n", key + "0.json", key + ".yaml"]
+    bad_marker_names = [key[:-1] + "A" + ".json", key[:-1] + ".json", key + ".json\n", key + "0.json", key + ".yaml"]
     for name in bad_request_names:
         (layout.requests_pending_dir / name).write_text("operation: rebuild\n", encoding="utf-8")
     for name in bad_marker_names:
