@@ -122,7 +122,7 @@
 
 **C9 request 發布。** 暫存檔 → `fsync` → `os.link(tmp, final)`（不覆蓋）→ 刪暫存檔 → `fsync` 目錄。
 
-**C10 手動執行與退避。** 手動 `reconcile`／`rebuild` 一律先建立 request（spec 6.3），沒帶 `--ignore-backoff` 且 `full_sync` 在退避期限內 → `deferred`／`backoff`（runtime 的 `CoordinatorReason`，不擴充 `store.sync.ReasonCode`；見 C16），exit 0，JSON 帶 `next_retry_after` 與提示；帶旗標 → 同一個 lease 內兩條 track 都略過退避。手動 `index --paths` 在 `incremental` 退避期限內 → 只留 marker，回 `deferred`／`backoff`。手動 `reconcile --source <id>` 在建立 request 之前先以目前設定驗證每個 id：有不存在的 id → `failed`／`config_error`（exit 2），不建立 request，DB 存在與否都一樣；驗證之後、執行之前 id 消失（discovery 改變）而核心回 `config_error` 時，coordinator 刪除這個指令自己建立的 request（以 `request_id` 辨認），不放回 pending，也不動別人的 request。
+**C10 手動執行與退避。** 手動 `reconcile`／`rebuild` 一律先建立 request（spec 6.3），沒帶 `--ignore-backoff` 且 `full_sync` 在退避期限內 → `deferred`／`backoff`（runtime 的 `CoordinatorReason`，不擴充 `store.sync.ReasonCode`；見 C16），exit 0，JSON 帶 `next_retry_after` 與提示；帶旗標 → 同一個 lease 內兩條 track 都略過退避。手動 `index --paths` 在 `incremental` 退避期限內 → 只留 marker，回 `deferred`／`backoff`。手動 `reconcile --source <id>` 在建立 request 之前先以目前設定驗證每個 id：有不存在的 id → `failed`／`config_error`（exit 2），不建立 request，DB 存在與否都一樣；驗證之後、執行之前 id 才消失（discovery 改變）時，核心照 C23 略過它並處理其餘的 id，request 被刪除，這個指令回報 `failed`／`config_error`（exit 2），`full_sync` 記一次失敗。
 
 **C11 launcher 不同步執行同步核心**（取代 r1 Task 7 的「取得 lock 就在同一程序執行」，該寫法也會因 nested lock 回 busy 而無法運作）。spec 6.2 v3.7：PostToolUse launcher 寫 marker → 依 C5 的 `classify_db`：`missing` 建立 `reconcile`／`all`／`no_index` request、`older` 建立 `rebuild`／`all`／`schema_mismatch` request、`ok` 不建 request、fatal 不建 request 也不喚醒 → 非 fatal 時依對應 track 的退避做 wake election → 立刻返回；不嘗試取得 writer lock。手動 `agent-context index --paths` 寫 marker 後同步呼叫 coordinator。
 
@@ -182,6 +182,12 @@
 - 只有一般 marker、沒有 full-sync request（在途 worker）→ 不記帳；full-sync 階段為 `not_needed`、marker 階段為 `skipped_unavailable(reason)`，依 C16 第 8 列回 `deferred`／對應 reason。只有損壞的 marker，或只有檔名無法辨識的 `processing/` 檔案（它們不是 request：`summary.requests == 0`）→ 同樣不記帳、不寫 status，但它們是無法進行的工作，所以 full-sync 階段是 `skipped_unavailable(reason)`，不是 `not_needed`；不可因為「不記帳」就回 `succeeded`。
 - 有記帳時照 C15 寫 `running` → final status；沒有記帳時不寫 status。release 後一律不喚醒。
 - 對外 `CoordinatorResult` 依 C16：主要階段 `skipped_unavailable` → `deferred`／對應 reason；`skipped_backoff` → `deferred`／`backoff`。例外（C16 R4）：手動 `reconcile`／`rebuild` 遇到 fatal DB 時，不論記帳與否、是否仍在退避，對外一律 `failed`／`schema_newer` 或 `schema_mismatch`（exit 1）；退避只影響要不要再 +1，不影響對外的 outcome。
+
+**C23 source 範圍 request 的過期 id（codex-reviewer 第二輪審查；補充 C8、C15、C22）。** 部分範圍（`scope: sources`）的 request 可能比它的 source 活得久：來源被移除、discovery 的結果改變，或 request 因 DB 為 `missing`／`older`／fatal、lock 忙碌而等了很久才輪到某個程序。要求：request 內已不在規劃中的 id 永遠不能讓它被放回 pending 重試，結果不取決於 DB 狀態，也不取決於由誰執行。機制：
+- Plan 2a 的 `reconcile_locked` 新增選用的關鍵字 `skip_unknown_sources: bool = False`，預設仍是原本的 `config_error`（Plan 2a 的測試與語意不變）；為真時，不在目前規劃中的 id 被略過、不算錯誤，其餘的 id 照常 reconcile；略過的 id 以排序、去重後記在新的 `RunResult.skipped_sources: tuple[str, ...] = ()`（只增不改）。所有 id 都不存在時什麼都不 reconcile，outcome 為 `succeeded`、`clean` 為 `False`、`index_generation` 不動。
+- coordinator 對 source 範圍的合併工作一律以 `skip_unknown_sources=True` 呼叫（worker 與手動一樣，不多做任何一次 `plan_run`）；有略過的 id 就寫一行 worker log 列出它們。request 的處置走一般的 `decide`／`apply_dispositions`：已知 source 全部成功即視為完成而刪除（過期的 id 隨之被終止，不放回）；已知 source 真的失敗時才放回，下一次仍會略過過期的 id。一筆過期的 request 與有效的 request 合併時，不拖累有效的 request。
+- DB 為 `missing`／`older` 時部分範圍的手動執行是 `skipped_unavailable`，request 留在 pending，由下一個 worker 的首次建置／升級（完整範圍）認領並刪除；fatal DB 修復後與 lock 忙碌後交接給 worker 的情況，同樣由那個 worker 以略過的方式處理。
+- 手動 `reconcile --source`：維持 C10 的「建立 request 之前先驗證」；驗證之後 id 才消失時，核心略過它，request 被刪除，但因為指令指名要它，coordinator 把這一階段的結果改為 `failed`／`config_error`（exit 2）、`full_sync` 記一次失敗（核心本身的 outcome 仍用來決定 request 的處置，所以 request 不會放回）。這個清理不再依賴「這個 run 自己建立的 request」。
 
 **C18 crash matrix 的注入方式（r2 審查第 5 項）。** `src/` 下的正式程式碼不得讀取環境變數來終止自己，也不得含任何測試用 kill hook。kill point 由 `tests/runtime/` 的子程序 helper 在子程序內 monkeypatch durable boundary（`write_marker`、`create_request`、`try_launch`／spawner、`reconcile_locked`／`rebuild_locked` 回傳點、處置套用函式、`write_status`）：被包住的函式完成後，由 helper 對自己送 `SIGKILL`。環境變數只用來告訴測試 helper 要 patch 哪個 boundary。
 
@@ -4765,13 +4771,13 @@ git commit -m "Add wake token and guard lock" -m "try_launch elects at most one 
 
 | Task | 新增測試 | 其中 | 全套（Part A 結束時為 1131 個） |
 |---|---|---|---|
-| 5 | 14 | `test_sync_marker_paths` 11、`test_pipeline` +3 | 1145 |
-| 6 | 172 | `test_status_read` 9、`test_worklog` 10、`test_wake_logging` 4、`test_trigger` 8、`test_coordinator_matrix` 52、`test_coordinator` 31、`test_coordinator_damaged` 14、`test_coordinator_state_failures` 7、`test_coordinator_unavailable` 27、`test_heartbeat` 3、分層 +2 | 1317 |
-| 7 | 16 | `test_worker` 14、`test_worker_detached` 2 | 1333 |
-| 8 | 107 | `test_launch` 78、`test_launch_import_weight` 1、`test_cli_runtime` 24、`test_cli_sync` +2 | 1440 |
-| 9 | 35 | `test_concurrency` 13、`test_crash_matrix` 10、fault oracle +12 | 1475 |
+| 5 | 19 | `test_sync_marker_paths` 11、`test_sync_skip_unknown_sources` 5、`test_pipeline` +3 | 1150 |
+| 6 | 181 | `test_status_read` 9、`test_worklog` 10、`test_wake_logging` 4、`test_trigger` 8、`test_coordinator_matrix` 52、`test_coordinator` 31、`test_coordinator_damaged` 14、`test_coordinator_state_failures` 7、`test_coordinator_unavailable` 27、`test_heartbeat` 3、分層 +2 | 1331 |
+| 7 | 16 | `test_worker` 14、`test_worker_detached` 2 | 1347 |
+| 8 | 107 | `test_launch` 78、`test_launch_import_weight` 1、`test_cli_runtime` 24、`test_cli_sync` +2 | 1454 |
+| 9 | 35 | `test_concurrency` 13、`test_crash_matrix` 10、fault oracle +12 | 1489 |
 
-另以變異檢查確認關鍵斷言有效：對 43 處核心邏輯各植入一個錯誤（例如 heartbeat 停止時不 join、fatal DB 在退避期內仍記帳、手動 `reconcile` 可認領 `rebuild` request、outcome 表漏掉一列、source 範圍的執行把損壞 marker 併入工作、status 讀不到時改用初始狀態、marker 判定忽略 `blocked_repo_paths`、`full_scope` 取自認領能力、錯誤情況下仍做釋放後喚醒、launcher 讓 `ValueError` 逃出、略過 `recover_orphans`、worker 不釋放 token、detached 不開新 session、先套用處置再寫 final status、incremental 成功清除 `full_sync`、逾時 worker 不重新檢查、marker 一律視為完成、`--ignore-backoff` 只作用於 `full_sync`、先復原遺留檔案再讀 status、TOCTOU 時不刪自己的 request、略過 `--source` 的 id 驗證、手動 full sync 遇到 fatal DB 回 `deferred`、fatal 時把損壞 marker 當成 `not_needed`、把 `state_io_failed` 標成 `state_write_failed`），全部被測試抓到。過程中有一處發現測試太弱並修正：heartbeat 競爭測試最初讓 heartbeat 卡在 mutex 之內，但此時光靠 mutex 就能擋住晚到的覆寫，拿掉 `join` 也不會失敗；改成讓 heartbeat 停在**取 mutex 之前**才能區分兩者。
+另以變異檢查確認關鍵斷言有效：對 47 處核心邏輯各植入一個錯誤（例如 heartbeat 停止時不 join、fatal DB 在退避期內仍記帳、手動 `reconcile` 可認領 `rebuild` request、outcome 表漏掉一列、source 範圍的執行把損壞 marker 併入工作、status 讀不到時改用初始狀態、marker 判定忽略 `blocked_repo_paths`、`full_scope` 取自認領能力、錯誤情況下仍做釋放後喚醒、launcher 讓 `ValueError` 逃出、略過 `recover_orphans`、worker 不釋放 token、detached 不開新 session、先套用處置再寫 final status、incremental 成功清除 `full_sync`、逾時 worker 不重新檢查、marker 一律視為完成、`--ignore-backoff` 只作用於 `full_sync`、先復原遺留檔案再讀 status、不略過過期的 source id（核心預設行為被用在 request 上）、略過過期 id 後仍把 request 放回、手動 `--source` 略過 id 卻不回報、略過 `--source` 的 id 驗證、手動 full sync 遇到 fatal DB 回 `deferred`、fatal 時把損壞 marker 當成 `not_needed`、把 `state_io_failed` 標成 `state_write_failed`），全部被測試抓到。過程中有一處發現測試太弱並修正：heartbeat 競爭測試最初讓 heartbeat 卡在 mutex 之內，但此時光靠 mutex 就能擋住晚到的覆寫，拿掉 `join` 也不會失敗；改成讓 heartbeat 停在**取 mutex 之前**才能區分兩者。
 
 **相對骨架補上的細節（不改變任何契約）**
 - `runtime/worklog.py`（新）：capped log（`LOG_MAX_BYTES`、`open_capped_log`、`log_event`）。骨架把 `LOG_MAX_BYTES`／`open_capped_log` 放在 Task 7 的 `worker.py`，但 Task 6 的 coordinator 與 Task 8 的 launcher 都要寫 log（結轉項目 4），所以提前到 Task 6 並獨立成模組；`log_event` 吞掉所有例外（寫 log 不能成為 hook 或 worker 失敗的原因）。
@@ -4800,7 +4806,7 @@ git commit -m "Add wake token and guard lock" -m "try_launch elects at most one 
 
 | # | 裁決 | 計畫的改動 | 新增或改寫的測試 |
 |---|---|---|---|
-| 1 | `reconcile --source <不存在的 id>` 不得留下 request | `run_writer` 在建立 request 之前以 `_known_source_ids`（`plan_run`）驗證，回 `failed`／`config_error`（exit 2）；`_create_manual_request` 回傳自己的 `Request`，核心在驗證後才回 `config_error`（TOCTOU）時，`_branch_c` 把它的處置改成刪除，不動別人的 request。C10 補一句。 | `test_coordinator_sources.py`（DB `missing`／`ok` 各一、TOCTOU、別人的 request 不被刪）；`test_cli_runtime.py::test_reconcile_of_an_unknown_source_exits_2_and_leaves_no_request`；`test_cli_sync.py` 兩個 unknown-source 測試 |
+| 1 | `reconcile --source <不存在的 id>` 不得留下 request（第二輪審查擴大為：任何 source 範圍 request 的過期 id 都不得永遠重試，結果不取決於 DB 狀態或執行者） | 第一輪：`run_writer` 在建立 request 之前以 `_known_source_ids`（`plan_run`）驗證，回 `failed`／`config_error`（exit 2）。第二輪：以 C23 取代「只清除自己的 request」——`reconcile_locked(skip_unknown_sources=True)`＋`RunResult.skipped_sources`（Task 5），coordinator 對 source 範圍的工作一律這樣呼叫並記 log，request 走一般的 `decide`（已知 source 成功即刪除，過期的 id 隨之終止）；手動 `--source` 在核心略過 id 時回 `failed`／`config_error`（`full_sync` 記一次失敗）但 request 刪除；移除 `own_request`。DB `missing`／`older` 的 request 由下一個 worker 的首次建置／升級刪除。沒有第三次 `plan_run`。C10 改寫、新增 C23；spec 6.3／6.1 同步（Task 6 Step 6）。 | `test_sync_skip_unknown_sources.py`（Task 5，5 個）；`test_coordinator_sources.py`：`..._refused_before_a_request_is_published[missing|ok]`、`test_a_source_that_vanishes_between_the_check_and_the_run_leaves_no_request`、`test_a_manual_run_with_one_vanished_and_one_valid_source_...`、`..._consumed_by_the_first_build`、`..._consumed_by_the_upgrade_rebuild`、`test_a_stale_request_waiting_out_an_unusable_index_is_dropped_once_the_index_is_repaired`、`..._handed_to_a_worker_by_a_busy_lock_...`、`test_one_stale_request_does_not_poison_a_valid_one_merged_with_it`、`..._put_back_only_when_a_known_source_really_fails`、`test_a_worker_dropping_a_stale_request_plans_once_and_never_validates`、`test_a_manual_source_run_costs_exactly_the_one_known_extra_plan_run`；CLI 與 `test_cli_sync.py` 的 unknown-source 測試 |
 | 2 | 結轉項目 2 沒做到：`recover_orphans` 在 `_load_status` 之前 | `_run_locked` 先讀 status，成功或「可重建」才復原遺留檔案；C16 R3 寫明順序 | `test_an_unreadable_status_file_leaves_a_dead_writers_leftovers_where_they_are`（status、`processing/`、`dirty/`、`requests/` 的 size／mtime 都不變，無核心、無喚醒） |
 | 3 | 不要把所有 state dir I/O 失敗都叫 `state_write_failed` | 新增 `state_io_failed`（`CoordinatorReason`、C16 R3、CLI exit 1）；`state_write_failed`＋`status_write_failed` 只用於真的 `write_status` 失敗。C16 R1／R2 與 reason 清單改寫；spec 6.6 同步（Task 6 Step 6） | `test_coordinator_state_failures.py` 改為斷言 `state_io_failed`／`None`，新增 `test_a_writer_lock_that_cannot_be_opened_is_a_state_io_failure`；`test_cli_runtime.py::test_an_initial_status_write_failure_is_the_one_that_says_state_write_failed` 與 `test_a_state_directory_that_cannot_be_written_is_a_failed_json_...`（`state_io_failed`） |
 | 4 | fatal DB 上只有損壞 marker／無法辨識的 processing 檔不得回 `succeeded` | `_branch_b` 以 `summary.full_sync_work`（有工作）與 `summary.requests`（才記帳）分開判斷：有工作但不是 request → 不記帳、不寫 status，full-sync 階段 `skipped_unavailable`；C22 補一條 | `test_a_damaged_marker_is_not_a_request_so_nothing_is_charged_but_the_work_is_still_unavailable`（取代錯誤的舊斷言）、`test_a_file_in_processing_nobody_can_name_is_unavailable_work_too_and_is_not_charged` |
@@ -4822,16 +4828,16 @@ git commit -m "Add wake token and guard lock" -m "try_launch elects at most one 
 - 真實 Claude Code hook 環境的 detached 行為、stdout 汙染、睡眠與喚醒（8.4 第 2、10 項）不在本機驗證範圍（C13）；`test_worker_detached.py` 只證明一般 POSIX 行為。
 - `reconcile --source` 的 id 驗證要先跑一次 `plan_run`（含 discovery；真實來源約 25–35 秒），核心執行時會再跑一次；兩次之間的差異由「刪除自己的 request」處理，但手動 `--source` 因此約多一倍等待。
 - launcher 在 token 寫入後、spawn 前被終止，pending work 要等 token 過期（`wake.stale_seconds`，預設 60 秒）後的下一次觸發才會有人處理；這是 spec 6.4 規則的直接結果，`test_crash_matrix.py` 以注入 clock 固定其上限。
-- 驗證通過但執行時 id 才消失（TOCTOU）的 `config_error` 仍會對 `full_sync` 記一次失敗與退避（C6／C7 的一般規則）；只有 request 不會留下。
+- 驗證通過但執行時 id 才消失（TOCTOU）的手動 `--source` 仍會對 `full_sync` 記一次失敗與退避（審查已接受這個記帳）；request 不會留下。worker 略過過期 id 不記失敗（部分範圍成功不動 `full_sync`）。
 
-### Task 5：sync 層的路徑 marker 分類 API
+### Task 5：sync 層的路徑 marker 分類 API 與過期 source 的略過
 
 **Files:**
 - Modify: `src/agent_context/adapters/discovery.py`（新增 `blocked_repo_paths`）
 - Modify: `src/agent_context/pipeline.py`（`PlannedRun.blocked_repo_paths`）
-- Modify: `src/agent_context/store/sync.py`（`index_marker_paths_locked`、`MarkerPathsResult`；`_index_claim_locked` 拆出 `_run_index_claim`）
-- Create: `tests/store/test_sync_marker_paths.py`
-- Modify: `tests/test_pipeline.py`（加 3 個 `blocked_repo_paths` 測試）
+- Modify: `src/agent_context/store/sync.py`（`index_marker_paths_locked`、`MarkerPathsResult`；`_index_claim_locked` 拆出 `_run_index_claim`；`reconcile_locked` 新增 `skip_unknown_sources`、`RunResult.skipped_sources`，見 C23）
+- Create: `tests/store/test_sync_marker_paths.py`、`tests/store/test_sync_skip_unknown_sources.py`
+- Modify: `tests/test_pipeline.py`（加 3 個 `blocked_repo_paths` 測試）、`tests/test_cli_sync.py`（Plan 2a 的 CLI 直接印出 `asdict(RunResult)`，新欄位 `skipped_sources` 讓欄位集合多一個）
 
 **Interfaces:**
 - Consumes: Plan 2a 的 `_resolve_target_path`、`_claim_raw_paths`、`_index_claim_locked` 內部分類（`processed`、`not_a_document`、blocked／unlistable）、`PlannedRun.scan_root_errors`、`PlannedRun.scan_root_paths`。
@@ -4840,13 +4846,15 @@ git commit -m "Add wake token and guard lock" -m "try_launch elects at most one 
   - `PlannedRun.blocked_repo_paths: tuple[Path, ...]`（C2：ambiguous repo 的每個 observed checkout toplevel、git_error repo 的 observed repo path；canonical、排序去重）。`inventory` 與既有 `canonical_dump()` 輸出不變。
   - `@dataclass(frozen=True) class MarkerPathsResult: result: RunResult; completed_paths: frozenset[Path]; unresolved_paths: frozenset[Path]; claims: Mapping[Path, frozenset[tuple[str, str]]]`（`claims` 只作診斷）。
   - `index_marker_paths_locked(config, lease, paths: Sequence[Path]) -> MarkerPathsResult`：`paths` 是 marker 內的 canonical 絕對路徑（相對路徑 `ValueError`）；與 `index_paths_locked` 共用同一個核心與同一次 `plan_run`；`completed_paths ∪ unresolved_paths` 恰為輸入集合且互斥；`result.outcome` 為 `failed`／`deferred` 時 `completed_paths` 為空；有任何 unresolved 時 `succeeded` 升為 `partial`。
-- 不修改 `ReasonCode`；`backoff`／`state_write_failed` 屬於 runtime 的 `CoordinatorReason`（C16）。
+  - `reconcile_locked(config, lease, *, sources=None, skip_unknown_sources=False)`：預設行為（不存在的 id → `failed`／`config_error`）完全不變；為真時不存在的 id 被略過並記在 `RunResult.skipped_sources`（排序、去重，預設 `()`，只增不改），其餘 id 照常 reconcile；全部都不存在時不 reconcile、`succeeded`、`clean=False`、`index_generation` 不動、訊息列出這些 id。
+- 不修改 `ReasonCode`；`backoff`／`state_write_failed`／`state_io_failed` 屬於 runtime 的 `CoordinatorReason`（C16）。
 
 **設計要點：**
 - `RepoRecord` 在 `ambiguous`／`git_error` 時沒有可用的路徑，`plan_run` 也沒有保留 evidence，所以 `blocked_repo_paths` 由同一份 evidence 與 `classify_repo_evidence` 的結果推導（不重做分類）：ambiguous 取每個 observed checkout 的 toplevel，git_error 取 `common_dir`（就是被 git 拒絕的目錄本身）。同一個 scan root 內與壞 repo 無關的路徑不受影響。
 - `_index_claim_locked` 原本只回 `RunResult`。拆成 `_run_index_claim(...) -> _IndexRun`（`RunResult` 加上只有在跑到處理階段才有的 `run`、`processed`、`not_a_document`），`_index_claim_locked` 變成取 `.result` 的薄包裝，`index_paths_locked`／`index_identities_locked` 的行為不變（既有測試全綠為證）。
 - 每個 marker 路徑的判定用同一份分類：對該路徑單獨呼叫 `_claim_raw_paths(run, [path], cwd)` 取得它的 identity 集合。有 identity：全部落在 `processed ∪ not_a_document` 才 completed。沒有 identity：位於「discovery 失敗的 scan root」（`run.scan_root_errors`；路徑取 `run.scan_root_paths`，canonical 失敗的才由設定重新正規化）或 `run.blocked_repo_paths` 之下才 unresolved，其餘 completed（路徑可證明不屬於任何來源）。
 - marker 路徑已是 canonical 絕對路徑，`cwd` 對 `_claim_raw_paths` 沒有意義，傳 `Path("/")`。
+- `skip_unknown_sources` 是 coordinator 處理「存了很久的 source 範圍 request」用的（C23）：request 比它的 source 活得久時，過期的 id 不能讓整筆 request 被永遠放回重試。它是 Plan 2a 核心上的選用關鍵字與只增不改的結果欄位，不是新的核心路徑，所以不多一次 `plan_run`。
 
 **測試對照（骨架 → 測試）：**
 - 與 `index_paths_locked` 對同一組輸入的寫入、刪除、`processed`、generation 相同 → `test_marker_paths_do_the_same_work_as_index_paths`（兩份相同的 DB，比對 `RunResult`、`canonical_dump()`）。
@@ -4857,6 +4865,7 @@ git commit -m "Add wake token and guard lock" -m "try_launch elects at most one 
 - 兩個重疊 root 一成一敗 → `test_two_overlapping_roots_one_of_which_cannot_be_listed_leave_the_marker_unresolved`。
 - root／scan root 之外 → `test_a_path_outside_every_root_is_completed_with_no_identity`。
 - 交易失敗 → `test_a_failed_transaction_completes_nothing`；另有 DB 不存在、空輸入、相對路徑三個邊界測試。
+- 略過過期 source（C23）→ `tests/store/test_sync_skip_unknown_sources.py`：預設仍 `config_error`（Plan 2a 語意不變）、已知的照常處理且 `skipped_sources` 排序去重、全部未知時不寫入也不動 generation、全部已知時 `skipped_sources` 為空、完整範圍不受影響。
 
 - [ ] **Step 1：寫測試**
 
@@ -5188,10 +5197,154 @@ diff --git a/tests/test_pipeline.py b/tests/test_pipeline.py
      plan = SourcePlan(
 ```
 
+建立 `tests/store/test_sync_skip_unknown_sources.py`：
+
+```python
+"""reconcile_locked(skip_unknown_sources=True): a stored source-scoped request can outlive its
+sources. Without the flag the Plan 2a behaviour (config_error) is unchanged."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from agent_context.config.models import AppConfig, LocalConfig, Overrides, SourceKindPolicy, SourceRoot, WakeSettings
+from agent_context.metadata.enums import Authority, RetrievalPolicy, Scope
+from agent_context.store import schema, sync
+from agent_context.store.dump import canonical_dump
+from agent_context.store.lock import WriterLock
+
+
+def _config(tmp_path: Path) -> AppConfig:
+    policy = SourceKindPolicy(
+        source_kind="approved_memory", authority_ceiling=Authority.APPROVED, default_authority=Authority.APPROVED,
+        default_scope=Scope.GLOBAL, default_policy=RetrievalPolicy.AUTO_BODY,
+        include_globs=("*.md",), exclude_globs=(), status_map={}, max_file_bytes=1_000_000, chunked=False,
+    )
+    roots = tuple(
+        SourceRoot(source_root_id=name, kind="approved_memory", path=tmp_path / name, canonical=True, required=True)
+        for name in ("alpha", "beta")
+    )
+    local = LocalConfig(
+        roots=roots, scan_roots=(), discovered_sources=(), wake=WakeSettings(),
+        state_dir=tmp_path / "state", db_path=tmp_path / "state" / "index.db",
+    )
+    return AppConfig(policies={"approved_memory": policy}, overrides=Overrides(documents={}, claude_slug_aliases={}), local=local)
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"---\nname: {path.stem}\n---\n{text}\n", encoding="utf-8")
+
+
+def _built(tmp_path: Path) -> AppConfig:
+    config = _config(tmp_path)
+    _write(tmp_path / "alpha" / "a.md", "Old a.")
+    _write(tmp_path / "beta" / "b.md", "Old b.")
+    assert sync.rebuild(config).outcome == "succeeded"
+    return config
+
+
+def _reconcile(config: AppConfig, **kwargs) -> sync.RunResult:
+    with WriterLock(config.local.state_dir / "writer.lock") as lease:
+        return sync.reconcile_locked(config, lease, **kwargs)
+
+
+def _dump(config: AppConfig) -> dict:
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        return canonical_dump(conn)
+    finally:
+        conn.close()
+
+
+def _generation(config: AppConfig) -> int:
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        return schema.read_meta(conn)["index_generation"]
+    finally:
+        conn.close()
+
+
+def _texts(config: AppConfig) -> dict[str, str]:
+    return {doc["relative_path"]: doc["summary"] for doc in _dump(config)["documents"]}
+
+
+def test_the_default_still_fails_with_config_error_for_an_unknown_source(tmp_path):
+    config = _built(tmp_path)
+    before = _generation(config)
+
+    result = _reconcile(config, sources=["alpha", "ghost"])
+
+    assert (result.outcome, result.reason_code) == ("failed", "config_error")
+    assert "ghost" in result.message and result.skipped_sources == ()
+    assert _generation(config) == before
+
+
+def test_unknown_sources_are_skipped_and_reported_while_the_known_ones_run(tmp_path):
+    config = _built(tmp_path)
+    _write(tmp_path / "alpha" / "a.md", "New a.")
+    _write(tmp_path / "beta" / "b.md", "New b.")
+
+    result = _reconcile(config, sources=["alpha", "zzz", "ghost", "ghost"], skip_unknown_sources=True)
+
+    assert result.outcome == "succeeded" and result.reason_code is None
+    assert result.skipped_sources == ("ghost", "zzz")
+    assert result.documents_written == 1 and result.clean is False
+    texts = _texts(config)
+    assert "New a" in texts["a.md"] and "Old b" in texts["b.md"], "only the known source was reconciled"
+
+
+def test_when_no_requested_source_is_known_nothing_is_reconciled_and_the_generation_does_not_move(tmp_path):
+    config = _built(tmp_path)
+    _write(tmp_path / "alpha" / "a.md", "New a.")
+    before_dump, before_generation = _dump(config), _generation(config)
+
+    result = _reconcile(config, sources=["ghost"], skip_unknown_sources=True)
+
+    assert result.outcome == "succeeded"
+    assert result.skipped_sources == ("ghost",)
+    assert (result.documents_written, result.documents_deleted, result.ingest_errors) == (0, 0, 0)
+    assert result.clean is False and result.index_generation == before_generation
+    assert "ghost" in result.message
+    assert _dump(config) == before_dump and _generation(config) == before_generation
+
+
+def test_nothing_is_skipped_when_every_requested_source_is_known(tmp_path):
+    config = _built(tmp_path)
+
+    result = _reconcile(config, sources=["alpha", "beta"], skip_unknown_sources=True)
+
+    assert result.outcome == "succeeded" and result.skipped_sources == ()
+
+
+def test_skipping_changes_nothing_for_a_full_scope_run(tmp_path):
+    config = _built(tmp_path)
+
+    result = _reconcile(config, skip_unknown_sources=True)
+
+    assert result.outcome == "succeeded" and result.skipped_sources == () and result.clean is True
+```
+
+Plan 2a 的 CLI 在這個 Task 還是印出 `dataclasses.asdict(RunResult)`，所以 `tests/test_cli_sync.py` 的欄位集合要加上 `skipped_sources`（Task 8 之後同樣的欄位由 CLI 自己的 payload 提供）：
+
+```diff
+diff --git a/tests/test_cli_sync.py b/tests/test_cli_sync.py
+--- a/tests/test_cli_sync.py
++++ b/tests/test_cli_sync.py
+@@ -60,7 +60,7 @@ def test_cli_rebuild_prints_one_json_line_with_run_result_fields_and_exits_0(tmp
+     payload = _json_line(captured)
+     assert set(payload) == {
+         "outcome", "reason_code", "documents_written", "documents_deleted", "ingest_errors",
+-        "failed_sources", "clean", "index_generation", "message", "processed",
++        "failed_sources", "clean", "index_generation", "message", "processed", "skipped_sources",
+     }
+     assert payload["outcome"] == "succeeded"
+     assert payload["documents_written"] == 1
+```
+
 - [ ] **Step 2：執行並確認失敗**
 
 ```bash
-PYTHONPATH=src .venv/bin/pytest tests/store/test_sync_marker_paths.py tests/test_pipeline.py -q -W error
+PYTHONPATH=src .venv/bin/pytest tests/store/test_sync_marker_paths.py tests/store/test_sync_skip_unknown_sources.py tests/test_pipeline.py -q -W error
 ```
 
 實際輸出（節錄）：
@@ -5209,15 +5362,20 @@ FAILED tests/store/test_sync_marker_paths.py::test_a_failed_transaction_complete
 FAILED tests/store/test_sync_marker_paths.py::test_without_an_index_nothing_is_completed
 FAILED tests/store/test_sync_marker_paths.py::test_an_empty_input_succeeds_with_nothing_to_report
 FAILED tests/store/test_sync_marker_paths.py::test_a_relative_path_is_refused
+FAILED tests/store/test_sync_skip_unknown_sources.py::test_the_default_still_fails_with_config_error_for_an_unknown_source
+FAILED tests/store/test_sync_skip_unknown_sources.py::test_unknown_sources_are_skipped_and_reported_while_the_known_ones_run
+FAILED tests/store/test_sync_skip_unknown_sources.py::test_when_no_requested_source_is_known_nothing_is_reconciled_and_the_generation_does_not_move
+FAILED tests/store/test_sync_skip_unknown_sources.py::test_nothing_is_skipped_when_every_requested_source_is_known
+FAILED tests/store/test_sync_skip_unknown_sources.py::test_skipping_changes_nothing_for_a_full_scope_run
 FAILED tests/test_pipeline.py::test_plan_run_blocked_repo_paths_is_empty_for_healthy_repos
 FAILED tests/test_pipeline.py::test_plan_run_blocked_repo_paths_names_every_observed_checkout_of_an_ambiguous_repo
 FAILED tests/test_pipeline.py::test_plan_run_blocked_repo_paths_names_the_observed_directory_of_a_git_error_repo
-14 failed, 18 passed
+19 failed, 18 passed
 ```
 
 - [ ] **Step 3：實作**
 
-`discovery.py`：新增 `blocked_repo_paths`（放在 `discover_repos` 之前）。`pipeline.py`：`PlannedRun` 新欄位，`plan_run` 把 evidence 先收成 list 再餵給兩個函式。`sync.py`：拆出 `_run_index_claim`，新增 `MarkerPathsResult` 與 `index_marker_paths_locked`。
+`discovery.py`：新增 `blocked_repo_paths`（放在 `discover_repos` 之前）。`pipeline.py`：`PlannedRun` 新欄位，`plan_run` 把 evidence 先收成 list 再餵給兩個函式。`sync.py`：拆出 `_run_index_claim`，新增 `MarkerPathsResult` 與 `index_marker_paths_locked`；`RunResult.skipped_sources` 與 `reconcile_locked(skip_unknown_sources=)`。
 
 ```diff
 diff --git a/src/agent_context/adapters/discovery.py b/src/agent_context/adapters/discovery.py
@@ -5298,7 +5456,67 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
  from contextlib import contextmanager
  from dataclasses import dataclass, replace
  from pathlib import Path
-@@ -695,7 +695,22 @@ def _exists_on_disk(path: Path | None) -> bool:
+@@ -63,6 +63,9 @@ class RunResult:
+     # runs fill it; a failed run leaves it empty because every claimed marker goes back
+     # (re-running is safe).
+     processed: tuple[tuple[str, str], ...] = ()
++    # Requested source ids that the current plan does not contain, sorted and unique. Only a
++    # reconcile run with skip_unknown_sources=True fills it; they were dropped, not failed.
++    skipped_sources: tuple[str, ...] = ()
+ 
+ 
+ def _now_iso() -> str:
+@@ -459,7 +462,14 @@ def _record_observed_manifest(
+             writer.upsert_source_root(conn, plan.source_root_id, plan.kind, status, now)
+ 
+ 
+-def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence[str] | None = None) -> RunResult:
++def reconcile_locked(
++    config: AppConfig, lease: WriterLease, *, sources: Sequence[str] | None = None, skip_unknown_sources: bool = False,
++) -> RunResult:
++    """`skip_unknown_sources` is for a caller that holds a stored source-scoped request: a source
++    that has left the plan since the request was written can never be reconciled, so it is
++    skipped and reported in `skipped_sources` instead of failing the run with config_error (the
++    default, unchanged). The known sources run normally; if none is known nothing is
++    reconciled, the run is `succeeded` and index_generation does not move."""
+     lease.ensure_active(_writer_lock_path(config))
+ 
+     db_path = config.local.db_path
+@@ -488,12 +498,23 @@ def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence
+             return _failed_result("identity_collision", str(exc))
+ 
+         known_ids = {plan.source_root_id for plan in run.sources}
++        skipped_sources: tuple[str, ...] = ()
+         if sources is not None:
+             unknown = sorted(set(sources) - known_ids)
+-            if unknown:
++            if unknown and not skip_unknown_sources:
+                 conn.close()
+                 return _failed_result("config_error", f"unknown source_root_id(s) requested: {unknown}")
++            skipped_sources = tuple(unknown)
+             selected = [plan for plan in run.sources if plan.source_root_id in set(sources)]
++            if unknown and not selected:
++                generation = schema.read_meta(conn)["index_generation"]
++                conn.close()
++                return RunResult(
++                    outcome="succeeded", reason_code=None, documents_written=0, documents_deleted=0, ingest_errors=0,
++                    failed_sources=(), clean=False, index_generation=generation,
++                    message=f"none of the requested source_root_id(s) is in the current plan: {unknown}",
++                    skipped_sources=skipped_sources,
++                )
+         else:
+             selected = list(run.sources)
+ 
+@@ -575,7 +596,7 @@ def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence
+     return RunResult(
+         outcome=outcome, reason_code=None, documents_written=documents_written, documents_deleted=documents_deleted,
+         ingest_errors=ingest_errors_count, failed_sources=failed_sources, clean=clean,
+-        index_generation=new_generation, message=None,
++        index_generation=new_generation, message=None, skipped_sources=skipped_sources,
+     )
+ 
+ 
+@@ -695,7 +716,22 @@ def _exists_on_disk(path: Path | None) -> bool:
      return True
  
  
@@ -5321,7 +5539,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
      """The processing core behind index_paths_locked and index_identities_locked (spec 6.6).
      The outcome depends only on the claim: `succeeded` when every claimed identity was
      processed (written, deleted, unchanged, or recorded in ingest_errors), `partial` when
-@@ -709,9 +724,9 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
+@@ -709,9 +745,9 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
      try:
          conn = schema.open_writer(db_path)
      except FileNotFoundError:
@@ -5333,7 +5551,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
  
      documents_written = 0
      documents_deleted = 0
-@@ -721,7 +736,7 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
+@@ -721,7 +757,7 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
              run = plan_run(config)
          except (DuplicateSourceRootIdError, RepoIdentityCollisionError) as exc:
              conn.close()
@@ -5342,7 +5560,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
  
          normalizer = path_normalizer(run, config)
          claim = claim_for(run)
-@@ -782,7 +797,7 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
+@@ -782,7 +818,7 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
              ingest_errors=ingest_errors_count, index_generation=_current_generation(conn),
          )
          conn.close()
@@ -5351,7 +5569,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
      except Exception:
          conn.close()
          raise
-@@ -792,13 +807,14 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
+@@ -792,13 +828,14 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
      conn.close()
  
      unprocessed = claim.claimed - processed - not_a_document
@@ -5367,7 +5585,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
  
  
  def index_paths_locked(config: AppConfig, lease: WriterLease, paths: Sequence[Path], *, cwd: Path) -> RunResult:
-@@ -814,6 +830,70 @@ def index_identities_locked(config: AppConfig, lease: WriterLease, identities: S
+@@ -814,6 +851,70 @@ def index_identities_locked(config: AppConfig, lease: WriterLease, identities: S
      return _index_claim_locked(config, lease, lambda run: _claim_identities(run, identities))
  
  
@@ -5446,7 +5664,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
 PYTHONPATH=src .venv/bin/pytest tests/store tests/test_pipeline.py tests/adapters -q -W error
 ```
 
-預期：`405 passed`（含 Plan 2a 既有的 store、pipeline、adapters 測試；本 Task 新增 `test_sync_marker_paths.py` 11 個與 `test_pipeline.py` 3 個）。
+預期：`410 passed`（含 Plan 2a 既有的 store、pipeline、adapters 測試；本 Task 新增 `test_sync_marker_paths.py` 11 個、`test_sync_skip_unknown_sources.py` 5 個與 `test_pipeline.py` 3 個）。
 
 - [ ] **Step 5：全套測試**
 
@@ -5455,13 +5673,13 @@ PYTHONPATH=src .venv/bin/pytest -q -W error
 PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
 ```
 
-預期：兩個環境都是 `1145 passed`（Part A 結束時的 1131 個加上本 Task 新增的 14 個），沒有 failed、error 或 warning。
+預期：兩個環境都是 `1150 passed`（Part A 結束時的 1131 個加上本 Task 新增的 19 個），沒有 failed、error 或 warning。
 
 - [ ] **Step 6：commit**
 
 ```bash
-git add src/agent_context/adapters/discovery.py src/agent_context/pipeline.py src/agent_context/store/sync.py tests/store/test_sync_marker_paths.py tests/test_pipeline.py
-git commit -m "Add per-path marker verdicts to the sync core" -m "index_marker_paths_locked runs the incremental core once and reports, per marker path, whether it is completed or unresolved from the same classification (C2). PlannedRun.blocked_repo_paths lets a path under an ambiguous or git_error repo stay unresolved without poisoning the rest of its scan root."
+git add src/agent_context/adapters/discovery.py src/agent_context/pipeline.py src/agent_context/store/sync.py tests/store/test_sync_marker_paths.py tests/store/test_sync_skip_unknown_sources.py tests/test_pipeline.py tests/test_cli_sync.py
+git commit -m "Add per-path marker verdicts to the sync core" -m "index_marker_paths_locked runs the incremental core once and reports, per marker path, whether it is completed or unresolved from the same classification (C2). PlannedRun.blocked_repo_paths lets a path under an ambiguous or git_error repo stay unresolved without poisoning the rest of its scan root. reconcile_locked can now skip source ids that have left the plan (opt-in, reported in RunResult.skipped_sources) so a stored source-scoped request cannot retry for ever."
 ```
 
 ---
@@ -5471,7 +5689,7 @@ git commit -m "Add per-path marker verdicts to the sync core" -m "index_marker_p
 **Files:**
 - Create: `src/agent_context/runtime/coordinator.py`、`src/agent_context/runtime/worklog.py`、`src/agent_context/runtime/trigger.py`
 - Modify: `src/agent_context/runtime/status.py`（`StatusUnreadableError`、`read_status_lenient`）、`src/agent_context/runtime/wake.py`（`try_launch(log=)`）、`src/agent_context/runtime/pending.py`（`pending_request_covers`）
-- Modify: `docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md`（Step 6：spec v3.7 的 6.1、6.6 與修訂紀錄）
+- Modify: `docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md`（Step 6：spec v3.7 的 6.1、6.3、6.6 與修訂紀錄）
 - Modify: `tests/runtime/conftest.py`（`Project`／`project`／`make_project`、`spawner`、`run_result`、`put_marker`）、`tests/runtime/test_runtime_import_layering.py`（加入 `worklog`、`trigger`）
 - Create: `tests/runtime/test_status_read.py`、`test_worklog.py`、`test_wake_logging.py`、`test_trigger.py`、`test_coordinator_matrix.py`、`test_coordinator.py`、`test_coordinator_damaged.py`、`test_coordinator_state_failures.py`、`test_coordinator_unavailable.py`、`test_coordinator_sources.py`、`test_heartbeat.py`（皆在 `tests/runtime/`）
 
@@ -5488,7 +5706,7 @@ git commit -m "Add per-path marker verdicts to the sync core" -m "index_marker_p
 - Produces（其他）: `worklog.log_event(layout, clock, message)`（不拋例外）、`LOG_MAX_BYTES`、`open_capped_log(layout) -> int`；`trigger.wake_if_due(config, layout, spawner, *, clock, log=None)`、`trigger.ensure_full_sync_request(layout, db_state, clock)`；`status.StatusUnreadableError`、`status.read_status_lenient(layout)`；`wake.try_launch(..., log=None)`；`pending.pending_request_covers(layout, operation)`。
 
 **流程（spec 5.5、6.3、6.4、6.6–6.8 的唯一實作位置）：**
-1. 手動 `reconcile --source` 先驗證 id（`_known_source_ids`＝目前設定的 `plan_run`；不存在 → `failed`／`config_error`，什麼都不寫）；手動 `reconcile`／`rebuild` 再 `create_request`（reasons 為 `manual`，保留回傳的 `Request` 以便辨認）；手動 `index` 的 marker 由呼叫端事先寫好。state dir 準備或開啟 lock 失敗 → `failed`／`state_io_failed`。
+1. 手動 `reconcile --source` 先驗證 id（`_known_source_ids`＝目前設定的 `plan_run`；不存在 → `failed`／`config_error`，什麼都不寫）；手動 `reconcile`／`rebuild` 再 `create_request`（reasons 為 `manual`）；手動 `index` 的 marker 由呼叫端事先寫好。state dir 準備或開啟 lock 失敗 → `failed`／`state_io_failed`。
 2. 取得 writer lock（worker：`wake.lock_wait_seconds`；手動：`--wait`）。
    - 取不到（`WriterLockBusy`）：worker 先刪自己的 token，然後所有種類都走 `wake_if_due`（受退避、fatal DB、「heartbeat 未逾時的 running」限制）後回 `deferred`／`lock_busy`。不記失敗、不寫 status。
    - 取得：worker 先 `release_own_token`。
@@ -5503,7 +5721,7 @@ git commit -m "Add per-path marker verdicts to the sync core" -m "index_marker_p
 - heartbeat 是 daemon 執行緒（只作程序退出的保險），在 `running` 寫入之後啟動、涵蓋兩個階段；`stop()` 先 set 再 join。所有 status 寫入經同一個 `threading.Lock`（`_StatusWriter`）。mutex 只能擋住「已經在寫的 heartbeat」；join 才能擋住「剛醒來、還沒寫」的 heartbeat，所以 Task 6 的競爭測試讓 heartbeat 停在**取 mutex 之前**。核心拋出未預期的例外時 `finally` 仍會停止 heartbeat，例外原樣往外拋，狀態留給下一個 writer 復原（與 `SIGKILL` 相同）。
 - `Eligibility` 與 `claim` 的參數分開（C21）：`claim` 一次認領全部 marker，哪些階段會執行由 `Eligibility` 決定；沒有執行的階段，認領的檔案由 `decide` 一律放回（unknown 為 `keep`）。source 範圍的執行（`full_scope=False`）不能完成損壞 marker 所欠的完整範圍 full sync，所以把損壞 marker 從併入工作的 `Claimed` 中剔除（仍認領、仍由 `decide` 放回）。
 - 損壞或不可讀的 `status.json` 是兩件事（結轉項目 2）：解析失敗 → 重建並記 log；讀取失敗 → 保留檔案、結束本次 run，而且發生在 `recover_orphans` 之前，不動 pending。
-- `reconcile --source` 的 request 在核心因 `config_error` 失敗時刪除（只刪這個指令自己建立的，以 `request_id` 辨認）：來源在驗證與執行之間消失，放回 pending 只會讓一個不可能成功的 request 永遠重試。
+- 過期的 source id（C23）：coordinator 對 source 範圍的合併工作一律以 `skip_unknown_sources=True` 呼叫核心，不論是 worker 還是手動、不論 DB 之前處於什麼狀態；有略過就寫 log。request 走一般的 `decide`：已知 source 成功就刪除，過期的 id 隨之終止；已知 source 真的失敗才放回。手動 `reconcile --source` 因為指名要那個 id，核心略過它時這一階段被改寫成 `failed`／`config_error`（`full_sync` 記一次失敗），但 request 的處置仍依核心本身的結果，所以刪除而不放回。不再需要「辨認自己建立的 request」，`_create_manual_request` 也不再回傳它。
 
 **測試對照（骨架 → 測試）：**
 - heartbeat 兩段都前進、generation 只在開始與結束各 +1 → `test_the_heartbeat_advances_during_both_stages_and_the_generation_moves_only_twice`。
@@ -5514,7 +5732,7 @@ git commit -m "Add per-path marker verdicts to the sync core" -m "index_marker_p
 - C5 → `test_manual_reconcile_without_an_index_is_a_first_build_not_a_deferral`、`..._on_an_older_index_upgrades_it_through_a_rebuild`、`test_a_worker_with_markers_only_and_no_usable_index_synthesizes_the_full_sync[missing|older]`，以及 `test_coordinator_unavailable.py` 的 fatal 案例（外來檔案 bytes 不變）。
 - 損壞檔 → `test_coordinator_damaged.py`（損壞 status／request／marker／未知 processing 檔、遺留 processing、`.DS_Store`）。
 - C15／C16 R1／R2 → `test_coordinator_state_failures.py`（initial 寫入失敗、DB commit 後 final 寫入失敗再復原、`apply_dispositions` 第二個檔案失敗；皆在恢復後以下一次外部 `run_writer` 復原，且最終 `canonical_dump()` 與 rebuild 相同）。
-- 審查項目 1 → `test_coordinator_sources.py`；項目 2 → `test_an_unreadable_status_file_leaves_a_dead_writers_leftovers_where_they_are`；項目 3 → `test_coordinator_state_failures.py` 與 `test_coordinator_damaged.py` 內的 `state_io_failed`／`state_write_failed` 斷言；項目 4、5 → `test_coordinator_unavailable.py` 末段。
+- 審查項目 1 → `test_coordinator_sources.py`（驗證在先：DB `missing`／`ok` 各一；過期 id 的所有路徑：驗證後才消失、`missing`／`older` 的手動 run 之後由 worker 的首次建置／升級刪除、fatal 修復後、lock 忙碌後交接、與有效 request 合併不互相拖累、已知 source 真的失敗才放回、不相關的 request 不動；plan_run 次數：worker 一次、手動 `--source` 兩次，沒有第三次）；項目 2 → `test_an_unreadable_status_file_leaves_a_dead_writers_leftovers_where_they_are`；項目 3 → `test_coordinator_state_failures.py` 與 `test_coordinator_damaged.py` 內的 `state_io_failed`／`state_write_failed` 斷言；項目 4、5 → `test_coordinator_unavailable.py` 末段。
 - C22 → `test_coordinator_unavailable.py`（四個必測案例＋在途 worker 只有 marker＋退避優先＋損壞 marker 與無法辨識的檔案不算 request 但仍是 unavailable；手動 `reconcile`／`rebuild` 一律 `failed`；以 spy 斷言 `claim`、`merge_claimed`、`decide`、`apply_dispositions`、三個核心、heartbeat 啟動與 spawner 都沒被呼叫）。
 - `TrackOutcome.full_scope` → `test_a_worker_that_only_finds_a_source_scoped_request_does_not_touch_full_sync`、`test_to_track_outcome_takes_full_scope_from_the_merged_work`。
 - C21 認領矩陣每一列 → `test_coordinator_matrix.py`；必測 (1)(2)(3) 與 `manual_index` 不認領損壞 request／unknown → `test_coordinator_damaged.py`。
@@ -6366,9 +6584,11 @@ class CoreSpy:
             self.calls.append("rebuild")
             return self.rebuild_result if self.rebuild_result is not None else real_rebuild(config, lease)
 
-        def reconcile(config, lease, *, sources=None):
+        def reconcile(config, lease, *, sources=None, skip_unknown_sources=False):
             self.calls.append("reconcile" if sources is None else f"reconcile:{','.join(sources)}")
-            return self.reconcile_result if self.reconcile_result is not None else real_reconcile(config, lease, sources=sources)
+            if self.reconcile_result is not None:
+                return self.reconcile_result
+            return real_reconcile(config, lease, sources=sources, skip_unknown_sources=skip_unknown_sources)
 
         def marker(config, lease, paths):
             self.calls.append("marker")
@@ -6935,9 +7155,11 @@ class Spy:
             self.calls.append("rebuild")
             return self.fail.get("rebuild") or real["rebuild"](config, lease)
 
-        def reconcile(config, lease, *, sources=None):
+        def reconcile(config, lease, *, sources=None, skip_unknown_sources=False):
             self.calls.append("reconcile" if sources is None else "reconcile:sources")
-            return self.fail.get("reconcile") or real["reconcile"](config, lease, sources=sources)
+            return self.fail.get("reconcile") or real["reconcile"](
+                config, lease, sources=sources, skip_unknown_sources=skip_unknown_sources,
+            )
 
         def marker(config, lease, paths):
             self.calls.append("marker")
@@ -7724,19 +7946,45 @@ def test_the_fatal_message_names_the_file_and_the_manual_way_out(project, spawne
 
 ```python
 """`reconcile --source` is checked against the current configuration before anything is
-published, so a typo never leaves a request behind; and a request whose sources vanish between
-that check and the run is removed, not put back."""
+published, so a typo never leaves a request behind. A stored source-scoped request can still
+outlive its sources (they vanish between the check and the run, or the request waits out a
+missing, older or unusable index, a busy lock, a hand-over to a worker): whoever runs it drops
+the unknown ids, reconciles the known ones and deletes the request. Nothing retries for ever,
+whatever the index state and whichever process executes it."""
 import pytest
 
 from agent_context.runtime import coordinator
 from agent_context.runtime.coordinator import RunRequest, run_writer
 from agent_context.runtime.pending import create_request
 from agent_context.runtime.status import read_status
-from agent_context.store import sync
+from agent_context.store import schema, sync
+from agent_context.store.lock import WriterLock
 
 
 def _run(project, spawner, clock, **kwargs):
     return run_writer(project.load(), RunRequest("manual_reconcile", **kwargs), spawner=spawner, clock=clock)
+
+
+def _worker(project, spawner, clock, **kwargs):
+    return run_writer(project.load(), RunRequest("worker", **kwargs), spawner=spawner, clock=clock)
+
+
+def _log(project):
+    path = project.layout.logs_dir / "worker.log"
+    return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+def _stale_request(project, clock, *sources):
+    project.layout.ensure_dirs()
+    return create_request(
+        project.layout, operation="reconcile", scope="sources", sources=sources or ("ghost",), reasons=("manual",), clock=clock,
+    )
+
+
+@pytest.fixture
+def ghost_passes_the_check(monkeypatch):
+    """The check sees `ghost` (discovery found it a moment ago); every run's own plan does not."""
+    monkeypatch.setattr(coordinator, "_known_source_ids", lambda config: frozenset({"approved-memory", "ghost"}))
 
 
 def _pending(project):
@@ -7783,20 +8031,24 @@ def test_a_source_that_vanishes_between_the_check_and_the_run_leaves_no_request(
     project.write_doc("a.md")
     assert sync.rebuild(project.load()).outcome == "succeeded"
     project.layout.ensure_dirs()
-    kept = create_request(project.layout, operation="reconcile", scope="sources", sources=("approved-memory",), reasons=("x",), clock=clock)
+    bystanders = [
+        create_request(project.layout, operation="reconcile", scope="sources", sources=("approved-memory",), reasons=("x",), clock=clock),
+        create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("y",), clock=clock),
+        create_request(project.layout, operation="rebuild", scope="all", sources=(), reasons=("z",), clock=clock),
+    ]
     # The check sees "ghost" (discovery found it a moment ago); the run's own plan does not.
     monkeypatch.setattr(coordinator, "_known_source_ids", lambda config: frozenset({"approved-memory", "ghost"}))
 
     result = _run(project, spawner, clock, sources=("ghost",))
 
     assert (result.outcome, result.reason_code) == ("failed", "config_error")
-    assert result.full_sync.reason_code == "config_error"
-    assert _pending(project) == [f"{kept.request_id}.yaml"], "only the other command's request is left"
+    assert result.full_sync.reason_code == "config_error" and result.full_sync.skipped_sources == ("ghost",)
+    assert _pending(project) == sorted(f"{request.request_id}.yaml" for request in bystanders), "only unrelated requests are left"
     assert list(project.layout.processing_dir.iterdir()) == []
     assert read_status(project.layout).full_sync.consecutive_failures == 1
 
 
-def test_a_config_error_does_not_delete_a_request_this_command_did_not_publish(project, spawner, clock, monkeypatch, run_result):
+def test_a_real_core_failure_still_puts_every_request_back(project, spawner, clock, monkeypatch, run_result):
     project.write_doc("a.md")
     assert sync.rebuild(project.load()).outcome == "succeeded"
     project.layout.ensure_dirs()
@@ -7809,6 +8061,184 @@ def test_a_config_error_does_not_delete_a_request_this_command_did_not_publish(p
 
     assert (result.outcome, result.reason_code) == ("failed", "config_error")
     assert _pending(project) == [f"{elder.request_id}.yaml"]
+
+
+def test_a_manual_run_with_one_vanished_and_one_valid_source_reconciles_the_valid_one_and_still_reports_the_typo(
+    project, spawner, clock, ghost_passes_the_check,
+):
+    project.write_doc("a.md", "Old.\n")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+    project.write_doc("a.md", "New.\n")
+
+    result = _run(project, spawner, clock, sources=("approved-memory", "ghost"))
+
+    assert (result.outcome, result.reason_code) == ("failed", "config_error")
+    assert "ghost" in result.message and "approved-memory" not in result.message
+    assert result.full_sync.documents_written == 1, "the valid source was reconciled"
+    assert _pending(project) == [] and list(project.layout.processing_dir.iterdir()) == []
+    assert read_status(project.layout).full_sync.consecutive_failures == 1
+    assert "ghost" in _log(project)
+
+
+def test_a_stale_request_left_by_a_deferred_manual_run_is_consumed_by_the_first_build(
+    project, spawner, clock, ghost_passes_the_check,
+):
+    project.write_doc("a.md")
+
+    manual = _run(project, spawner, clock, sources=("ghost",))
+
+    assert (manual.outcome, manual.reason_code) == ("deferred", "no_index")
+    assert len(_pending(project)) == 1
+
+    worker = _worker(project, spawner, clock)
+
+    assert worker.outcome == "succeeded"
+    assert project.db_path.exists() and _pending(project) == []
+    assert list(project.layout.processing_dir.iterdir()) == []
+
+
+def test_a_stale_request_left_by_a_deferred_manual_run_is_consumed_by_the_upgrade_rebuild(
+    project, spawner, clock, make_db, ghost_passes_the_check,
+):
+    project.write_doc("a.md")
+    make_db(project.db_path, schema_version=0)
+
+    manual = _run(project, spawner, clock, sources=("ghost",))
+
+    assert (manual.outcome, manual.reason_code) == ("deferred", "schema_mismatch")
+    assert len(_pending(project)) == 1
+
+    worker = _worker(project, spawner, clock)
+
+    assert worker.outcome == "succeeded" and _pending(project) == []
+    conn = schema.open_reader(project.db_path)
+    try:
+        assert schema.read_meta(conn)["schema_version"] == schema.SCHEMA_VERSION
+    finally:
+        conn.close()
+
+
+def test_a_stale_request_waiting_out_an_unusable_index_is_dropped_once_the_index_is_repaired(
+    project, spawner, clock, make_db,
+):
+    project.write_doc("a.md")
+    make_db(project.db_path, schema_version=schema.SCHEMA_VERSION + 1)
+    _stale_request(project, clock)
+
+    blocked = _worker(project, spawner, clock)
+
+    assert (blocked.outcome, blocked.reason_code) == ("deferred", "schema_newer")
+    assert len(_pending(project)) == 1
+
+    project.db_path.unlink()
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    clock.advance(31)
+    repaired = _worker(project, spawner, clock)
+
+    assert repaired.outcome == "succeeded"
+    assert repaired.full_sync.skipped_sources == ("ghost",)
+    assert _pending(project) == [] and list(project.layout.processing_dir.iterdir()) == []
+    assert "ghost" in _log(project)
+    assert spawner.calls == []
+
+
+def test_a_stale_request_handed_to_a_worker_by_a_busy_lock_is_dropped_by_that_worker(
+    project, spawner, clock, ghost_passes_the_check,
+):
+    project.write_doc("a.md")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+
+    with WriterLock(project.layout.writer_lock):
+        busy = _run(project, spawner, clock, sources=("ghost",))
+
+    assert (busy.outcome, busy.reason_code, busy.launch) == ("deferred", "lock_busy", "spawned")
+    assert len(_pending(project)) == 1
+
+    worker = _worker(project, spawner, clock, token_id=spawner.calls[0])
+
+    assert worker.outcome == "succeeded" and worker.full_sync.skipped_sources == ("ghost",)
+    assert _pending(project) == []
+    assert "ghost" in _log(project)
+
+
+def test_one_stale_request_does_not_poison_a_valid_one_merged_with_it(project, spawner, clock):
+    project.write_doc("a.md", "Old.\n")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+    project.write_doc("a.md", "New.\n")
+    _stale_request(project, clock, "ghost", "also-gone")
+    valid = _stale_request(project, clock, "approved-memory")
+    assert len(_pending(project)) == 2
+
+    result = _worker(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code) == ("succeeded", None)
+    assert result.full_sync.documents_written == 1, "the valid request's source was reconciled"
+    assert result.full_sync.skipped_sources == ("also-gone", "ghost")
+    assert _pending(project) == [] and list(project.layout.processing_dir.iterdir()) == []
+    assert "also-gone" in _log(project) and "ghost" in _log(project)
+    assert valid.request_id not in "".join(path.name for path in project.layout.requests_pending_dir.iterdir())
+
+
+def test_a_stale_request_is_put_back_only_when_a_known_source_really_fails(project, spawner, clock, monkeypatch, run_result):
+    project.write_doc("a.md")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+    _stale_request(project, clock, "ghost", "approved-memory")
+    monkeypatch.setattr(
+        coordinator, "reconcile_locked",
+        lambda config, lease, *, sources=None, skip_unknown_sources=False: run_result(
+            "partial", None, clean=False, failed_sources=("approved-memory",),
+        ),
+    )
+
+    result = _worker(project, spawner, clock)
+
+    assert result.outcome == "partial"
+    assert len(_pending(project)) == 1, "the failure is real, so the request waits for the retry"
+
+
+def _count_plan_runs(monkeypatch):
+    calls = {"check": 0, "core": 0}
+    real_check, real_core = coordinator.plan_run, sync.plan_run
+
+    def counting(name, real):
+        def wrapper(config):
+            calls[name] += 1
+            return real(config)
+
+        return wrapper
+
+    monkeypatch.setattr(coordinator, "plan_run", counting("check", real_check))
+    monkeypatch.setattr(sync, "plan_run", counting("core", real_core))
+    return calls
+
+
+def test_a_worker_dropping_a_stale_request_plans_once_and_never_validates(project, spawner, clock, monkeypatch):
+    project.write_doc("a.md")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+    _stale_request(project, clock)
+    calls = _count_plan_runs(monkeypatch)
+
+    worker = _worker(project, spawner, clock)
+
+    assert worker.outcome == "succeeded"
+    assert calls == {"check": 0, "core": 1}
+
+
+def test_a_manual_source_run_costs_exactly_the_one_known_extra_plan_run(project, spawner, clock, monkeypatch):
+    project.write_doc("a.md")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+    calls = _count_plan_runs(monkeypatch)
+
+    result = _run(project, spawner, clock, sources=("approved-memory",))
+
+    assert result.outcome == "succeeded"
+    assert calls == {"check": 1, "core": 1}
 ```
 
 建立 `tests/runtime/test_heartbeat.py`：
@@ -8207,8 +8637,8 @@ def ensure_full_sync_request(layout: StateLayout, db_state: DbState, clock: Cloc
 two tracks and releases (spec 5.5, 6.3, 6.4, 6.6-6.8). Every other entry point -- the manual
 CLI commands and the detached worker -- is a thin caller of run_writer().
 
-One run is: (manual commands) publish own request -> lock -> release own wake token ->
-recover leftovers -> read status, classify the DB, census pending work -> one of three
+One run is: (manual commands) check sources, publish own request -> lock -> release own wake
+token -> read status -> recover leftovers -> classify the DB, census pending work -> one of three
 exclusive branches (A manual index on an unusable DB, B fatal DB accounting, C the normal
 run) -> unlock -> re-check and maybe wake a worker.
 """
@@ -8234,7 +8664,6 @@ from agent_context.runtime.pending import (
     UnknownProcessing,
     apply_dispositions,
     claim,
-    Request,
     create_request,
     decide,
     merge_claimed,
@@ -8512,11 +8941,12 @@ def _pick_message(*stages: Stage) -> str | None:
     return None
 
 
-def _create_manual_request(layout: StateLayout, request: RunRequest, clock: Clock) -> Request:
+def _create_manual_request(layout: StateLayout, request: RunRequest, clock: Clock) -> None:
     if request.kind == "manual_rebuild":
-        return create_request(layout, operation="rebuild", scope="all", sources=(), reasons=("manual",), clock=clock)
+        create_request(layout, operation="rebuild", scope="all", sources=(), reasons=("manual",), clock=clock)
+        return
     sources = request.sources or ()
-    return create_request(
+    create_request(
         layout, operation="reconcile", scope="sources" if sources else "all", sources=sources, reasons=("manual",),
         clock=clock,
     )
@@ -8529,7 +8959,8 @@ def _known_source_ids(config: AppConfig) -> frozenset[str]:
 def _refuse_unknown_sources(config: AppConfig, sources: tuple[str, ...]) -> CoordinatorResult | None:
     """`reconcile --source` is checked against the CURRENT configuration (static roots plus
     what discovery finds now) before anything is published: a typo must not leave a request
-    behind. Discovery can still change before the run; that case is handled in _branch_c."""
+    behind. Discovery can still change before the run, and a stored request can outlive its
+    sources; both are handled by the core skipping unknown ids (see _branch_c)."""
     try:
         known = _known_source_ids(config)
     except (DuplicateSourceRootIdError, RepoIdentityCollisionError) as exc:
@@ -8559,11 +8990,10 @@ def run_writer(
         refused = _refuse_unknown_sources(config, request.sources)
         if refused is not None:
             return refused
-    own_request: Request | None = None
     try:
         layout.ensure_dirs()
         if request.kind in ("manual_reconcile", "manual_rebuild"):
-            own_request = _create_manual_request(layout, request, clock)
+            _create_manual_request(layout, request, clock)
     except OSError as exc:
         log(f"cannot prepare {layout.root}: {exc!r}")
         return _io_failure(str(exc))
@@ -8584,7 +9014,7 @@ def run_writer(
         log(f"cannot open the writer lock: {exc!r}")
         return _io_failure(str(exc))
     try:
-        locked = _run_locked(config, layout, lease, request, own_request, clock, log)
+        locked = _run_locked(config, layout, lease, request, clock, log)
     finally:
         lock.__exit__(None, None, None)
 
@@ -8594,8 +9024,7 @@ def run_writer(
 
 
 def _run_locked(
-    config: AppConfig, layout: StateLayout, lease: WriterLease, request: RunRequest, own_request: Request | None,
-    clock: Clock, log: Log,
+    config: AppConfig, layout: StateLayout, lease: WriterLease, request: RunRequest, clock: Clock, log: Log,
 ) -> _Locked:
     run_id = new_run_id(clock)
     kind = request.kind
@@ -8617,9 +9046,7 @@ def _run_locked(
         return _branch_a(config, layout, db_state, clock, log)
     if is_fatal(db_state):
         return _branch_b(config, layout, request, status, db_state, summary, clock, log)
-    return _branch_c(
-        config, layout, lease, request, own_request, run_id, recovery.unknown, status, db_state, summary, now, clock, log,
-    )
+    return _branch_c(config, layout, lease, request, run_id, recovery.unknown, status, db_state, summary, now, clock, log)
 
 
 def _load_status(layout: StateLayout, log: Log) -> StatusFile:
@@ -8715,12 +9142,14 @@ def _branch_b(
 def _run_full_sync(config: AppConfig, lease: WriterLease, merged: MergedRequest, db_state: DbState) -> RunResult:
     if db_state == "missing" or merged.operation == "rebuild":
         return rebuild_locked(config, lease)
-    return reconcile_locked(config, lease, sources=merged.sources if merged.scope == "sources" else None)
+    if merged.scope == "sources":
+        return reconcile_locked(config, lease, sources=merged.sources, skip_unknown_sources=True)
+    return reconcile_locked(config, lease)
 
 
 def _branch_c(
-    config: AppConfig, layout: StateLayout, lease: WriterLease, request: RunRequest, own_request: Request | None,
-    run_id: str, unknown: tuple[UnknownProcessing, ...], status: StatusFile, db_state: DbState, summary: PendingSummary,
+    config: AppConfig, layout: StateLayout, lease: WriterLease, request: RunRequest, run_id: str,
+    unknown: tuple[UnknownProcessing, ...], status: StatusFile, db_state: DbState, summary: PendingSummary,
     now: datetime, clock: Clock, log: Log,
 ) -> _Locked:
     kind = request.kind
@@ -8782,10 +9211,21 @@ def _branch_c(
     try:
         if merged is not None:
             full_result = _run_full_sync(config, lease, merged, db_state)
+            core_finished = full_result.outcome in _FINISHED
+            if full_result.skipped_sources:
+                # A stored request can outlive its sources. The ids are dropped for good (the
+                # request is deleted below like any finished one), never retried.
+                log(f"dropping source id(s) that are not in the current plan: {list(full_result.skipped_sources)}")
+                if kind == "manual_reconcile":
+                    # The command asked for them by name, so it did not do what was asked.
+                    full_result = replace(
+                        full_result, outcome="failed", reason_code="config_error",
+                        message=f"unknown source_root_id(s) requested: {list(full_result.skipped_sources)}",
+                    )
             full_track = record_track_outcome(
                 full_track, "full_sync", to_track_outcome(full_result, merged=merged), now=clock.now(),
             )
-            verdict = FullSyncVerdict(merged.operation, merged.scope == "all", full_result.outcome in _FINISHED)
+            verdict = FullSyncVerdict(merged.operation, merged.scope == "all", core_finished)
         full_finished = full_result is not None and full_result.outcome in _FINISHED
         if plans_markers and (db_state == "ok" or full_finished):
             marker_run = index_marker_paths_locked(config, lease, [item.marker.path for item in parsable])
@@ -8795,13 +9235,6 @@ def _branch_c(
             )
             completed_keys = frozenset(item.key for item in parsable if item.marker.path in marker_run.completed_paths)
         dispositions = decide(claimed, full_sync=verdict, completed_marker_keys=completed_keys)
-        if own_request is not None and full_result is not None and full_result.reason_code == "config_error":
-            # The sources were valid when the command published its request but are not any more
-            # (discovery moved on). Putting the request back would retry a typo for ever.
-            dispositions = {
-                **dispositions,
-                **{item.processing_path: "delete" for item in claimed.requests if item.request.request_id == own_request.request_id},
-            }
     finally:
         heartbeat.stop()
 
@@ -8884,7 +9317,7 @@ def _finish_unrun(
 PYTHONPATH=src .venv/bin/pytest tests/runtime tests/store tests/test_pipeline.py -q -W error
 ```
 
-預期：`738 passed`（本 Task 新增 172 個，含分層測試 +2；各檔個數見上方表格）。
+預期：`752 passed`（本 Task 新增 181 個，含分層測試 +2；各檔個數見上方表格）。
 
 - [ ] **Step 5：全套測試**
 
@@ -8893,11 +9326,11 @@ PYTHONPATH=src .venv/bin/pytest -q -W error
 PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
 ```
 
-預期：兩個環境都是 `1317 passed`。
+預期：兩個環境都是 `1331 passed`。
 
 - [ ] **Step 6：更新 spec v3.7（對應 C10、C16 R1／R3／R4、C22）**
 
-審查裁決讓 spec 需要跟著改（行為，不寫實作名稱）：6.1 補 `reconcile --source` 的驗證與 fatal DB 的 exit 1；6.6 補 `state_io_failed`、第 4 列的例外與只有損壞檔案時的記帳；修訂紀錄補一行。
+審查裁決讓 spec 需要跟著改（行為，不寫實作名稱）：6.1 補 `reconcile --source` 的驗證與 fatal DB 的 exit 1；6.3 補「request 內過期的 source id 被略過、不再重試」；6.6 補 `state_io_failed`、第 4 列的例外與只有損壞檔案時的記帳；修訂紀錄補一行。
 
 ```diff
 diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md b/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md
@@ -8907,14 +9340,22 @@ diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.m
  
  手動 `reconcile`／`rebuild` 一律先依 6.3 建立自己的 request，再取得 writer lock 執行。`full_sync` 仍在退避期限內（6.8）且未帶 `--ignore-backoff` 時不執行：request 留在 `requests/pending/`，以 `outcome: deferred`、`reason_code: backoff` 回報，exit 0，輸出的 JSON 帶有 `next_retry_after` 與提示。帶 `--ignore-backoff` 時，同一次持有 writer lock 的期間內，`full_sync` 與後續 marker 階段的 `incremental` 兩條 track 都略過退避。`index --paths` 沒有這個旗標。
  
-+手動 `reconcile --source <id>...` 在建立自己的 request 之前，先以目前的設定（static root，以及目前 discovery 找到的 source）檢查每個 `source_root_id`；有不存在的 id 時以 `outcome: failed`、`reason_code: config_error`（exit 2）回報，不建立 request，DB 是否存在都一樣。若 id 在檢查之後、執行之前消失（discovery 的結果改變），同步核心回報 `config_error` 時，這個指令自己建立的 request 會被刪除，不會放回 pending，避免留下永遠重試的 request。
++手動 `reconcile --source <id>...` 在建立自己的 request 之前，先以目前的設定（static root，以及目前 discovery 找到的 source）檢查每個 `source_root_id`；有不存在的 id 時以 `outcome: failed`、`reason_code: config_error`（exit 2）回報，不建立 request，DB 是否存在都一樣。若 id 在檢查之後、執行之前才消失（discovery 的結果改變），這次執行照 6.3 略過不存在的 id、處理其餘的 id，request 被刪除，但這個指令回報 `outcome: failed`、`reason_code: config_error`（exit 2），並對 `full_sync` 記一次失敗。
 +
 +DB 為 fatal（6.3）時，手動 `reconcile`／`rebuild` 不執行，以 `outcome: failed`、`reason_code: schema_newer` 或 `schema_mismatch` 回報，exit 1，輸出的 JSON 帶有人工處理指示。這個指令沒有完成使用者要求的事，而且需要人工處理，所以不能以 exit 0 回報。
 +
  `doctor` 的 exit code：observed state（6.7）為 `clean`、`running`、`requested` 時為 0；`failed`、`unavailable` 時為 1；設定檔錯誤為 2；identity invariant 違反為 3。JSON 與文字輸出都明列 observed state；需要「只接受 clean」的腳本應讀輸出中的 state 欄位，不能只看 exit code。
  
  ### 6.2 `index --paths`（PostToolUse 路徑）
-@@ -776,8 +780,9 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關
+@@ -619,6 +623,7 @@ Dirty marker 與 reconcile request 都放在 DB 外，因為取不到 lock 的
+    - `reasons` 取聯集。
+    - DB 不存在時，不論合併結果是 `reconcile` 或 `rebuild`，一律執行 5.5 的首次建置流程。
+ 3. 只處理部分 source 的執行（例如 `reconcile --source X`），只認領 `operation: reconcile` 且 scope 完全被涵蓋的 request；`scope: all` 的 request 只能由完整範圍的執行認領；`operation: rebuild` 的 request 只能由 rebuild 認領。
++   - request 內的 `source_root_id` 在執行當時已不在規劃中（來源被移除，或 discovery 的結果改變）時，這些 id 被略過並寫入 log，其餘的 id 照常處理。已存在的 source 全部成功後（包含所有 id 都不存在、沒有任何 source 可處理的情況），這筆 request 照一般成功的規則刪除；過期的 id 不會讓 request 被放回 pending，所以不會永遠重試。這個結果不取決於 DB 狀態，也不取決於由誰來執行（手動指令、detached worker、lock 忙碌後交接給 worker、fatal DB 修復之後）。DB 不存在或 schema 較舊時，部分範圍的 request 不能執行，要等首次建置或升級的完整範圍執行認領並刪除。
+ 4. 一次執行包含兩個階段：full-sync 階段（reconcile 或 rebuild）與 marker 階段（6.6 的 `incremental`）。哪些階段會執行，取決於各 track 的退避期限與 DB 狀態（見下方「Pending work 的 track 歸屬與認領資格」）；沒有執行的階段，其認領的檔案一律放回或留在原處。
+ 5. Writer 先在記憶體中算出每個認領檔案的處置（刪除、放回、留在 `processing/`），停止 heartbeat 並成功寫入最後的 idle status（6.7）之後，才實際套用處置：
+    - 執行成功：只刪除本次認領、且已涵蓋的 processing 檔案；marker 只有在同步核心明確回報該路徑為 `completed`（6.6）時才刪除。執行期間新出現在 `dirty/` 或 `requests/pending/` 的檔案不受影響。
+@@ -776,8 +781,9 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關
  
  **status 寫入失敗**：
  
@@ -8925,7 +9366,7 @@ diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.m
  
  **合併 outcome**：一次執行可能包含 full-sync 與 marker 兩個階段，每個階段的狀態為「已執行」（帶有上方的結果分類）、`skipped_backoff`（仍在退避期限內）、`skipped_unavailable`（因 DB 狀態而不能執行，原因為 `no_index`、`schema_mismatch` 或 `schema_newer`），或 `not_needed`（沒有工作）。「主要階段」：手動 `reconcile`／`rebuild` 為 full-sync 階段，手動 `index --paths` 為 marker 階段，detached worker 沒有主要階段。對外 outcome 依序套用第一條成立的規則：
  
-@@ -786,7 +791,7 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關
+@@ -786,7 +792,7 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關
  | 1 | 任一階段 `failed` | `failed` | 該階段的 reason；兩段都 failed 取 full-sync 階段 |
  | 2 | 任一階段 `partial` | `partial` | 同上 |
  | 3 | 任一階段為取得 lock 後的 `deferred` | `deferred` | 該階段的 reason |
@@ -8934,7 +9375,7 @@ diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.m
  | 5 | 主要階段 `skipped_backoff` | `deferred` | `backoff` |
  | 6 | 任一階段 `completed_with_errors` | `completed_with_errors` | 無 |
  | 7 | 任一階段 `succeeded` | `succeeded` | 無 |
-@@ -794,13 +799,15 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關
+@@ -794,13 +800,15 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關
  | 9 | 所有需要執行的階段都 `skipped_backoff` | `deferred` | `backoff` |
  | 10 | 兩段都 `not_needed` | `succeeded` | 無 |
  
@@ -8952,11 +9393,11 @@ diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.m
  - 一律不做 6.4 的喚醒。
  
  ### 6.7 Status file 與 observed state
-@@ -1233,6 +1240,7 @@ eval/
+@@ -1233,6 +1241,7 @@ eval/
    - 8.3：補 writer 被終止的三個時間點（認領後、DB commit 後、最後的 status 寫入後）。
    - 一致性校正：6.2 第 2 步改為只做輕量前置過濾、第 5 步釐清 `UserPromptSubmit`；6.4 與 4.1 的敘述改為 launcher 不取得 writer lock；8.2 第一個 PostToolUse 的測試改為 hook 不輸出任何內容（`deferred` 只屬於手動 `index --paths`）。
    - Plan 2b Part A 審查後的補充（codex-reviewer）：6.3 明定 `dirty/`、`requests/pending/`、`processing/` 中以點開頭的項目（如 `.DS_Store`）不是協定檔案，不算 pending work；到期判定新增「`running` 且 heartbeat 未逾時時沒有任何 track 到期」；6.3 DB 狀態分類與 6.7 唯讀探測契約釐清：通過主檔身分檢查的檔案即使之後因 `meta` 版面不完整歸為 `unrecognized`，SQLite 仍可能建立 `-wal`、`-shm`，主檔內容與 mtime 不變。
-+  - Plan 2b Part B 審查後的補充（codex-reviewer）：6.1 `reconcile --source` 先以目前設定驗證 id、不存在時 `failed`／`config_error`（exit 2）且不留下 request，來源在檢查後消失時刪除自己的 request；手動 `reconcile`／`rebuild` 遇到 fatal DB 為 `failed`（exit 1），worker 與 `index --paths` 維持 `deferred`。6.6 新增 `state_io_failed`（其他狀態目錄 I/O 失敗；`state_write_failed` 只用於 status 寫入失敗），`status.json` 讀取失敗時先於放回遺留檔案結束；只有損壞 marker 或無法辨識的 `processing/` 檔案時，fatal DB 的 full-sync 階段是 `skipped_unavailable`。
++  - Plan 2b Part B 審查後的補充（codex-reviewer）：6.1 `reconcile --source` 先以目前設定驗證 id、不存在時 `failed`／`config_error`（exit 2）且不留下 request，request 內已不存在的 source id 一律略過並隨 request 刪除（6.3），不論 DB 狀態與執行者都不再放回重試，手動指令在檢查之後才發現時仍回報 `failed`／`config_error`；手動 `reconcile`／`rebuild` 遇到 fatal DB 為 `failed`（exit 1），worker 與 `index --paths` 維持 `deferred`。6.6 新增 `state_io_failed`（其他狀態目錄 I/O 失敗；`state_write_failed` 只用於 status 寫入失敗），`status.json` 讀取失敗時先於放回遺留檔案結束；只有損壞 marker 或無法辨識的 `processing/` 檔案時，fatal DB 的 full-sync 階段是 `skipped_unavailable`。
  
  - v3.6（2026-10-08）：依真實資料量測結果修正（使用者決定）。
    - 3.7：ownership resolver 指紋的拓撲部分，從「整個 slug index」縮小為「該文件自己的 `claude_slug` 對應的 slug」。每列納入 canonical 目錄字串；pre-read slug 與 `parse()` 的 hint 共用同一個 adapter 方法，每個 adapter 都要明確實作（codex-reviewer msg 993）。v3.5 的做法在真實資料上，每次執行都要對約 20,000 個目錄執行 git（約 505 秒）；這只涉及被引用的 slug，正確性不變。
@@ -9511,7 +9952,7 @@ diff --git a/src/agent_context/cli.py b/src/agent_context/cli.py
 PYTHONPATH=src .venv/bin/pytest tests/runtime tests/test_cli.py tests/test_cli_sync.py -q -W error
 ```
 
-預期：`541 passed`（本 Task 新增 `test_worker.py` 14 個、`test_worker_detached.py` 2 個）。
+預期：`550 passed`（本 Task 新增 `test_worker.py` 14 個、`test_worker_detached.py` 2 個）。
 
 - [ ] **Step 5：全套測試**
 
@@ -9520,7 +9961,7 @@ PYTHONPATH=src .venv/bin/pytest -q -W error
 PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
 ```
 
-預期：兩個環境都是 `1333 passed`。
+預期：兩個環境都是 `1347 passed`。
 
 - [ ] **Step 6：commit**
 
@@ -9548,7 +9989,7 @@ git commit -m "Add the detached worker" -m "spawn_detached starts agent-context 
   - `wake_if_pending(config, *, spawner=None, clock=SYSTEM_CLOCK)`：只做 `wake_if_due`，不寫任何檔案、不建立目錄。
 - CLI：
   - `reconcile [--source ...] [--wait N] [--ignore-backoff]`、`rebuild [--wait N] [--ignore-backoff]` → `run_writer(kind="manual_*")`；`index --paths ... [--wait N]` 寫 marker 後 `run_writer(kind="manual_index")`，沒有 `--ignore-backoff`。
-  - exit code 沿用 Plan 2a（`_exit_code(outcome, reason_code)`：`identity_collision` 3、`config_error` 2、`failed`／`partial` 1、其餘 0；`state_write_failed`、`state_io_failed` 比照 `transaction_failed` 為 1）；JSON 為單行，Plan 2a 欄位保留原意，另一律加上 `next_retry_after`、`launch`、`status_write_failed`（只有真的 status 寫入失敗才是 `"initial"`／`"final"`）、`disposition_failed`。手動 `reconcile`／`rebuild` 遇到 fatal DB 是 `failed`／`schema_*`、exit 1（C16 R4）；`reconcile --source` 的不存在 id 是 `failed`／`config_error`、exit 2，且不留下 request。
+  - exit code 沿用 Plan 2a（`_exit_code(outcome, reason_code)`：`identity_collision` 3、`config_error` 2、`failed`／`partial` 1、其餘 0；`state_write_failed`、`state_io_failed` 比照 `transaction_failed` 為 1）；JSON 為單行，Plan 2a 欄位保留原意，另一律加上 `next_retry_after`、`launch`、`status_write_failed`（只有真的 status 寫入失敗才是 `"initial"`／`"final"`）、`disposition_failed`；`skipped_sources`（各階段略過的過期 source id，排序去重）沿用 Task 5 起的 `RunResult` 欄位。手動 `reconcile`／`rebuild` 遇到 fatal DB 是 `failed`／`schema_*`、exit 1（C16 R4）；`reconcile --source` 的不存在 id 是 `failed`／`config_error`、exit 2，且不留下 request。
 
 **設計要點：**
 - launcher 模組只 import `ownership.slug`、`runtime` 內的輕量模組與 `worker`（輕量）；`test_launch_import_weight.py` 在子程序裡 import 並執行三個入口，斷言 `store.sync`、`pipeline`、`adapters`、`runtime.coordinator`、`inventory` 都沒被載入、stdout 為空。
@@ -10522,7 +10963,7 @@ diff --git a/tests/test_cli_sync.py b/tests/test_cli_sync.py
 @@ -61,7 +67,11 @@ def test_cli_rebuild_prints_one_json_line_with_run_result_fields_and_exits_0(tmp
      assert set(payload) == {
          "outcome", "reason_code", "documents_written", "documents_deleted", "ingest_errors",
-         "failed_sources", "clean", "index_generation", "message", "processed",
+         "failed_sources", "clean", "index_generation", "message", "processed", "skipped_sources",
 +        "next_retry_after", "launch", "status_write_failed", "disposition_failed",
      }
 +    assert (payload["next_retry_after"], payload["launch"], payload["status_write_failed"], payload["disposition_failed"]) == (
@@ -10842,7 +11283,7 @@ diff --git a/src/agent_context/cli.py b/src/agent_context/cli.py
  def _run_inventory_command(args: argparse.Namespace) -> int:
      from agent_context.config.loader import load_config
      from agent_context.inventory import report_to_json, report_to_markdown, run_inventory
-@@ -110,31 +118,71 @@ def _run_inventory_command(args: argparse.Namespace) -> int:
+@@ -110,31 +118,72 @@ def _run_inventory_command(args: argparse.Namespace) -> int:
      return 1 if has_enumeration_error or report.slug_index_errors else 0
  
  
@@ -10876,6 +11317,7 @@ diff --git a/src/agent_context/cli.py b/src/agent_context/cli.py
 +        "index_generation": generations[0] if generations else None,
 +        "message": result.message,
 +        "processed": [list(identity) for identity in result.incremental.processed] if result.incremental is not None else [],
++        "skipped_sources": sorted({source for stage in stages for source in stage.skipped_sources}),
 +        "next_retry_after": result.next_retry_after.isoformat() if result.next_retry_after is not None else None,
 +        "launch": result.launch,
 +        "status_write_failed": result.status_write_failed,
@@ -10933,7 +11375,7 @@ diff --git a/src/agent_context/cli.py b/src/agent_context/cli.py
 PYTHONPATH=src .venv/bin/pytest tests/runtime tests/test_cli.py tests/test_cli_sync.py -q -W error
 ```
 
-預期：`648 passed`（本 Task 新增 `test_launch.py` 78 個、`test_launch_import_weight.py` 1 個、`test_cli_runtime.py` 24 個；`test_cli_sync.py` 的個數隨 exit code 表多兩列）。
+預期：`657 passed`（本 Task 新增 `test_launch.py` 78 個、`test_launch_import_weight.py` 1 個、`test_cli_runtime.py` 24 個；`test_cli_sync.py` 的個數隨 exit code 表多兩列）。
 
 - [ ] **Step 5：全套測試**
 
@@ -10942,7 +11384,7 @@ PYTHONPATH=src .venv/bin/pytest -q -W error
 PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
 ```
 
-預期：兩個環境都是 `1440 passed`。
+預期：兩個環境都是 `1454 passed`。
 
 - [ ] **Step 6：commit**
 
@@ -12042,7 +12484,7 @@ PYTHONPATH=src .venv/bin/pytest -q -W error
 PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
 ```
 
-預期：六次重複都是 `28 passed`；全套兩個環境都是 `1475 passed`（Part A 結束時的 1131 個加上 Part B 累計新增的 344 個）。
+預期：六次重複都是 `28 passed`；全套兩個環境都是 `1489 passed`（Part A 結束時的 1131 個加上 Part B 累計新增的 358 個）。
 
 - [ ] **Step 5：Part B 驗收**
 
