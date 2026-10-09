@@ -72,7 +72,7 @@
 - `missing`：DB 不存在 → 合併結果一律走 `rebuild_locked`（首次建置，spec 6.3）。
 - `older`：`SchemaMismatchError.found` 為整數且小於目前版本 → 合併結果升級為 `rebuild`（reasons 加 `schema_mismatch`）。
 - `newer`：`found` 大於目前版本 → 不降版。
-- `unrecognized`：`found is None`（外來 SQLite、損壞、無法辨識）或 `JournalModeError` → 保留檔案，不 rebuild、不覆寫（沿用 Plan 2a 的 fail-closed 契約與人工移除指示）。
+- `unrecognized`：`found is None`（外來 SQLite、損壞、無法辨識）、`JournalModeError`，或通過主檔身分檢查（有可讀的整數 `meta.schema_version`）但 `meta` 的欄位版面不完整（讀取 `meta` 失敗；SQLite 可能已替它留下 `-wal`／`-shm`，見 C19）→ 保留檔案，不 rebuild、不覆寫（沿用 Plan 2a 的 fail-closed 契約與人工移除指示）。
 - `newer`／`unrecognized` 合稱 fatal（r2 審查第 2 項）：PostToolUse launcher 與 `manual_index` 只寫 marker，不建立任何 request；`launch_session_start` 依 spec 6.9 照常建立 request（留待修復後處理）。所有 launcher、`release_and_recheck`、`wake_if_pending`、逾時 worker 的重新檢查在 fatal 時都不做 wake election，避免 worker 反覆執行必然失敗的工作。observe 回 `unavailable`（`schema_newer`／`schema_mismatch`），`doctor` 給人工處理指示。coordinator 在 fatal 時的記帳依 C22。
 - DB `missing` 或 `older`、而 pending 只有 marker 沒有 request（launcher 在兩步之間被終止）：`worker`、`manual_reconcile`、`manual_rebuild` 的 coordinator 合成一筆 full-sync 工作（`manual_index` 不得合成或執行 full sync，見 C20）（`missing` → `reconcile`／`all`／`no_index`，走首次建置；`older` → `rebuild`／`all`／`schema_mismatch`），在同一個 lease 內先完成 full sync 再處理 marker。合成工作不落檔；失敗時照常記 `full_sync` 失敗與退避，marker 放回。
 
@@ -4749,155 +4749,6942 @@ git commit -m "Add wake token and guard lock" -m "try_launch elects at most one 
 
 ## Part B（PR 2）
 
+### 展開說明（相對骨架補上的實作細節與偏離）
+
+本節以下的 Task 5–9 已展開成逐步的 TDD 計畫，並在隔離的 git worktree（detached 於 `dd245a0`，即 PR #7 合併後的 main）依步驟順序重放過：每個 Task 先套用測試、確認失敗（輸出見各 Task 的 Step 2），再套用實作、確認轉綠，最後在 Python 3.14（repo 的 `.venv`）與 3.13（`~/.cache/agent-context-py313-venv`）各跑過全套 `pytest -q -W error`。計畫中的程式碼區塊與重放用的檔案逐字相同（從本文件抽出區塊重建 worktree，再與開發時的 worktree 以 `diff -r` 比對）。Task 9 沒有新的實作，只有整合測試，所以它的 Step 2 預期直接通過，並以變異檢查取代「先紅」。
+
+**閱讀方式**
+- 新檔案以完整內容給出（「建立 `path`：」）；既有檔案以 unified diff 給出，底稿是「前一個 Task 結束時的檔案」。套用方式：把區塊存成 `change.patch`，在 repo 根目錄執行 `git apply change.patch`（patch 沒有 `index` 行，`git apply` 不需要）。
+- 指令沿用 Part A 的寫法：`PYTHONPATH=src .venv/bin/pytest ...`。3.13 的 venv 沒有安裝 `agent_context`，所以一律加 `PYTHONPATH=src`；3.14 的 `.venv` 是指向主 repo 的 editable install，在別的 worktree 裡以 `PYTHONPATH=src` 蓋過它。需要子程序的測試自行以 `PYTHONPATH=<repo>/src` 啟動子程序（`child_env` fixture），與 Python 版本無關。
+- 專案使用 `--import-mode=importlib` 且 `tests/` 沒有 `__init__.py`，測試檔之間不能互相 import；共用的東西放在 `tests/runtime/conftest.py`（fixture）。子程序一律是 `python -c` 腳本（沿用 Part A），腳本開頭共用 `CHILD_PRELUDE`（Task 9 的 conftest）。
+- 所有測試只使用 `tmp_path`，沒有讀寫 `~/.config`、`~/.claude`、`~/.codex` 或任何真實狀態目錄；CLI 測試一律明確傳 `--config-dir`／`--local-config`，並用 autouse fixture 擋住真正的 detached worker。
+
+**各 Task 的測試數（pytest 項目數，含參數化）與累計**
+
+| Task | 新增測試 | 其中 | 全套（Part A 結束時為 1131 個） |
+|---|---|---|---|
+| 5 | 14 | `test_sync_marker_paths` 11、`test_pipeline` +3 | 1145 |
+| 6 | 158 | `test_status_read` 9、`test_worklog` 10、`test_wake_logging` 4、`test_trigger` 8、`test_coordinator_matrix` 52、`test_coordinator` 31、`test_coordinator_damaged` 13、`test_coordinator_state_failures` 6、`test_coordinator_unavailable` 20、`test_heartbeat` 3、分層 +2 | 1303 |
+| 7 | 16 | `test_worker` 14、`test_worker_detached` 2 | 1319 |
+| 8 | 98 | `test_launch` 78、`test_launch_import_weight` 1、`test_cli_runtime` 17、`test_cli_sync` +2 | 1417 |
+| 9 | 35 | `test_concurrency` 13、`test_crash_matrix` 10、fault oracle +12 | 1452 |
+
+另以變異檢查確認關鍵斷言有效：對 37 處核心邏輯各植入一個錯誤（例如 heartbeat 停止時不 join、fatal DB 在退避期內仍記帳、手動 `reconcile` 可認領 `rebuild` request、outcome 表漏掉一列、source 範圍的執行把損壞 marker 併入工作、status 讀不到時改用初始狀態、marker 判定忽略 `blocked_repo_paths`、`full_scope` 取自認領能力、錯誤情況下仍做釋放後喚醒、launcher 讓 `ValueError` 逃出、略過 `recover_orphans`、worker 不釋放 token、detached 不開新 session、先套用處置再寫 final status、incremental 成功清除 `full_sync`、逾時 worker 不重新檢查、marker 一律視為完成、`--ignore-backoff` 只作用於 `full_sync`），全部被測試抓到。過程中有一處發現測試太弱並修正：heartbeat 競爭測試最初讓 heartbeat 卡在 mutex 之內，但此時光靠 mutex 就能擋住晚到的覆寫，拿掉 `join` 也不會失敗；改成讓 heartbeat 停在**取 mutex 之前**才能區分兩者。
+
+**相對骨架補上的細節（不改變任何契約）**
+- `runtime/worklog.py`（新）：capped log（`LOG_MAX_BYTES`、`open_capped_log`、`log_event`）。骨架把 `LOG_MAX_BYTES`／`open_capped_log` 放在 Task 7 的 `worker.py`，但 Task 6 的 coordinator 與 Task 8 的 launcher 都要寫 log（結轉項目 4），所以提前到 Task 6 並獨立成模組；`log_event` 吞掉所有例外（寫 log 不能成為 hook 或 worker 失敗的原因）。
+- `runtime/trigger.py`（新）：`wake_if_due`（launcher、釋放後重新檢查、`UserPromptSubmit`、逾時交接共用的「有沒有到期工作 → 做 wake election」）與 `ensure_full_sync_request`（`missing`／`older` 該有的 request，並以 `pending_request_covers` 去重）。coordinator 與 launcher 共用同一份，且不 import `store.sync`。
+- `status.py`：新增 `StatusUnreadableError`（`StatusCorruptError` 的子類，`read_status` 遇到 `OSError` 時拋出）與 `read_status_lenient`（結轉項目 2、5）。`wake.py`：`try_launch` 新增選用的 `log` 參數（結轉項目 4）。`pending.py`：新增 `pending_request_covers`。三者都只是加法，Part A 的測試與行為不變。
+- `CoordinatorResult` 多一個 `message: str | None = None`：fatal DB 的人工處理指示（含檔案路徑與「確認後移除、再 rebuild」）要能傳到 CLI 的 JSON。`RunRequest` 在建構時驗證（`ignore_backoff` 只能用於手動 `reconcile`／`rebuild`、`sources` 只能用於手動 `reconcile` 且不得為空、`token_id` 只屬於 worker、`wait_seconds` 有限且非負）。
+- `Eligibility`、`ClaimArgs`、`Stage`、`combine`、`eligibility`、`to_track_outcome` 都是 `coordinator.py` 的公開純函式／資料型別，C21 的認領矩陣與 C16 的 outcome 表各自可以逐列單元測試。`Eligibility.incremental` 已經把「沒有可用 index 時 marker 階段只能接在 full sync 之後」算進去。
+- status 的 `operation` 欄位（spec 只說有這個欄位）：寫入 `reconcile`／`rebuild`／`index` 或以 `+` 串接（例如 `reconcile+index`）；fatal DB 記帳時為 `unavailable`。`idle` 狀態的 `heartbeat_at` 為 `null`。heartbeat 只改 `heartbeat_at`，重寫的是 `running` 當下的快照（track 狀態到 final status 才一起落盤）。
+- 狀態目錄無法使用時（`ensure_dirs`／`create_request`／`recover_orphans`／`claim`／`pending_summary` 的 `OSError`，或 `status.json` 讀取失敗）一律回 `failed`／`state_write_failed`、`status_write_failed: "initial"`，不執行任何同步核心、不做釋放後喚醒。契約 C16 R1 只明定「initial `running` status 寫入失敗」；這裡把同一類「state dir I/O 失敗」併入同一個結果（見剩餘風險）。
+- `worker_main` 的簽名是 `(config_dir, local_config, token_id, state_dir, *, clock, spawner)`，取代骨架含糊的 `argv_config`；hidden 的 `worker` 子命令在 `cli.py` 以獨立 parser 處理，不經過 `build_parser()`：argparse 的 `add_parser(..., help=argparse.SUPPRESS)` 在 Python 3.14 會把它以 `==SUPPRESS==` 印在 `--help`。
+- CLI：`tests/test_cli_runtime.py` 改放 `tests/runtime/test_cli_runtime.py`（`project` 等 fixture 在 `tests/runtime/conftest.py`）。JSON 的 Plan 2a 欄位保留原意（各階段的加總，`processed`／`index_generation` 取 marker 階段，`clean` 取 full-sync 階段），另加 `next_retry_after`、`launch`、`status_write_failed`、`disposition_failed` 四欄。exit code 的對應函式改為 `_exit_code(outcome, reason_code)`（`state_write_failed` 比照 `transaction_failed` 為 1）。
+- launcher 的 `spawner=None` 預設會以預設設定路徑啟動真正的 detached worker（`spawn_detached((), layout)`）；設定路徑不是預設值的呼叫端（Plan 4）自行以 `spawn_detached(config_args, layout)` 建 spawner 傳入。
+- `launch_post_tool_use` 在前置過濾後沒有任何路徑可建 marker 時回傳 `None`、不做喚醒（spec 6.2 第 2 步「否則立刻結束」）；`prefilter_path` 的祖先規則與 `sync._resolve_target_path` 相同，因為 import 後者會載入整個同步核心而重複一份，並以測試比對兩者在存在、不存在、symlink 路徑上的結果。
+- 會同時競爭 `wake.lock` 的子程序測試把 `wake.guard_wait_ms` 調到 10 秒：預設的 50 ms 在負載高的機器上可能讓 `already_pending` 變成 `guard_busy`，那是 launcher 的正確行為，但會讓「恰好一個 `spawned`」的斷言不穩。
+- 「失敗 track」兩條（骨架在 Task 9）改放 Task 6 的 `test_coordinator.py`：它們只需要 `run_writer`，與子程序無關；Task 9 的 fault oracle 對每一列另斷言 track 的 `consecutive_failures`。「rebuild 失敗後自動重試仍執行 rebuild」放在 `test_concurrency.py`。
+
+**偏離骨架之處（逐條，含理由）**
+1. **新增 `runtime/worklog.py`、`runtime/trigger.py`**（檔案結構一節未列）：見上，理由是避免 coordinator 與 launcher 各自重複一份喚醒判定與 log。
+2. **Plan 2a 的 CLI 行為有三處依 spec v3.7 改變**（骨架已預告「需要調整的斷言逐一說明」）：(a) `reconcile` 在 DB 不存在時由 `deferred`／`no_index` 變成首次建置（spec 6.3「DB 不存在時任何 request 都走首次建置」）；(b) `rebuild` 遇到外來或損壞的 index 檔，由 `failed`／`schema_mismatch`（exit 1）變成 `deferred`／`schema_mismatch`（exit 0），訊息仍指出檔案與人工移除的指示（C16 第 4 列、C22）；(c) 所有 `reconcile`／`rebuild`／`index` 的 JSON 多四個欄位。`tests/test_cli_sync.py` 的調整逐項寫在 Task 8。
+3. **`worker_main` 簽名、hidden 子命令的 parser**：見上。
+4. **`tests/test_cli_runtime.py` → `tests/runtime/test_cli_runtime.py`**：fixture 位置。
+5. **逾時交接遇到 fatal DB 的測試**：骨架放在 Task 7；同時在 Task 6（coordinator 層，`run_writer`）與 Task 7（`worker_main`，真的經過 `lock_wait_seconds`）各一個。
+6. **Task 9 沒有「先紅」**：它只新增整合測試，被測行為已由 Task 6–8 實作，以變異檢查證明測試有效（見 Task 9 Step 3）。
+
+**結轉項目（Part A 審查紀錄的 Carry to Part B）的處理**
+
+| # | 項目 | 處理 | 位置 |
+|---|---|---|---|
+| 1 | C22 以 `summary.requests > 0` 判定「有 full-sync request」，不用 `full_sync_work` | `_branch_b` 使用 `summary.requests`；`test_a_damaged_marker_is_not_a_full_sync_request_so_a_fatal_index_charges_nothing` 與變異檢查固定 | Task 6 |
+| 2 | `read_status` 把任何 `OSError` 當成損壞 → 只有「讀得到但無法解析」才可由 `StatusFile.initial()` 重建 | `StatusUnreadableError`；`_load_status` 對它重新拋出，run 以 `failed`／`state_write_failed` 結束且 `status.json` 與 pending 都不動 | Task 6 |
+| 3 | 每個 launcher 入口對 Part A 可能拋出的所有例外都不得拋出、不得寫 stdout | `launch_*`／`wake_if_pending` 最外層 `except Exception` → `log_event`；明確的存活測試涵蓋 surrogate／NUL 路徑、不可列舉或不是目錄的狀態目錄、唯讀狀態目錄、損壞與不可讀的 `status.json`、各種 spawner 例外 | Task 8 |
+| 4 | `try_launch` 清理失敗時靜默吞掉 `OSError` → Part B 負責 log | `try_launch(..., log=)` 記錄 spawn 失敗與清理失敗；coordinator 與 launcher 都傳入 `log_event` | Task 6、8 |
+| 5 | `StatusCorruptError` → `None` 的小 helper（選用） | 採用：`read_status_lenient`，`wake_if_due` 與 lock busy 路徑使用 | Task 6 |
+| 6 | C5 補上「通過主檔身分檢查、但 `meta` 版面不完整 → `unrecognized`（可能留下 `-wal`／`-shm`，見 C19）」 | 已寫入本文件「已裁決契約」C5；Part A 已執行的 Task 文字未動 | 契約一節 |
+
+**未驗證項目與剩餘風險（明列）**
+- 骨架「驗證策略」的真實來源驗證（以隔離的 `state_dir`／`db_path` 對真實來源跑 `launch_session_start` → worker → `doctor`，觀察 heartbeat 在兩段 `plan_run` 期間持續更新）**未執行**：需要使用者當次授權讀取真實來源，且 `doctor` 屬 Part C。heartbeat 只以注入 clock 與假核心驗證。
+- 真實 Claude Code hook 環境的 detached 行為、stdout 汙染、睡眠與喚醒（8.4 第 2、10 項）不在本機驗證範圍（C13）；`test_worker_detached.py` 只證明一般 POSIX 行為。
+- `reconcile --source <不存在的 id>` 會留下一筆永遠失敗的 request（核心回 `config_error`，request 依契約放回 pending），之後每次 worker 在退避到期時重試一次。契約沒有規定這種使用者輸入錯誤的處理；留待審查者決定（可行作法：CLI 先驗證 id，或 `config_error` 時刪除 request）。
+- launcher 在 token 寫入後、spawn 前被終止，pending work 要等 token 過期（`wake.stale_seconds`，預設 60 秒）後的下一次觸發才會有人處理；這是 spec 6.4 規則的直接結果，`test_crash_matrix.py` 以注入 clock 固定其上限。
+- 狀態目錄 I/O 失敗併入 `state_write_failed`（見上），契約 C16 R1 的字面範圍較窄。
+- `rebuild`／`reconcile` 對外來或損壞的 index 檔由 exit 1 變成 exit 0（見偏離第 2 條）是契約 C16／C22 的直接結果，但會影響依賴 exit code 的腳本；腳本應讀 JSON 的 `outcome`。
+
 ### Task 5：sync 層的路徑 marker 分類 API
 
 **Files:**
-- Modify: `src/agent_context/adapters/discovery.py`（`classify_repo_evidence` 一併回傳 ambiguous／git_error repo 的 observed 路徑，或新增 helper 由 evidence 推出）
+- Modify: `src/agent_context/adapters/discovery.py`（新增 `blocked_repo_paths`）
 - Modify: `src/agent_context/pipeline.py`（`PlannedRun.blocked_repo_paths`）
-- Modify: `src/agent_context/store/sync.py`
-- Test: `tests/store/test_sync_marker_paths.py`、`tests/test_pipeline.py`（`blocked_repo_paths` 內容）
+- Modify: `src/agent_context/store/sync.py`（`index_marker_paths_locked`、`MarkerPathsResult`；`_index_claim_locked` 拆出 `_run_index_claim`）
+- Create: `tests/store/test_sync_marker_paths.py`
+- Modify: `tests/test_pipeline.py`（加 3 個 `blocked_repo_paths` 測試）
 
 **Interfaces:**
 - Consumes: Plan 2a 的 `_resolve_target_path`、`_claim_raw_paths`、`_index_claim_locked` 內部分類（`processed`、`not_a_document`、blocked／unlistable）、`PlannedRun.scan_root_errors`、`PlannedRun.scan_root_paths`。
 - Produces:
+  - `discovery.blocked_repo_paths(evidence: Iterable[RepoEvidence], records: Iterable[RepoRecord]) -> tuple[Path, ...]`
   - `PlannedRun.blocked_repo_paths: tuple[Path, ...]`（C2：ambiguous repo 的每個 observed checkout toplevel、git_error repo 的 observed repo path；canonical、排序去重）。`inventory` 與既有 `canonical_dump()` 輸出不變。
   - `@dataclass(frozen=True) class MarkerPathsResult: result: RunResult; completed_paths: frozenset[Path]; unresolved_paths: frozenset[Path]; claims: Mapping[Path, frozenset[tuple[str, str]]]`（`claims` 只作診斷）。
-  - `index_marker_paths_locked(config, lease, paths: Sequence[Path]) -> MarkerPathsResult`：`paths` 是 marker 內的 canonical 絕對路徑；與 `index_paths_locked` 共用同一個核心與同一次 `plan_run`，`completed_paths`／`unresolved_paths` 依 C2 由核心的同一份分類產生（不是呼叫端推算）；`completed_paths ∪ unresolved_paths` 恰為輸入集合且互斥；`result.outcome == "failed"` 時 `completed_paths` 為空。有任何 unresolved 時 `result.outcome == "partial"`。
+  - `index_marker_paths_locked(config, lease, paths: Sequence[Path]) -> MarkerPathsResult`：`paths` 是 marker 內的 canonical 絕對路徑（相對路徑 `ValueError`）；與 `index_paths_locked` 共用同一個核心與同一次 `plan_run`；`completed_paths ∪ unresolved_paths` 恰為輸入集合且互斥；`result.outcome` 為 `failed`／`deferred` 時 `completed_paths` 為空；有任何 unresolved 時 `succeeded` 升為 `partial`。
 - 不修改 `ReasonCode`；`backoff`／`state_write_failed` 屬於 runtime 的 `CoordinatorReason`（C16）。
 
-**測試要點：**
-- 與 `index_paths_locked` 對同一組輸入的寫入、刪除、`processed`、generation 相同。
-- 存在但被 exclude 的檔案（r1 審查實測：`approved` root 下的 `excluded.py`）→ completed。
-- 路徑位於 discovery 失敗的 scan root 之下、零 identity → unresolved、`partial`。
-- 路徑位於 ambiguous 或 git_error repo 之下 → unresolved；同一個 scan root 內、與壞 repo 無關的白名單外路徑 → completed（不得把整個 scan root 判成 unresolved）。
-- `blocked_repo_paths`：ambiguous（只觀察到兩個 worktree）與 git_error repo 各一例，內容為 canonical 路徑；正常 repo 不出現。
-- 兩個重疊 root 一成一敗 → unresolved（即使其中一個 identity 已 processed）。
-- 位於任何 root／scan root 之外 → completed。
-- 交易失敗 → `failed`、`completed_paths` 為空。
+**設計要點：**
+- `RepoRecord` 在 `ambiguous`／`git_error` 時沒有可用的路徑，`plan_run` 也沒有保留 evidence，所以 `blocked_repo_paths` 由同一份 evidence 與 `classify_repo_evidence` 的結果推導（不重做分類）：ambiguous 取每個 observed checkout 的 toplevel，git_error 取 `common_dir`（就是被 git 拒絕的目錄本身）。同一個 scan root 內與壞 repo 無關的路徑不受影響。
+- `_index_claim_locked` 原本只回 `RunResult`。拆成 `_run_index_claim(...) -> _IndexRun`（`RunResult` 加上只有在跑到處理階段才有的 `run`、`processed`、`not_a_document`），`_index_claim_locked` 變成取 `.result` 的薄包裝，`index_paths_locked`／`index_identities_locked` 的行為不變（既有測試全綠為證）。
+- 每個 marker 路徑的判定用同一份分類：對該路徑單獨呼叫 `_claim_raw_paths(run, [path], cwd)` 取得它的 identity 集合。有 identity：全部落在 `processed ∪ not_a_document` 才 completed。沒有 identity：位於「discovery 失敗的 scan root」（`run.scan_root_errors`；路徑取 `run.scan_root_paths`，canonical 失敗的才由設定重新正規化）或 `run.blocked_repo_paths` 之下才 unresolved，其餘 completed（路徑可證明不屬於任何來源）。
+- marker 路徑已是 canonical 絕對路徑，`cwd` 對 `_claim_raw_paths` 沒有意義，傳 `Path("/")`。
+
+**測試對照（骨架 → 測試）：**
+- 與 `index_paths_locked` 對同一組輸入的寫入、刪除、`processed`、generation 相同 → `test_marker_paths_do_the_same_work_as_index_paths`（兩份相同的 DB，比對 `RunResult`、`canonical_dump()`）。
+- 存在但被 exclude／不在白名單的檔案 → `test_an_existing_file_outside_the_whitelist_is_completed`。
+- discovery 失敗的 scan root → `test_a_path_under_a_scan_root_whose_discovery_failed_is_unresolved`。
+- ambiguous／git_error repo 之下 unresolved、同 scan root 內無關路徑 completed → `test_a_path_under_a_bad_repo_is_unresolved_but_a_neighbour_in_the_same_scan_root_is_completed[ambiguous|git_error]`。
+- `blocked_repo_paths` 的內容 → `tests/test_pipeline.py` 三個測試（正常 repo 不出現、ambiguous 只觀察到兩個 worktree、git_error）。
+- 兩個重疊 root 一成一敗 → `test_two_overlapping_roots_one_of_which_cannot_be_listed_leave_the_marker_unresolved`。
+- root／scan root 之外 → `test_a_path_outside_every_root_is_completed_with_no_identity`。
+- 交易失敗 → `test_a_failed_transaction_completes_nothing`；另有 DB 不存在、空輸入、相對路徑三個邊界測試。
+
+- [ ] **Step 1：寫測試**
+
+建立 `tests/store/test_sync_marker_paths.py`：
+
+```python
+"""index_marker_paths_locked: the incremental core plus a per-path verdict (C2). A marker is
+completed only when the core positively says so; everything else is unresolved and stays."""
+from __future__ import annotations
+
+import shutil
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from agent_context.config.models import (
+    AppConfig,
+    DiscoveredSource,
+    LocalConfig,
+    Overrides,
+    ScanRoot,
+    SourceKindPolicy,
+    SourceRoot,
+    WakeSettings,
+)
+from agent_context.metadata.enums import Authority, RetrievalPolicy, Scope
+from agent_context.ownership.slug import canonical_path
+from agent_context.store import schema, sync
+from agent_context.store.dump import canonical_dump
+from agent_context.store.lock import WriterLock
+
+
+def _approved_policy() -> SourceKindPolicy:
+    return SourceKindPolicy(
+        source_kind="approved_memory", authority_ceiling=Authority.APPROVED, default_authority=Authority.APPROVED,
+        default_scope=Scope.GLOBAL, default_policy=RetrievalPolicy.AUTO_BODY,
+        include_globs=("*.md",), exclude_globs=(), status_map={}, max_file_bytes=1_000_000, chunked=False,
+    )
+
+
+def _superpowers_policy() -> SourceKindPolicy:
+    return SourceKindPolicy(
+        source_kind="superpowers_docs", authority_ceiling=Authority.ARTIFACT, default_authority=Authority.ARTIFACT,
+        default_scope=Scope.PROJECT, default_policy=RetrievalPolicy.MANUAL_ONLY,
+        include_globs=("docs/superpowers/plans/*.md",), exclude_globs=(),
+        status_map={}, max_file_bytes=1_000_000, chunked=False,
+    )
+
+
+def _config(tmp_path: Path, *, label: str = "main", roots=(), scan_roots=(), discovered_sources=()) -> AppConfig:
+    local = LocalConfig(
+        roots=tuple(roots), scan_roots=tuple(scan_roots), discovered_sources=tuple(discovered_sources),
+        wake=WakeSettings(), state_dir=tmp_path / f"state-{label}", db_path=tmp_path / f"state-{label}" / "index.db",
+    )
+    return AppConfig(
+        policies={"approved_memory": _approved_policy(), "superpowers_docs": _superpowers_policy()},
+        overrides=Overrides(documents={}, claude_slug_aliases={}), local=local,
+    )
+
+
+def _root(tmp_path: Path, source_root_id: str = "approved-memory", dirname: str = "approved") -> SourceRoot:
+    return SourceRoot(source_root_id=source_root_id, kind="approved_memory", path=tmp_path / dirname, canonical=True, required=True)
+
+
+def _write(path: Path, text: str = "Body.\n") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"---\nname: {path.stem}\n---\n{text}", encoding="utf-8")
+    return path
+
+
+def _dump(config: AppConfig) -> dict:
+    conn = schema.open_reader(config.local.db_path)
+    try:
+        return canonical_dump(conn)
+    finally:
+        conn.close()
+
+
+def _run(config: AppConfig, paths: list[Path]) -> sync.MarkerPathsResult:
+    with WriterLock(config.local.state_dir / "writer.lock") as lease:
+        return sync.index_marker_paths_locked(config, lease, paths)
+
+
+def _assert_partition(result: sync.MarkerPathsResult, paths: list[Path]) -> None:
+    assert result.completed_paths | result.unresolved_paths == frozenset(paths)
+    assert result.completed_paths & result.unresolved_paths == frozenset()
+
+
+def _canonical(path: Path) -> Path:
+    return canonical_path(path, strict=False)
+
+
+def _scan_config(tmp_path: Path, scan_dirname: str = "scan") -> AppConfig:
+    scan_root = ScanRoot(scan_root_id="scan", path=tmp_path / scan_dirname, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    return _config(
+        tmp_path, scan_roots=[scan_root], discovered_sources=[DiscoveredSource(kind="superpowers_docs", scan_root_id="scan")],
+    )
+
+
+def test_marker_paths_do_the_same_work_as_index_paths(tmp_path):
+    root = _root(tmp_path)
+    config_a = _config(tmp_path, label="a", roots=[root])
+    config_b = _config(tmp_path, label="b", roots=[root])
+    _write(tmp_path / "approved" / "keep.md")
+    _write(tmp_path / "approved" / "change.md", "Old.\n")
+    _write(tmp_path / "approved" / "gone.md")
+    for config in (config_a, config_b):
+        assert sync.rebuild(config).outcome == "succeeded"
+    _write(tmp_path / "approved" / "change.md", "New.\n")
+    _write(tmp_path / "approved" / "added.md")
+    (tmp_path / "approved" / "gone.md").unlink()
+    paths = [_canonical(tmp_path / "approved" / name) for name in ("keep.md", "change.md", "gone.md", "added.md")]
+
+    with WriterLock(config_a.local.state_dir / "writer.lock") as lease:
+        baseline = sync.index_paths_locked(config_a, lease, paths, cwd=tmp_path)
+    marker = _run(config_b, paths)
+
+    assert marker.result == baseline
+    assert baseline.documents_written == 3 and baseline.documents_deleted == 1
+    assert _dump(config_b) == _dump(config_a)
+    assert marker.completed_paths == frozenset(paths)
+    assert marker.unresolved_paths == frozenset()
+    assert marker.claims[paths[1]] == frozenset({("approved-memory", "change.md")})
+    _assert_partition(marker, paths)
+
+
+def test_an_existing_file_outside_the_whitelist_is_completed(tmp_path):
+    config = _config(tmp_path, roots=[_root(tmp_path)])
+    _write(tmp_path / "approved" / "a.md")
+    excluded = tmp_path / "approved" / "excluded.py"
+    excluded.write_text("print('not a document')\n", encoding="utf-8")
+    assert sync.rebuild(config).outcome == "succeeded"
+    paths = [_canonical(excluded)]
+
+    result = _run(config, paths)
+
+    assert result.result.outcome == "succeeded"
+    assert result.completed_paths == frozenset(paths)
+    assert result.unresolved_paths == frozenset()
+
+
+def test_a_path_outside_every_root_is_completed_with_no_identity(tmp_path):
+    config = _config(tmp_path, roots=[_root(tmp_path)])
+    _write(tmp_path / "approved" / "a.md")
+    assert sync.rebuild(config).outcome == "succeeded"
+    outside = _canonical(tmp_path / "elsewhere" / "x.md")
+
+    result = _run(config, [outside])
+
+    assert result.result.outcome == "succeeded"
+    assert result.completed_paths == frozenset({outside})
+    assert result.claims[outside] == frozenset()
+
+
+def test_a_path_under_a_scan_root_whose_discovery_failed_is_unresolved(tmp_path):
+    _write(tmp_path / "approved" / "a.md")
+    broken = ScanRoot(scan_root_id="broken", path=tmp_path / "missing-scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    assert sync.rebuild(_config(tmp_path, roots=[_root(tmp_path)])).outcome == "succeeded"
+    config = _config(tmp_path, roots=[_root(tmp_path)], scan_roots=[broken])
+    under_broken = _canonical(tmp_path / "missing-scan") / "proj" / "note.md"
+    healthy = _canonical(tmp_path / "approved" / "a.md")
+
+    result = _run(config, [under_broken, healthy])
+
+    assert result.result.outcome == "partial"
+    assert result.unresolved_paths == frozenset({under_broken})
+    assert result.completed_paths == frozenset({healthy})
+    _assert_partition(result, [under_broken, healthy])
+
+
+def _worktree_only_scan(tmp_path: Path, gitutil) -> tuple[AppConfig, Path]:
+    main = tmp_path / "elsewhere" / "main-repo"
+    gitutil.init_repo(main)
+    worktree = tmp_path / "scan" / "wt"
+    (tmp_path / "scan").mkdir(parents=True, exist_ok=True)
+    gitutil.add_worktree(main, worktree, "feature")
+    _write(worktree / "docs" / "superpowers" / "plans" / "p.md")
+    return _scan_config(tmp_path), worktree
+
+
+def _git_error_scan(tmp_path: Path, gitutil) -> tuple[AppConfig, Path]:
+    repo = tmp_path / "scan" / "broken-repo"
+    gitutil.init_repo(repo)
+    (repo / ".git" / "HEAD").write_text("not a valid HEAD\n", encoding="utf-8")
+    return _scan_config(tmp_path), repo
+
+
+@pytest.mark.parametrize("kind", ["ambiguous", "git_error"])
+def test_a_path_under_a_bad_repo_is_unresolved_but_a_neighbour_in_the_same_scan_root_is_completed(tmp_path, gitutil, kind):
+    config, bad_repo = (_worktree_only_scan if kind == "ambiguous" else _git_error_scan)(tmp_path, gitutil)
+    healthy_repo = tmp_path / "scan" / "healthy-repo"
+    gitutil.init_repo(healthy_repo)
+    _write(tmp_path / "approved" / "a.md")
+    # The index only has to exist and be ours; a rebuild over the bad scan root would not be clean.
+    assert sync.rebuild(_config(tmp_path, roots=[_root(tmp_path)])).outcome == "succeeded"
+    config = replace(config, local=replace(config.local, roots=(_root(tmp_path),)))
+    under_bad = _canonical(bad_repo) / "docs" / "superpowers" / "plans" / "p.md"
+    unrelated = _canonical(tmp_path / "scan" / "healthy-repo") / "notes.txt"
+    plain_dir_file = _canonical(tmp_path / "scan") / "loose.txt"
+
+    result = _run(config, [under_bad, unrelated, plain_dir_file])
+
+    assert result.unresolved_paths == frozenset({under_bad})
+    assert result.completed_paths == frozenset({unrelated, plain_dir_file})
+    assert result.result.outcome == "partial"
+    _assert_partition(result, [under_bad, unrelated, plain_dir_file])
+
+
+def test_two_overlapping_roots_one_of_which_cannot_be_listed_leave_the_marker_unresolved(tmp_path):
+    outer = _root(tmp_path, "outer", "approved")
+    nested = _root(tmp_path, "nested", "approved/nested")
+    config = _config(tmp_path, roots=[outer, nested])
+    _write(tmp_path / "approved" / "a.md")
+    _write(tmp_path / "approved" / "nested" / "x.md")
+    assert sync.rebuild(config).outcome == "succeeded"
+    shutil.rmtree(tmp_path / "approved" / "nested")
+    path = _canonical(tmp_path / "approved") / "nested" / "x.md"
+
+    result = _run(config, [path])
+
+    assert result.result.outcome == "partial"
+    assert result.unresolved_paths == frozenset({path})
+    assert result.completed_paths == frozenset()
+    assert result.claims[path] == frozenset({("outer", "nested/x.md"), ("nested", "x.md")})
+
+
+def test_a_failed_transaction_completes_nothing(tmp_path, monkeypatch):
+    config = _config(tmp_path, roots=[_root(tmp_path)])
+    _write(tmp_path / "approved" / "a.md", "Old.\n")
+    assert sync.rebuild(config).outcome == "succeeded"
+    _write(tmp_path / "approved" / "a.md", "New.\n")
+    paths = [_canonical(tmp_path / "approved" / "a.md"), _canonical(tmp_path / "elsewhere" / "z.md")]
+
+    def boom(conn, doc, *, source_kind, normalizer):
+        raise RuntimeError("simulated mid-transaction failure")
+
+    monkeypatch.setattr(sync.writer, "apply_document", boom)
+
+    result = _run(config, paths)
+
+    assert result.result.outcome == "failed"
+    assert result.result.reason_code == "transaction_failed"
+    assert result.completed_paths == frozenset()
+    assert result.unresolved_paths == frozenset(paths)
+
+
+def test_without_an_index_nothing_is_completed(tmp_path):
+    config = _config(tmp_path, roots=[_root(tmp_path)])
+    paths = [_canonical(tmp_path / "approved" / "a.md")]
+
+    result = _run(config, paths)
+
+    assert (result.result.outcome, result.result.reason_code) == ("deferred", "no_index")
+    assert result.completed_paths == frozenset()
+    assert result.unresolved_paths == frozenset(paths)
+
+
+def test_an_empty_input_succeeds_with_nothing_to_report(tmp_path):
+    config = _config(tmp_path, roots=[_root(tmp_path)])
+    _write(tmp_path / "approved" / "a.md")
+    assert sync.rebuild(config).outcome == "succeeded"
+
+    result = _run(config, [])
+
+    assert result.result.outcome == "succeeded"
+    assert result.completed_paths == frozenset() == result.unresolved_paths
+
+
+def test_a_relative_path_is_refused(tmp_path):
+    config = _config(tmp_path, roots=[_root(tmp_path)])
+    with WriterLock(config.local.state_dir / "writer.lock") as lease:
+        with pytest.raises(ValueError, match="absolute"):
+            sync.index_marker_paths_locked(config, lease, [Path("approved/a.md")])
+```
+
+在 `tests/test_pipeline.py` 加入三個測試：
+
+```diff
+diff --git a/tests/test_pipeline.py b/tests/test_pipeline.py
+--- a/tests/test_pipeline.py
++++ b/tests/test_pipeline.py
+@@ -155,6 +155,46 @@ def test_plan_run_scan_root_paths_maps_canonical_paths(tmp_path):
+     assert run.scan_root_paths["pg"] == tmp_path.resolve()
+ 
+ 
++def _scan_config(tmp_path, scan_dir):
++    scan_root = ScanRoot(scan_root_id="scan", path=scan_dir, max_depth=5, exclude_dirs=(), follow_symlinks=False)
++    return _config(tmp_path, scan_roots=[scan_root], discovered_sources=[DiscoveredSource(kind="superpowers_docs", scan_root_id="scan")])
++
++
++def test_plan_run_blocked_repo_paths_is_empty_for_healthy_repos(tmp_path, gitutil):
++    gitutil.init_repo(tmp_path / "scan" / "repo-a")
++
++    run = plan_run(_scan_config(tmp_path, tmp_path / "scan"))
++
++    assert run.blocked_repo_paths == ()
++
++
++def test_plan_run_blocked_repo_paths_names_every_observed_checkout_of_an_ambiguous_repo(tmp_path, gitutil):
++    main = tmp_path / "elsewhere" / "main-repo"
++    gitutil.init_repo(main)
++    (tmp_path / "scan").mkdir()
++    gitutil.add_worktree(main, tmp_path / "scan" / "wt-b", "feature-b")
++    gitutil.add_worktree(main, tmp_path / "scan" / "wt-a", "feature-a")
++    gitutil.init_repo(tmp_path / "scan" / "healthy")
++
++    run = plan_run(_scan_config(tmp_path, tmp_path / "scan"))
++
++    canonical_scan = (tmp_path / "scan").resolve()
++    assert [repo.status for repo in run.repos if repo.status != "ok"] == ["ambiguous"]
++    assert run.blocked_repo_paths == (canonical_scan / "wt-a", canonical_scan / "wt-b")
++
++
++def test_plan_run_blocked_repo_paths_names_the_observed_directory_of_a_git_error_repo(tmp_path, gitutil):
++    broken = tmp_path / "scan" / "broken"
++    gitutil.init_repo(broken)
++    (broken / ".git" / "HEAD").write_text("not a valid HEAD\n", encoding="utf-8")
++    gitutil.init_repo(tmp_path / "scan" / "healthy")
++
++    run = plan_run(_scan_config(tmp_path, tmp_path / "scan"))
++
++    assert [repo.status for repo in run.repos if repo.status != "ok"] == ["git_error"]
++    assert run.blocked_repo_paths == (broken.resolve(),)
++
++
+ def test_enumerate_source_returns_planned_error_without_touching_filesystem(tmp_path):
+     policy = _superpowers_policy()
+     plan = SourcePlan(
+```
+
+- [ ] **Step 2：執行並確認失敗**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest tests/store/test_sync_marker_paths.py tests/test_pipeline.py -q -W error
+```
+
+實際輸出（節錄）：
+
+```text
+=========================== short test summary info ============================
+FAILED tests/store/test_sync_marker_paths.py::test_marker_paths_do_the_same_work_as_index_paths
+FAILED tests/store/test_sync_marker_paths.py::test_an_existing_file_outside_the_whitelist_is_completed
+FAILED tests/store/test_sync_marker_paths.py::test_a_path_outside_every_root_is_completed_with_no_identity
+FAILED tests/store/test_sync_marker_paths.py::test_a_path_under_a_scan_root_whose_discovery_failed_is_unresolved
+FAILED tests/store/test_sync_marker_paths.py::test_a_path_under_a_bad_repo_is_unresolved_but_a_neighbour_in_the_same_scan_root_is_completed[ambiguous]
+FAILED tests/store/test_sync_marker_paths.py::test_a_path_under_a_bad_repo_is_unresolved_but_a_neighbour_in_the_same_scan_root_is_completed[git_error]
+FAILED tests/store/test_sync_marker_paths.py::test_two_overlapping_roots_one_of_which_cannot_be_listed_leave_the_marker_unresolved
+FAILED tests/store/test_sync_marker_paths.py::test_a_failed_transaction_completes_nothing
+FAILED tests/store/test_sync_marker_paths.py::test_without_an_index_nothing_is_completed
+FAILED tests/store/test_sync_marker_paths.py::test_an_empty_input_succeeds_with_nothing_to_report
+FAILED tests/store/test_sync_marker_paths.py::test_a_relative_path_is_refused
+FAILED tests/test_pipeline.py::test_plan_run_blocked_repo_paths_is_empty_for_healthy_repos
+FAILED tests/test_pipeline.py::test_plan_run_blocked_repo_paths_names_every_observed_checkout_of_an_ambiguous_repo
+FAILED tests/test_pipeline.py::test_plan_run_blocked_repo_paths_names_the_observed_directory_of_a_git_error_repo
+14 failed, 18 passed
+```
+
+- [ ] **Step 3：實作**
+
+`discovery.py`：新增 `blocked_repo_paths`（放在 `discover_repos` 之前）。`pipeline.py`：`PlannedRun` 新欄位，`plan_run` 把 evidence 先收成 list 再餵給兩個函式。`sync.py`：拆出 `_run_index_claim`，新增 `MarkerPathsResult` 與 `index_marker_paths_locked`。
+
+```diff
+diff --git a/src/agent_context/adapters/discovery.py b/src/agent_context/adapters/discovery.py
+--- a/src/agent_context/adapters/discovery.py
++++ b/src/agent_context/adapters/discovery.py
+@@ -232,5 +232,22 @@ def classify_repo_evidence(evidence: Iterable[RepoEvidence]) -> list[RepoRecord]
+     return records
+ 
+ 
++def blocked_repo_paths(evidence: Iterable[RepoEvidence], records: Iterable[RepoRecord]) -> tuple[Path, ...]:
++    """Canonical paths a path-level verdict must treat as "inside a repo we could not
++    resolve" (C2). RepoRecord drops them: an ambiguous repo has no main checkout and a
++    git_error repo has only its common_dir, so they are recovered from the same evidence the
++    records were classified from. ambiguous -> every observed checkout's toplevel; git_error
++    -> the observed repo path (its common_dir). Sorted, unique."""
++    status_by_common_dir = {record.common_dir: record.status for record in records if record.status != "ok"}
++    paths: set[Path] = set()
++    for item in evidence:
++        status = status_by_common_dir.get(item.common_dir)
++        if status == "git_error":
++            paths.add(item.common_dir)
++        elif status == "ambiguous" and item.checkout is not None:
++            paths.add(item.checkout.toplevel)
++    return tuple(sorted(paths, key=str))
++
++
+ def discover_repos(scan_root: ScanRoot) -> list[RepoRecord]:
+     return classify_repo_evidence(observe_repos(scan_root))
+diff --git a/src/agent_context/pipeline.py b/src/agent_context/pipeline.py
+--- a/src/agent_context/pipeline.py
++++ b/src/agent_context/pipeline.py
+@@ -25,6 +25,7 @@ from agent_context.adapters.base import (
+ from agent_context.adapters.discovery import (
+     RepoEvidence,
+     RepoRecord,
++    blocked_repo_paths,
+     classify_repo_evidence,
+     observe_repos,
+     repo_source_root_id,
+@@ -83,6 +84,10 @@ class PlannedRun:
+     slug_index_errors: tuple[SlugIndexError, ...]
+     scan_root_errors: Mapping[str, str]
+     scan_root_paths: Mapping[str, Path]
++    blocked_repo_paths: tuple[Path, ...]
++    """Canonical paths of ambiguous / git_error repos (every observed checkout toplevel, or
++    the observed repo path). A marker path under one of them cannot be proven to belong to no
++    source (C2); an unrelated path in the same scan root is unaffected."""
+     discovery_complete: bool
+     """True iff EVERY config.local.scan_root completed observe_repos with no error --
+     independent of whether any discovered_sources entry references it, so an unreferenced
+@@ -149,7 +154,8 @@ def plan_run(config: AppConfig) -> PlannedRun:
+         except OSError as exc:
+             repo_cache_errors[scan_root.scan_root_id] = str(exc)
+ 
+-    global_repos = classify_repo_evidence(item for items in repo_cache.values() for item in items)
++    all_evidence = [item for items in repo_cache.values() for item in items]
++    global_repos = classify_repo_evidence(all_evidence)
+     global_repos_by_common_dir = {repo.common_dir: repo for repo in global_repos}
+ 
+     discovered_by_kind: dict[str, list[DiscoveredSource]] = {}
+@@ -201,6 +207,7 @@ def plan_run(config: AppConfig) -> PlannedRun:
+     return PlannedRun(
+         sources=tuple(sources), repos=tuple(global_repos), slug_index_errors=slug_index.errors,
+         scan_root_errors=dict(repo_cache_errors), scan_root_paths=scan_root_paths,
++        blocked_repo_paths=blocked_repo_paths(all_evidence, global_repos),
+         discovery_complete=not repo_cache_errors, ownership_complete=not slug_index.errors,
+         project_resolver=project_resolver, policy_resolver=policy_resolver,
+     )
+diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
+--- a/src/agent_context/store/sync.py
++++ b/src/agent_context/store/sync.py
+@@ -10,7 +10,7 @@ from __future__ import annotations
+ 
+ import datetime
+ import sqlite3
+-from collections.abc import Callable, Iterator, Sequence
++from collections.abc import Callable, Iterator, Mapping, Sequence
+ from contextlib import contextmanager
+ from dataclasses import dataclass, replace
+ from pathlib import Path
+@@ -695,7 +695,22 @@ def _exists_on_disk(path: Path | None) -> bool:
+     return True
+ 
+ 
++@dataclass(frozen=True)
++class _IndexRun:
++    """What _run_index_claim hands back: the RunResult plus, only when the run got as far as
++    processing, the facts a per-path verdict (index_marker_paths_locked) needs."""
++
++    result: RunResult
++    run: PlannedRun | None = None
++    processed: frozenset[Identity] = frozenset()
++    not_a_document: frozenset[Identity] = frozenset()
++
++
+ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callable[[PlannedRun], _Claim]) -> RunResult:
++    return _run_index_claim(config, lease, claim_for).result
++
++
++def _run_index_claim(config: AppConfig, lease: WriterLease, claim_for: Callable[[PlannedRun], _Claim]) -> _IndexRun:
+     """The processing core behind index_paths_locked and index_identities_locked (spec 6.6).
+     The outcome depends only on the claim: `succeeded` when every claimed identity was
+     processed (written, deleted, unchanged, or recorded in ingest_errors), `partial` when
+@@ -709,9 +724,9 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
+     try:
+         conn = schema.open_writer(db_path)
+     except FileNotFoundError:
+-        return _deferred_result("no_index")
++        return _IndexRun(_deferred_result("no_index"))
+     except schema.SchemaMismatchError as exc:
+-        return _deferred_schema_mismatch(db_path, exc)
++        return _IndexRun(_deferred_schema_mismatch(db_path, exc))
+ 
+     documents_written = 0
+     documents_deleted = 0
+@@ -721,7 +736,7 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
+             run = plan_run(config)
+         except (DuplicateSourceRootIdError, RepoIdentityCollisionError) as exc:
+             conn.close()
+-            return _failed_result("identity_collision", str(exc))
++            return _IndexRun(_failed_result("identity_collision", str(exc)))
+ 
+         normalizer = path_normalizer(run, config)
+         claim = claim_for(run)
+@@ -782,7 +797,7 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
+             ingest_errors=ingest_errors_count, index_generation=_current_generation(conn),
+         )
+         conn.close()
+-        return result
++        return _IndexRun(result)
+     except Exception:
+         conn.close()
+         raise
+@@ -792,13 +807,14 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
+     conn.close()
+ 
+     unprocessed = claim.claimed - processed - not_a_document
+-    return RunResult(
++    result = RunResult(
+         outcome="partial" if unprocessed else "succeeded", reason_code=None,
+         documents_written=documents_written, documents_deleted=documents_deleted, ingest_errors=ingest_errors_count,
+         failed_sources=tuple(sorted(claim.blocked_sources | unlistable_sources)), clean=False, index_generation=new_generation,
+         message=f"{len(unprocessed)} claimed document(s) could not be processed" if unprocessed else None,
+         processed=tuple(sorted(processed)),
+     )
++    return _IndexRun(result, run, frozenset(processed), frozenset(not_a_document))
+ 
+ 
+ def index_paths_locked(config: AppConfig, lease: WriterLease, paths: Sequence[Path], *, cwd: Path) -> RunResult:
+@@ -814,6 +830,70 @@ def index_identities_locked(config: AppConfig, lease: WriterLease, identities: S
+     return _index_claim_locked(config, lease, lambda run: _claim_identities(run, identities))
+ 
+ 
++@dataclass(frozen=True)
++class MarkerPathsResult:
++    """index_marker_paths_locked's answer. `completed_paths` and `unresolved_paths` partition
++    the input: a marker may be deleted only if its path is in the first set. `claims`
++    (path -> identities it maps to) is diagnostic only."""
++
++    result: RunResult
++    completed_paths: frozenset[Path]
++    unresolved_paths: frozenset[Path]
++    claims: Mapping[Path, frozenset[Identity]]
++
++
++def _is_under(path: Path, root: Path) -> bool:
++    return path == root or root in path.parents
++
++
++def _failed_scan_root_paths(config: AppConfig, run: PlannedRun) -> list[Path]:
++    by_id = {scan_root.scan_root_id: scan_root for scan_root in config.local.scan_roots}
++    paths: list[Path] = []
++    for scan_root_id in run.scan_root_errors:
++        known = run.scan_root_paths.get(scan_root_id)
++        if known is not None:
++            paths.append(known)
++        elif scan_root_id in by_id:
++            paths.append(canonical_path(by_id[scan_root_id].path, strict=False))
++    return paths
++
++
++def index_marker_paths_locked(config: AppConfig, lease: WriterLease, paths: Sequence[Path]) -> MarkerPathsResult:
++    """index_paths_locked over marker paths (canonical, absolute), with the per-path verdict
++    of C2 computed from the SAME plan and the SAME classification, never inferred by the
++    caller. A path with identities is completed iff every identity is processed or a confirmed
++    non-document. A path with no identity is completed unless it lies under a scan root whose
++    discovery failed or under an ambiguous / git_error repo: then nothing proves it belongs to
++    no source. Any unresolved path makes a would-be `succeeded` run `partial`."""
++    ordered = sorted(set(paths))
++    for path in ordered:
++        if not path.is_absolute():
++            raise ValueError(f"marker path must be absolute, got {path!r}")
++    inputs = frozenset(ordered)
++    cwd = Path("/")
++    outcome = _run_index_claim(config, lease, lambda run: _claim_raw_paths(run, ordered, cwd))
++    if outcome.run is None:
++        return MarkerPathsResult(outcome.result, frozenset(), inputs, {})
++
++    claims = {path: _claim_raw_paths(outcome.run, [path], cwd).claimed for path in ordered}
++    finished = outcome.processed | outcome.not_a_document
++    unproven_roots = [*_failed_scan_root_paths(config, outcome.run), *outcome.run.blocked_repo_paths]
++    unresolved: set[Path] = set()
++    for path in ordered:
++        if claims[path]:
++            settled = claims[path] <= finished
++        else:
++            where = _resolve_target_path(path, cwd) or path
++            settled = not any(_is_under(where, root) for root in unproven_roots)
++        if not settled:
++            unresolved.add(path)
++
++    result = outcome.result
++    if unresolved and result.outcome == "succeeded":
++        result = replace(result, outcome="partial", message=f"{len(unresolved)} marker path(s) could not be resolved")
++    return MarkerPathsResult(result, inputs - unresolved, frozenset(unresolved), claims)
++
++
+ def _preflight_existing_index(config: AppConfig) -> RunResult | None:
+     """Read-only check BEFORE attempting the writer lock (spec 6.2 point 4): a missing DB,
+     or one whose schema or journal mode does not match, is full-sync's job (rebuild),
+```
+
+- [ ] **Step 4：執行測試**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest tests/store tests/test_pipeline.py tests/adapters -q -W error
+```
+
+預期：`405 passed`（含 Plan 2a 既有的 store、pipeline、adapters 測試；本 Task 新增 `test_sync_marker_paths.py` 11 個與 `test_pipeline.py` 3 個）。
+
+- [ ] **Step 5：全套測試**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest -q -W error
+PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
+```
+
+預期：兩個環境都是 `1145 passed`（Part A 結束時的 1131 個加上本 Task 新增的 14 個），沒有 failed、error 或 warning。
+
+- [ ] **Step 6：commit**
+
+```bash
+git add src/agent_context/adapters/discovery.py src/agent_context/pipeline.py src/agent_context/store/sync.py tests/store/test_sync_marker_paths.py tests/test_pipeline.py
+git commit -m "Add per-path marker verdicts to the sync core" -m "index_marker_paths_locked runs the incremental core once and reports, per marker path, whether it is completed or unresolved from the same classification (C2). PlannedRun.blocked_repo_paths lets a path under an ambiguous or git_error repo stay unresolved without poisoning the rest of its scan root."
+```
+
+---
 
 ### Task 6：coordinator 與 heartbeat
 
 **Files:**
-- Create: `src/agent_context/runtime/coordinator.py`
-- Test: `tests/runtime/test_coordinator.py`、`tests/runtime/test_heartbeat.py`
+- Create: `src/agent_context/runtime/coordinator.py`、`src/agent_context/runtime/worklog.py`、`src/agent_context/runtime/trigger.py`
+- Modify: `src/agent_context/runtime/status.py`（`StatusUnreadableError`、`read_status_lenient`）、`src/agent_context/runtime/wake.py`（`try_launch(log=)`）、`src/agent_context/runtime/pending.py`（`pending_request_covers`）
+- Modify: `tests/runtime/conftest.py`（`Project`／`project`／`make_project`、`spawner`、`run_result`、`put_marker`）、`tests/runtime/test_runtime_import_layering.py`（加入 `worklog`、`trigger`）
+- Create: `tests/runtime/test_status_read.py`、`test_worklog.py`、`test_wake_logging.py`、`test_trigger.py`、`test_coordinator_matrix.py`、`test_coordinator.py`、`test_coordinator_damaged.py`、`test_coordinator_state_failures.py`、`test_coordinator_unavailable.py`、`test_heartbeat.py`（皆在 `tests/runtime/`）
 
 **Interfaces:**
-- Consumes: Task 1–5；Plan 2a 的 `WriterLock`／`WriterLease`／`WriterLockBusy`、`rebuild_locked`、`reconcile_locked`、`RunResult`。
-- Produces:
-  - `RunKind = Literal["worker", "manual_reconcile", "manual_rebuild", "manual_index"]`。
-  - `@dataclass(frozen=True) class RunRequest: kind: RunKind; sources: tuple[str, ...] | None; ignore_backoff: bool; wait_seconds: float; token_id: str | None`（`ignore_backoff` 只在 `manual_reconcile`／`manual_rebuild` 可為真，建構時驗證）。
-  - `@dataclass(frozen=True) class CoordinatorResult: outcome: RunOutcome; reason_code: CoordinatorReason | None; full_sync: RunResult | None; incremental: RunResult | None; next_retry_after: datetime | None; launch: LaunchOutcome | None; status_write_failed: Literal["initial", "final"] | None; disposition_failed: bool`。
-  - `@dataclass(frozen=True) class Eligibility: full_sync: bool; incremental: bool`；`eligibility(kind, db_state, status, summary, *, sources, ignore_backoff, now) -> tuple[Eligibility, ClaimArgs]`：C21 認領矩陣的唯一實作，`ClaimArgs` 是傳給 `claim(...)` 的參數組。
-  - `to_track_outcome(result: RunResult, *, merged: MergedRequest | None) -> TrackOutcome`（`RunResult` 到 runtime 快照的唯一轉換點；lease 內 `deferred` 依 C6 轉成 `failed`；`full_scope = merged is not None and merged.scope == "all"`，incremental 階段傳 `None`。不得使用 `ClaimArgs.full_scope`）。
-  - `run_writer(config, request: RunRequest, *, spawner: Spawner, clock: Clock = SYSTEM_CLOCK) -> CoordinatorResult`。
+- Consumes: Task 1–5；Plan 2a 的 `WriterLock`／`WriterLease`／`WriterLockBusy`、`rebuild_locked`、`reconcile_locked`、`RunResult`。以 Part A 的**現行程式碼**為準（`create_request` 驗證輸入、pending 忽略 `.` 開頭項目、`PendingSummary.requests`、`due_tracks` 在 heartbeat 未逾時的 `running` 下回空集合、`classify_db` 不拋例外），不是 Part A 計畫文字中的舊版片段。
+- Produces（`coordinator.py`）:
+  - `RunKind = Literal["worker", "manual_reconcile", "manual_rebuild", "manual_index"]`；`CoordinatorReason = ReasonCode | Literal["backoff", "state_write_failed"]`。
+  - `@dataclass(frozen=True) class RunRequest: kind; sources: tuple[str, ...] | None = None; ignore_backoff: bool = False; wait_seconds: float = 0.0; token_id: str | None = None`（建構時驗證）。
+  - `@dataclass(frozen=True) class CoordinatorResult: outcome; reason_code; full_sync: RunResult | None; incremental: RunResult | None; next_retry_after: datetime | None; launch: LaunchOutcome | None; status_write_failed: Literal["initial", "final"] | None; disposition_failed: bool; message: str | None = None`。
+  - `Eligibility(full_sync: bool, incremental: bool)`、`ClaimArgs(claim_requests, full_scope, sources, allow_rebuild, claim_markers)`、`eligibility(kind, db_state, status, summary, *, sources, ignore_backoff, now) -> tuple[Eligibility, ClaimArgs]`：C21 認領矩陣的唯一實作。
+  - `Stage(state, result, reason)`、`combine(kind, full, marker) -> (outcome, reason)`：C16 outcome 表的唯一實作。
+  - `to_track_outcome(result, *, merged) -> TrackOutcome`：`RunResult` 到 runtime 快照的唯一轉換點（lease 內 `deferred` 依 C6 轉 `failed`；`full_scope = merged is not None and merged.scope == "all"`）。
+  - `run_writer(config, request, *, spawner, clock=SYSTEM_CLOCK) -> CoordinatorResult`。
+- Produces（其他）: `worklog.log_event(layout, clock, message)`（不拋例外）、`LOG_MAX_BYTES`、`open_capped_log(layout) -> int`；`trigger.wake_if_due(config, layout, spawner, *, clock, log=None)`、`trigger.ensure_full_sync_request(layout, db_state, clock)`；`status.StatusUnreadableError`、`status.read_status_lenient(layout)`；`wake.try_launch(..., log=None)`；`pending.pending_request_covers(layout, operation)`。
 
 **流程（spec 5.5、6.3、6.4、6.6–6.8 的唯一實作位置）：**
-1. 手動 `reconcile`／`rebuild` 先 `create_request`；手動 `index` 的 marker 由 CLI 在呼叫前寫好。
+1. 手動 `reconcile`／`rebuild` 先 `create_request`（reasons 為 `manual`）；手動 `index` 的 marker 由呼叫端事先寫好。
 2. 取得 writer lock（worker：`wake.lock_wait_seconds`；手動：`--wait`）。
-   - 取不到：worker 依 C12 刪自己的 token → 重新檢查 → wake election → 結束；手動依退避 `try_launch` 後回 `deferred`／`lock_busy`。兩者都不記失敗。
+   - 取不到（`WriterLockBusy`）：worker 先刪自己的 token，然後所有種類都走 `wake_if_due`（受退避、fatal DB、「heartbeat 未逾時的 running」限制）後回 `deferred`／`lock_busy`。不記失敗、不寫 status。
    - 取得：worker 先 `release_own_token`。
-3. lease 內共同前置：`recover_orphans`（只把上一個 run 遺留的 processing 檔放回 pending，不是認領）→ 讀 status（`StatusCorruptError` → `StatusFile.initial()` 並寫 log）→ `classify_db`（C5）→ `pending_summary`。接著進入下列**互斥**分支，依序判定、只走第一個成立的：
-   - **分支 A：`manual_index` 且 DB 不是 `ok`**（C20）：依 C20 建立或保留 request；不寫 status、不呼叫 `claim`／`merge_claimed`／`decide`／`apply_dispositions`／任何同步核心；釋放 lock 後依 C20 決定是否喚醒；回 `skipped_unavailable` 對應的結果。不進入第 4–7 步。
-   - **分支 B：DB 為 fatal**（C22 專用路徑，適用 `worker`／`manual_reconcile`／`manual_rebuild`）：不呼叫 `claim`／`merge_claimed`／`decide`／`apply_dispositions`／任何同步核心，也不啟動 heartbeat。
-     - 沒有 full-sync request、或 `full_sync` 仍在退避且沒有 `ignore_backoff` → 不寫 status。
-     - 有 full-sync request 且已到期或 `ignore_backoff` → 寫 `running`（`status_generation += 1`；失敗 → C16 R1）→ 在記憶體對 `full_sync` 記一次 `failed`（`schema_newer`／`schema_mismatch`）→ 寫 final idle（`status_generation += 1`；失敗 → C16 R2）。
-     - 釋放 lock，不做 wake election；依 C22 與 C16 組出 `CoordinatorResult`。不進入第 4–7 步。
-   - **分支 C：其餘（DB 為 `ok`／`missing`／`older`，且不屬於分支 A）**：`eligibility(...)`（C21；C10 的 `ignore_backoff` 同時作用於兩條 track）→ `claim(...)`（`missing`／`older` 且只有 marker 時依 C5 合成 full-sync 工作）→ 寫 `state: running`、`status_generation += 1`（失敗 → C16 R1：不呼叫核心、認領留在 processing、release 後不喚醒、回 `failed`／`state_write_failed`）→ 啟動 heartbeat → 第 4–8 步。
-4. full-sync 階段（`merge_claimed(..., full_sync_eligible=Eligibility.full_sync)` 不為 `None` 時）：依 C5 選 `rebuild_locked` 或 `reconcile_locked(sources=...)`；`record_track_outcome("full_sync", to_track_outcome(result, merged=merged), ...)`（只改記憶體中的 status）。
-5. marker 階段（`Eligibility.incremental` 為真、DB 為 `ok` 或已由本次 full sync 建好、有認領的可解析 marker）：`index_marker_paths_locked` → `record_track_outcome("incremental", ...)`。
-6. `decide(claimed, full_sync=..., completed_marker_keys=...)` 算出處置（只在記憶體）→ set stop event → join heartbeat → 寫 final status（`state: idle`、`status_generation += 1`、兩條 track）→ 成功才 `apply_dispositions`（中途失敗：寫 log、已套用的不回滾、其餘留在 processing）；final status 失敗依 C15 寫 log、不套用處置。這兩種失敗都依 C16 R2 禁止本次喚醒。
-7. 釋放 lock →（R1／R2 未觸發時）`pending_summary`、`classify_db`、`due_tracks` → 結果不為空時呼叫 `try_launch` 一次。
-8. 依 C16 組出 `CoordinatorResult`。
+3. lease 內共同前置：`recover_orphans` → 讀 status（只有「讀得到但無法解析」才以 `StatusFile.initial()` 重建並寫 log；讀取失敗整個 run 以 `state_write_failed` 結束）→ `classify_db` → `pending_summary`。接著**互斥**的三個分支：
+   - **A：`manual_index` 且 DB 不是 `ok`**（C20）：`ensure_full_sync_request`（`missing`／`older`，已有涵蓋的 request 就不再建），不寫 status、不認領、不跑核心；marker 階段為 `skipped_unavailable`，釋放後做 `wake_if_due`（fatal 時它自然回 `None`）。
+   - **B：DB 為 fatal**（C22；`worker`／`manual_reconcile`／`manual_rebuild`）：不呼叫 `claim`／`merge_claimed`／`decide`／`apply_dispositions`／同步核心，也不啟動 heartbeat。有 full-sync request（`summary.requests > 0`）且已到期或 `--ignore-backoff` → 寫 `running`、在記憶體對 `full_sync` 記一次 `failed`（`schema_newer`／`schema_mismatch`）、寫 final idle；仍在退避 → `skipped_backoff`；沒有 request 則完全不寫 status（只有一般 marker 時 marker 階段為 `skipped_unavailable`）。不做釋放後喚醒。
+   - **C：其餘**（`ok`／`missing`／`older`）：`eligibility` → `claim`（`missing`／`older` 時 `merge_claimed` 帶入 `synthesize_full_sync`，即使只有 marker 也會有 full-sync 工作）→ 沒有任何階段會執行就直接放回、不寫 status → 否則寫 `running`（`status_generation += 1`；失敗即 R1）→ 啟動 heartbeat → full-sync 階段（`rebuild_locked`，或 `reconcile_locked(sources=...)`；DB 不存在一律 `rebuild_locked` 走首次建置）→ marker 階段（`index_marker_paths_locked`，只在 DB 為 `ok` 或本次 full sync 成功之後）→ `decide`（只在記憶體）→ **停止並 join heartbeat** → 寫 final status（`idle`、`status_generation += 1`、兩條 track）→ 成功才 `apply_dispositions`。final status 失敗：不套用處置（R2）；套用處置失敗：已套用的不回滾（R2）。兩者都不做釋放後喚醒。
+4. 釋放 lock 後（R1／R2／分支 B 以外）：`wake_if_due` 一次。
+5. outcome 依 `combine`（C16）；`next_retry_after` 是執行後仍在退避期限內的 track 中最早的期限。
 
-**測試要點：**
-- heartbeat：拖長的假核心（monkeypatch `reconcile_locked` 與 `index_marker_paths_locked` 各 sleep，`HEARTBEAT_INTERVAL_SECONDS` 縮短）→ `heartbeat_at` 在兩段期間都前進；`status_generation` 只在開始與結束各 +1。
-- heartbeat final-write race：以 `threading.Barrier` 讓 heartbeat 卡在寫入前，同時執行 final transition，放行後最終檔案為 `idle`（不得用 sleep 決定時序）。
-- C7：部分範圍成功後 `full_sync` 先前的 `failed` 仍在；incremental `partial` 後 `observe` 為 `incremental_failed`。
-- 退避：track 在期限內時不認領該種工作；手動 `--ignore-backoff` 對兩條 track 都生效。
-- 喚醒迴圈：核心在 lease 內回 `deferred` → 第一次記 `failed` 與退避，第二次呼叫不再 spawn；對外 outcome 仍是 `deferred`。
-- 釋放後重新檢查：核心執行期間新寫入的 marker → 結束後 spawner 被呼叫一次。
-- C5：DB 不存在＋只有 reconcile request → 首次建置；較舊 → 升級為 rebuild；較新 → `schema_newer`；外來 SQLite → `schema_mismatch`、檔案未被覆寫；DB 不存在且只有 marker → 合成 full sync 後 marker 被處理；fatal 時 marker 不被認領、釋放後不 spawn。
-- 損壞 status／request／marker／未知 processing 檔不讓 coordinator 拋例外，處置符合 Task 2 的 `decide` 規則。
-- C15：(1) initial `running` 寫入失敗 → 核心未被呼叫、認領全部留在 processing；(2) DB commit 後 final status 寫入失敗 → 認領全部留在 processing、DB 變更保留，恢復可寫後下一次 `run_writer` 放回並重跑，最終 `canonical_dump()` 與 rebuild 相同；(3) final status 成功後、處置套用前終止的情境在 Task 9 以真實 `SIGKILL` 驗證。
-- C16 前置規則：initial status 寫入失敗 → `failed`／`state_write_failed`、核心未被呼叫、spawner 未被呼叫、`launch is None`；DB commit 後 final status 寫入失敗 → outcome 為核心結果、spawner 未被呼叫；`apply_dispositions` 在第二個檔案失敗 → 第一個已套用、其餘留在 processing、spawner 未被呼叫。三者恢復可寫後的下一次外部 `run_writer` 都能復原。
-- C22 fatal DB 至少四例，每例斷言 `full_sync.consecutive_failures` 的變化次數、`next_retry_after`、request 仍在 `requests/pending/`、marker 未被認領，並以 spy 斷言 `claim`、`merge_claimed`、`decide`、`apply_dispositions`、同步核心、heartbeat 啟動與 spawner 都沒被呼叫：(1) `manual_rebuild`、fatal、`full_sync` 已到期 → +1、`deferred`／`schema_*`；(2) `manual_reconcile`、fatal、`full_sync` 仍在退避 → 不變、`deferred`／`backoff`；(3) `manual_rebuild`、fatal、`ignore_backoff` → +1；(4) worker 在取得 lock 前 DB 變成 fatal、pending 有 request 且已到期 → +1。另測在途 worker、fatal、只有一般 marker → 不記帳、不寫 status。
-- `TrackOutcome.full_scope`：既有 `full_sync` 為 `failed`，worker 只認領到一筆 `scope: sources` 的 reconcile request 且執行成功 → `full_sync` TrackState 完全不變。
-- C21 認領矩陣每一列至少一例；必測 (1) 只有損壞 marker：`worker` 執行 full-scope reconcile、成功後刪除；(2) 正常＋損壞 marker、只有 `full_sync` 到期：full sync 成功刪除損壞 marker，正常 marker 放回 `dirty/`、`index_marker_paths_locked` 未被呼叫；(3) 正常＋損壞 marker、只有 `incremental` 到期：只處理正常 marker，損壞 marker 放回、full-sync 核心未被呼叫。另測 `manual_index` 不認領損壞 request 與 unknown 檔，`worker` 會認領。
-- C16：表中每一列至少一例，必測 full `succeeded`＋incremental `partial` → `partial`；full `partial`＋incremental `succeeded` → `partial`；full `completed_with_errors`＋incremental `succeeded` → `completed_with_errors`；兩條都 `skipped_backoff` → `deferred`／`backoff` 且 `next_retry_after` 為兩者較早者；`manual_reconcile` 的 full sync 被退避、marker 階段成功 → `deferred`／`backoff`。
+**設計要點：**
+- heartbeat 是 daemon 執行緒（只作程序退出的保險），在 `running` 寫入之後啟動、涵蓋兩個階段；`stop()` 先 set 再 join。所有 status 寫入經同一個 `threading.Lock`（`_StatusWriter`）。mutex 只能擋住「已經在寫的 heartbeat」；join 才能擋住「剛醒來、還沒寫」的 heartbeat，所以 Task 6 的競爭測試讓 heartbeat 停在**取 mutex 之前**。核心拋出未預期的例外時 `finally` 仍會停止 heartbeat，例外原樣往外拋，狀態留給下一個 writer 復原（與 `SIGKILL` 相同）。
+- `Eligibility` 與 `claim` 的參數分開（C21）：`claim` 一次認領全部 marker，哪些階段會執行由 `Eligibility` 決定；沒有執行的階段，認領的檔案由 `decide` 一律放回（unknown 為 `keep`）。source 範圍的執行（`full_scope=False`）不能完成損壞 marker 所欠的完整範圍 full sync，所以把損壞 marker 從併入工作的 `Claimed` 中剔除（仍認領、仍由 `decide` 放回）。
+- 損壞或不可讀的 `status.json` 是兩件事（結轉項目 2）：解析失敗 → 重建並記 log；讀取失敗 → 保留檔案、結束本次 run。
+
+**測試對照（骨架 → 測試）：**
+- heartbeat 兩段都前進、generation 只在開始與結束各 +1 → `test_the_heartbeat_advances_during_both_stages_and_the_generation_moves_only_twice`。
+- heartbeat final-write race（barrier，不靠 sleep 決定時序）→ `test_a_heartbeat_that_is_about_to_write_cannot_overwrite_the_final_idle_status`。
+- C7 → `test_a_partial_scope_success_leaves_an_earlier_full_sync_failure_exactly_as_it_was`、`test_a_partial_incremental_run_is_observed_as_incremental_failed_until_one_succeeds`、`test_a_successful_incremental_run_does_not_clear_a_full_sync_failure`、`test_two_incremental_failures_with_a_success_between_count_from_scratch`。
+- 退避 → `test_a_track_inside_its_backoff_is_not_claimed_while_the_other_one_still_runs`、`test_ignore_backoff_runs_both_tracks_inside_one_lease`、`test_manual_index_inside_the_incremental_backoff_...`、`test_a_manual_command_inside_the_full_sync_backoff_...`。
+- 喚醒迴圈 → `test_a_deferred_core_is_charged_once_and_does_not_start_a_wake_loop`；釋放後重新檢查 → `test_work_that_arrives_while_the_core_runs_is_woken_for_exactly_once_after_release`。
+- C5 → `test_manual_reconcile_without_an_index_is_a_first_build_not_a_deferral`、`..._on_an_older_index_upgrades_it_through_a_rebuild`、`test_a_worker_with_markers_only_and_no_usable_index_synthesizes_the_full_sync[missing|older]`，以及 `test_coordinator_unavailable.py` 的 fatal 案例（外來檔案 bytes 不變）。
+- 損壞檔 → `test_coordinator_damaged.py`（損壞 status／request／marker／未知 processing 檔、遺留 processing、`.DS_Store`）。
+- C15／C16 R1／R2 → `test_coordinator_state_failures.py`（initial 寫入失敗、DB commit 後 final 寫入失敗再復原、`apply_dispositions` 第二個檔案失敗；皆在恢復後以下一次外部 `run_writer` 復原，且最終 `canonical_dump()` 與 rebuild 相同）。
+- C22 → `test_coordinator_unavailable.py`（四個必測案例＋在途 worker 只有 marker＋退避優先＋損壞 marker 不算 request；以 spy 斷言 `claim`、`merge_claimed`、`decide`、`apply_dispositions`、三個核心、heartbeat 啟動與 spawner 都沒被呼叫）。
+- `TrackOutcome.full_scope` → `test_a_worker_that_only_finds_a_source_scoped_request_does_not_touch_full_sync`、`test_to_track_outcome_takes_full_scope_from_the_merged_work`。
+- C21 認領矩陣每一列 → `test_coordinator_matrix.py`；必測 (1)(2)(3) 與 `manual_index` 不認領損壞 request／unknown → `test_coordinator_damaged.py`。
+- C16 outcome 表每一列 → `test_coordinator_matrix.py` 的 `test_row_N_*`；整合案例 → `test_coordinator.py` 末段四個（full `succeeded`＋incremental `partial`、full `partial`＋incremental `succeeded`、`completed_with_errors`＋`succeeded`、兩條都退避取較早的 `next_retry_after`）與 `test_manual_reconcile_with_a_backed_off_full_sync_but_a_runnable_marker_still_defers`。
+- C12 逾時交接 → `test_a_worker_that_cannot_get_the_lock_clears_its_token_and_hands_over_pending_work`、`..._does_not_wake_anyone_when_the_index_is_fatal`、`..._while_a_fresh_writer_is_running`。
+
+- [ ] **Step 1：寫測試**
+
+`tests/runtime/conftest.py` 新增 `Project`（以 YAML 寫出真實設定，子程序載入同一份）、`spawner`、`run_result`、`put_marker`；分層測試加入 `worklog`、`trigger`：
+
+```diff
+diff --git a/tests/runtime/conftest.py b/tests/runtime/conftest.py
+--- a/tests/runtime/conftest.py
++++ b/tests/runtime/conftest.py
+@@ -7,15 +7,20 @@ import os
+ import sqlite3
+ import time
+ from collections.abc import Callable
++from dataclasses import dataclass
+ from datetime import datetime, timedelta, timezone
+ from pathlib import Path
+ 
+ import pytest
++import yaml
+ 
++from agent_context.config.loader import load_config
+ from agent_context.config.models import AppConfig, LocalConfig, Overrides, WakeSettings
+ from agent_context.runtime import statefiles
++from agent_context.runtime.pending import new_marker, write_marker
+ from agent_context.runtime.statefiles import StateLayout
+ from agent_context.store import schema
++from agent_context.store.sync import RunResult
+ 
+ T0 = datetime(2026, 10, 8, 0, 0, 0, tzinfo=timezone.utc)
+ 
+@@ -140,3 +145,111 @@ def make_db() -> Callable[..., Path]:
+         return path
+ 
+     return build
++
++
++@dataclass(frozen=True)
++class Project:
++    """A real on-disk configuration (YAML, as the CLI loads it) with one approved_memory
++    root. Subprocess tests load the very same files, so parent and child see one config."""
++
++    root: Path
++    config_dir: Path
++    local_config: Path
++    approved: Path
++    state_dir: Path
++    db_path: Path
++
++    def load(self) -> AppConfig:
++        return load_config(self.config_dir, self.local_config)
++
++    @property
++    def layout(self) -> StateLayout:
++        return StateLayout(self.state_dir)
++
++    def write_doc(self, name: str, body: str = "Body.\n") -> Path:
++        path = self.approved / name
++        path.parent.mkdir(parents=True, exist_ok=True)
++        path.write_text(f"---\nname: {Path(name).stem}\n---\n{body}", encoding="utf-8")
++        return path
++
++    def canonical(self, name: str) -> Path:
++        from agent_context.ownership.slug import canonical_path
++
++        return canonical_path(self.approved / name, strict=False)
++
++
++def build_project(tmp_path: Path, wake: dict | None = None) -> Project:
++    config_dir = tmp_path / "config"
++    config_dir.mkdir(parents=True, exist_ok=True)
++    policies = {
++        "approved_memory": {
++            "authority_ceiling": "approved", "default_authority": "approved", "default_scope": "global",
++            "default_policy": "auto-body", "include_globs": ["*.md"], "exclude_globs": [],
++            "status_map": {}, "max_file_bytes": 1048576, "chunked": False,
++        },
++    }
++    overrides = {"documents": {}, "project_aliases": {"claude_project_slug": {}}}
++    (config_dir / "source-policies.yaml").write_text(yaml.safe_dump(policies), encoding="utf-8")
++    (config_dir / "metadata-overrides.yaml").write_text(yaml.safe_dump(overrides), encoding="utf-8")
++    approved = tmp_path / "approved"
++    approved.mkdir(exist_ok=True)
++    local = {
++        "roots": [{"source_root_id": "approved-memory", "kind": "approved_memory", "path": str(approved), "canonical": True, "required": True}],
++        "scan_roots": [], "discovered_sources": [], "wake": wake or {},
++        "state_dir": str(tmp_path / "state"), "db_path": str(tmp_path / "state" / "index.db"),
++    }
++    local_config = tmp_path / "sources.local.yaml"
++    local_config.write_text(yaml.safe_dump(local), encoding="utf-8")
++    return Project(tmp_path, config_dir, local_config, approved, tmp_path / "state", tmp_path / "state" / "index.db")
++
++
++@pytest.fixture
++def make_project(tmp_path: Path) -> Callable[..., Project]:
++    return lambda **kwargs: build_project(tmp_path, **kwargs)
++
++
++@pytest.fixture
++def project(make_project: Callable[..., Project]) -> Project:
++    return make_project()
++
++
++class RecordingSpawner:
++    """Stands in for the detached-worker spawner: records every token id it is asked to start
++    and never starts anything. Set `error` to make the next calls fail."""
++
++    def __init__(self) -> None:
++        self.calls: list[str] = []
++        self.error: Exception | None = None
++
++    def __call__(self, token_id: str) -> None:
++        self.calls.append(token_id)
++        if self.error is not None:
++            raise self.error
++
++
++@pytest.fixture
++def spawner() -> RecordingSpawner:
++    return RecordingSpawner()
++
++
++@pytest.fixture
++def run_result() -> Callable[..., RunResult]:
++    def build(
++        outcome: str = "succeeded", reason_code: str | None = None, *, written: int = 0, deleted: int = 0,
++        errors: int = 0, failed_sources: tuple[str, ...] = (), clean: bool = True, generation: int | None = 1,
++        message: str | None = None, processed: tuple[tuple[str, str], ...] = (),
++    ) -> RunResult:
++        return RunResult(
++            outcome, reason_code, written, deleted, errors, failed_sources, clean, generation, message, processed,
++        )
++
++    return build
++
++
++@pytest.fixture
++def put_marker(clock: "FakeClock") -> Callable[[StateLayout, Path], None]:
++    def put(state: StateLayout, path: Path) -> None:
++        write_marker(state, new_marker(path, reason="test", tool=None, clock=clock))
++
++    return put
++
+diff --git a/tests/runtime/test_runtime_import_layering.py b/tests/runtime/test_runtime_import_layering.py
+--- a/tests/runtime/test_runtime_import_layering.py
++++ b/tests/runtime/test_runtime_import_layering.py
+@@ -14,6 +14,8 @@ LAYERED_MODULES = [
+     "agent_context.runtime.pending",
+     "agent_context.runtime.observe",
+     "agent_context.runtime.wake",
++    "agent_context.runtime.worklog",
++    "agent_context.runtime.trigger",
+ ]
+ 
+ _PROBE = """
+```
+
+建立 `tests/runtime/test_status_read.py`：
+
+```python
+"""Reading status.json for a decision: a file we could not READ is not a file we know to be
+damaged (carry-forward from Part A review)."""
+import os
+
+import pytest
+
+from agent_context.runtime.status import (
+    StatusCorruptError,
+    StatusFile,
+    StatusUnreadableError,
+    read_status,
+    read_status_lenient,
+    write_status,
+)
+
+pytestmark = pytest.mark.skipif(os.geteuid() == 0, reason="file permissions do not bind root")
+
+
+def test_a_file_that_cannot_be_read_is_unreadable_not_just_corrupt(layout):
+    write_status(layout, StatusFile.initial())
+    layout.status.chmod(0o000)
+    try:
+        with pytest.raises(StatusUnreadableError):
+            read_status(layout)
+    finally:
+        layout.status.chmod(0o600)
+
+
+def test_unreadable_is_still_a_corrupt_error_for_the_readers_that_do_not_care(layout):
+    assert issubclass(StatusUnreadableError, StatusCorruptError)
+
+
+def test_unparseable_content_is_plain_corrupt(layout):
+    layout.status.write_text("{not json", encoding="utf-8")
+    with pytest.raises(StatusCorruptError) as excinfo:
+        read_status(layout)
+    assert not isinstance(excinfo.value, StatusUnreadableError)
+
+
+def test_lenient_read_returns_the_status_when_it_is_fine(layout):
+    write_status(layout, StatusFile.initial())
+    assert read_status_lenient(layout) == StatusFile.initial()
+
+
+@pytest.mark.parametrize("content", [None, b"{not json", b"[]", b'{"state": "idle"}'])
+def test_lenient_read_turns_absent_and_damaged_files_into_none(layout, content):
+    if content is not None:
+        layout.status.write_bytes(content)
+    assert read_status_lenient(layout) is None
+
+
+def test_lenient_read_turns_an_unreadable_file_into_none(layout):
+    write_status(layout, StatusFile.initial())
+    layout.status.chmod(0o000)
+    try:
+        assert read_status_lenient(layout) is None
+    finally:
+        layout.status.chmod(0o600)
+```
+
+建立 `tests/runtime/test_worklog.py`：
+
+```python
+import os
+import threading
+
+from agent_context.runtime import worklog
+from agent_context.runtime.worklog import LOG_MAX_BYTES, log_event, open_capped_log
+
+
+def test_log_event_appends_one_timestamped_line_per_call(layout, clock):
+    log_event(layout, clock, "first")
+    clock.advance(1)
+    log_event(layout, clock, "second\nwith a newline")
+
+    lines = (layout.logs_dir / "worker.log").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert lines[0] == f"2026-10-08T00:00:00+00:00 pid={os.getpid()} first"
+    assert lines[1].endswith("second with a newline")
+    assert "2026-10-08T00:00:01+00:00" in lines[1]
+
+
+def test_log_event_creates_the_logs_directory(tmp_path, clock):
+    from agent_context.runtime.statefiles import StateLayout
+
+    state = StateLayout(tmp_path / "fresh-state")
+    log_event(state, clock, "hello")
+    assert (state.logs_dir / "worker.log").exists()
+
+
+def test_log_event_never_raises_when_the_state_dir_cannot_be_written(tmp_path, clock):
+    from agent_context.runtime.statefiles import StateLayout
+
+    blocker = tmp_path / "state"
+    blocker.write_text("a file where the state directory should be", encoding="utf-8")
+    log_event(StateLayout(blocker), clock, "lost, but harmless")
+
+
+def test_log_event_survives_a_message_that_is_not_encodable(layout, clock):
+    log_event(layout, clock, "bad path \udcff here")
+    assert "bad path" in (layout.logs_dir / "worker.log").read_text(encoding="utf-8")
+
+
+def test_log_event_never_raises_on_a_naive_clock(layout):
+    class NaiveClock:
+        def now(self):
+            from datetime import datetime
+
+            return datetime(2026, 1, 1)
+
+    log_event(layout, NaiveClock(), "dropped")
+
+
+def test_a_log_over_the_cap_is_moved_aside_and_only_one_backup_is_kept(layout, clock):
+    layout.logs_dir.mkdir(parents=True, exist_ok=True)
+    big = layout.logs_dir / "worker.log"
+    big.write_bytes(b"x" * (LOG_MAX_BYTES + 1))
+    (layout.logs_dir / "worker.log.1").write_bytes(b"older backup")
+
+    log_event(layout, clock, "fresh start")
+
+    assert sorted(path.name for path in layout.logs_dir.iterdir()) == ["worker.log", "worker.log.1"]
+    assert (layout.logs_dir / "worker.log.1").stat().st_size == LOG_MAX_BYTES + 1
+    assert "fresh start" in big.read_text(encoding="utf-8")
+    assert big.stat().st_size < 1024
+
+
+def test_a_log_exactly_at_the_cap_is_kept(layout):
+    layout.logs_dir.mkdir(parents=True, exist_ok=True)
+    (layout.logs_dir / "worker.log").write_bytes(b"x" * LOG_MAX_BYTES)
+
+    os.close(open_capped_log(layout))
+
+    assert [path.name for path in layout.logs_dir.iterdir()] == ["worker.log"]
+
+
+def test_open_capped_log_returns_an_append_descriptor(layout):
+    fd = open_capped_log(layout)
+    try:
+        os.write(fd, b"one\n")
+    finally:
+        os.close(fd)
+    fd = open_capped_log(layout)
+    try:
+        os.write(fd, b"two\n")
+    finally:
+        os.close(fd)
+    assert (layout.logs_dir / "worker.log").read_bytes() == b"one\ntwo\n"
+
+
+def test_concurrent_writers_never_lose_a_line(layout, clock):
+    threads = [threading.Thread(target=lambda n=n: [log_event(layout, clock, f"w{n}-{i}") for i in range(20)]) for n in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len((layout.logs_dir / "worker.log").read_text(encoding="utf-8").splitlines()) == 80
+
+
+def test_the_cap_is_one_mebibyte():
+    assert worklog.LOG_MAX_BYTES == 1_048_576
+```
+
+建立 `tests/runtime/test_wake_logging.py`：
+
+```python
+"""try_launch reports a failed spawn and a failed cleanup to the caller's logger instead of
+swallowing them (Part A left both silent; the launcher and coordinator own the log)."""
+from agent_context.config.models import WakeSettings
+from agent_context.runtime import wake
+from agent_context.runtime.wake import read_token, try_launch
+
+WAKE = WakeSettings()
+
+
+def test_a_failed_spawn_is_logged_and_the_outcome_is_unchanged(layout, clock):
+    lines: list[str] = []
+
+    def spawner(token_id):
+        raise OSError("no such interpreter")
+
+    assert try_launch(layout, WAKE, spawner, clock=clock, log=lines.append) == "spawn_failed"
+    assert len(lines) == 1
+    assert "no such interpreter" in lines[0]
+    assert read_token(layout) is None
+
+
+def test_a_failed_cleanup_after_a_failed_spawn_is_logged_separately(layout, clock, monkeypatch):
+    lines: list[str] = []
+
+    def spawner(token_id):
+        raise RuntimeError("spawn failed")
+
+    def broken_cleanup(layout, token_id, *, wait_seconds):
+        raise PermissionError("cannot unlink wake.token")
+
+    monkeypatch.setattr(wake, "_release_launcher_token", broken_cleanup)
+
+    assert try_launch(layout, WAKE, spawner, clock=clock, log=lines.append) == "spawn_failed"
+    assert len(lines) == 2
+    assert "spawn failed" in lines[0]
+    assert "cannot unlink wake.token" in lines[1]
+    assert read_token(layout) is not None
+
+
+def test_nothing_is_logged_when_the_spawn_succeeds(layout, clock):
+    lines: list[str] = []
+    assert try_launch(layout, WAKE, lambda token_id: None, clock=clock, log=lines.append) == "spawned"
+    assert lines == []
+
+
+def test_log_is_optional(layout, clock):
+    def spawner(token_id):
+        raise OSError("x")
+
+    assert try_launch(layout, WAKE, spawner, clock=clock) == "spawn_failed"
+```
+
+建立 `tests/runtime/test_trigger.py`：
+
+```python
+"""wake_if_due: the one wake decision every automatic trigger shares (C21)."""
+import os
+from dataclasses import replace
+from datetime import timedelta
+
+import pytest
+
+from agent_context.runtime.pending import create_request
+from agent_context.runtime.status import StatusFile, TrackState, write_status
+from agent_context.runtime.trigger import wake_if_due
+from agent_context.runtime.wake import read_token
+from agent_context.store import sync
+
+
+@pytest.fixture
+def config(project):
+    return project.load()
+
+
+def _request(layout, clock):
+    create_request(layout, operation="reconcile", scope="all", sources=(), reasons=("session_start",), clock=clock)
+
+
+def _build_index(project):
+    project.write_doc("a.md")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+
+
+def test_nothing_pending_means_nothing_to_wake(config, project, spawner, clock):
+    _build_index(project)
+    assert wake_if_due(config, project.layout, spawner, clock=clock) is None
+    assert spawner.calls == []
+
+
+def test_a_due_request_starts_one_worker(config, project, spawner, clock):
+    _build_index(project)
+    project.layout.ensure_dirs()
+    _request(project.layout, clock)
+
+    assert wake_if_due(config, project.layout, spawner, clock=clock) == "spawned"
+    assert spawner.calls == [read_token(project.layout).token_id]
+
+
+def test_a_request_inside_the_full_sync_backoff_waits(config, project, spawner, clock):
+    _build_index(project)
+    project.layout.ensure_dirs()
+    _request(project.layout, clock)
+    failing = TrackState("failed", 1, clock.now() + timedelta(seconds=30), "transaction_failed", None, ())
+    write_status(project.layout, replace(StatusFile.initial(), full_sync=failing))
+
+    assert wake_if_due(config, project.layout, spawner, clock=clock) is None
+    clock.advance(31)
+    assert wake_if_due(config, project.layout, spawner, clock=clock) == "spawned"
+
+
+def test_a_corrupt_status_file_counts_as_everything_due(config, project, spawner, clock):
+    _build_index(project)
+    project.layout.ensure_dirs()
+    _request(project.layout, clock)
+    project.layout.status.write_text("{broken", encoding="utf-8")
+
+    assert wake_if_due(config, project.layout, spawner, clock=clock) == "spawned"
+
+
+def test_a_fatal_database_never_wakes_a_worker(config, project, spawner, clock, make_db):
+    make_db(project.db_path, schema_version=999)
+    project.layout.ensure_dirs()
+    _request(project.layout, clock)
+
+    assert wake_if_due(config, project.layout, spawner, clock=clock) is None
+    assert spawner.calls == []
+
+
+def test_a_running_writer_with_a_fresh_heartbeat_is_not_woken_for(config, project, spawner, clock):
+    _build_index(project)
+    project.layout.ensure_dirs()
+    _request(project.layout, clock)
+    running = replace(StatusFile.initial(), state="running", heartbeat_at=clock.now(), started_at=clock.now(), run_id="r")
+    write_status(project.layout, running)
+
+    assert wake_if_due(config, project.layout, spawner, clock=clock) is None
+    clock.advance(61)
+    assert wake_if_due(config, project.layout, spawner, clock=clock) == "spawned"
+
+
+def test_a_failed_spawn_is_logged_through_the_given_logger(config, project, spawner, clock):
+    _build_index(project)
+    project.layout.ensure_dirs()
+    _request(project.layout, clock)
+    spawner.error = OSError("exec failed")
+    lines: list[str] = []
+
+    assert wake_if_due(config, project.layout, spawner, clock=clock, log=lines.append) == "spawn_failed"
+    assert any("exec failed" in line for line in lines)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="directory permissions do not bind root")
+def test_an_unreadable_pending_directory_is_reported_and_means_nothing_to_do(config, project, spawner, clock):
+    _build_index(project)
+    project.layout.ensure_dirs()
+    project.layout.dirty_dir.chmod(0o000)
+    lines: list[str] = []
+    try:
+        assert wake_if_due(config, project.layout, spawner, clock=clock, log=lines.append) is None
+    finally:
+        project.layout.dirty_dir.chmod(0o700)
+    assert len(lines) == 1 and "cannot inspect pending work" in lines[0]
+    assert spawner.calls == []
+```
+
+建立 `tests/runtime/test_coordinator_matrix.py`：
+
+```python
+"""The two pure decision tables of the coordinator: the C21 claim matrix (eligibility) and
+the C16 outcome table (combine). One test per row, so a wrong row names itself."""
+from dataclasses import replace
+from datetime import timedelta
+
+import pytest
+
+from agent_context.runtime.coordinator import (
+    ClaimArgs,
+    Eligibility,
+    RunRequest,
+    Stage,
+    combine,
+    eligibility,
+    to_track_outcome,
+)
+from agent_context.runtime.pending import MergedRequest, PendingSummary
+from agent_context.runtime.status import StatusFile, TrackState
+
+
+def _summary(*, full=0, incremental=0, requests=0):
+    return PendingSummary(full, incremental, 0, 0, None, requests)
+
+
+def _backoff(clock, seconds=30):
+    return TrackState("failed", 1, clock.now() + timedelta(seconds=seconds), "transaction_failed", None, ())
+
+
+def _status(clock, *, full_wait=False, incremental_wait=False):
+    base = StatusFile.initial()
+    return replace(
+        base,
+        full_sync=_backoff(clock) if full_wait else base.full_sync,
+        incremental=_backoff(clock) if incremental_wait else base.incremental,
+    )
+
+
+def _decide(clock, kind, db_state, *, status=None, summary=None, sources=None, ignore_backoff=False):
+    return eligibility(
+        kind, db_state, status or StatusFile.initial(), summary or _summary(), sources=sources,
+        ignore_backoff=ignore_backoff, now=clock.now(),
+    )
+
+
+# --- C21 claim matrix ---------------------------------------------------------------------
+
+def test_worker_on_a_usable_index_runs_both_phases_when_both_are_due(clock):
+    result = _decide(clock, "worker", "ok", summary=_summary(full=1, incremental=2))
+    assert result == (Eligibility(True, True), ClaimArgs(True, True, None, True, True))
+
+
+def test_worker_with_its_full_sync_in_backoff_still_takes_the_markers(clock):
+    result = _decide(clock, "worker", "ok", status=_status(clock, full_wait=True), summary=_summary(full=1, incremental=1))
+    assert result == (Eligibility(False, True), ClaimArgs(False, True, None, True, True))
+
+
+def test_worker_with_no_full_sync_work_has_no_full_sync_eligibility(clock):
+    result = _decide(clock, "worker", "ok", summary=_summary(incremental=1))
+    assert result[0] == Eligibility(False, True)
+
+
+def test_worker_with_both_tracks_in_backoff_claims_nothing(clock):
+    status = _status(clock, full_wait=True, incremental_wait=True)
+    result = _decide(clock, "worker", "ok", status=status, summary=_summary(full=1, incremental=1))
+    assert result == (Eligibility(False, False), ClaimArgs(False, True, None, True, False))
+
+
+@pytest.mark.parametrize("db_state", ["missing", "older"])
+def test_worker_without_a_usable_index_needs_the_full_sync_even_for_markers_only(clock, db_state):
+    result = _decide(clock, "worker", db_state, summary=_summary(incremental=3))
+    assert result == (Eligibility(True, True), ClaimArgs(True, True, None, True, True))
+
+
+@pytest.mark.parametrize("db_state", ["missing", "older"])
+def test_worker_without_a_usable_index_waits_for_the_full_sync_backoff_for_markers_too(clock, db_state):
+    result = _decide(clock, "worker", db_state, status=_status(clock, full_wait=True), summary=_summary(incremental=3))
+    assert result[0] == Eligibility(False, False)
+    assert result[1].claim_markers is False
+
+
+@pytest.mark.parametrize("db_state", ["newer", "unrecognized"])
+@pytest.mark.parametrize("kind", ["worker", "manual_reconcile", "manual_rebuild"])
+def test_a_fatal_index_has_no_eligibility_at_all(clock, kind, db_state):
+    with pytest.raises(ValueError, match="fatal"):
+        _decide(clock, kind, db_state)
+
+
+def test_manual_reconcile_on_a_usable_index_does_not_take_rebuild_requests(clock):
+    result = _decide(clock, "manual_reconcile", "ok", summary=_summary(full=1))
+    assert result == (Eligibility(True, True), ClaimArgs(True, True, None, False, True))
+
+
+def test_manual_reconcile_ignore_backoff_makes_both_tracks_due(clock):
+    status = _status(clock, full_wait=True, incremental_wait=True)
+    assert _decide(clock, "manual_reconcile", "ok", status=status, summary=_summary(full=1))[0] == Eligibility(False, False)
+    assert _decide(clock, "manual_reconcile", "ok", status=status, summary=_summary(full=1), ignore_backoff=True)[0] == Eligibility(
+        True, True
+    )
+
+
+@pytest.mark.parametrize("db_state", ["missing", "older"])
+def test_manual_reconcile_without_a_usable_index_may_become_a_first_build_or_upgrade(clock, db_state):
+    result = _decide(clock, "manual_reconcile", db_state, summary=_summary(full=1))
+    assert result == (Eligibility(True, True), ClaimArgs(True, True, None, True, True))
+
+
+def test_manual_reconcile_for_some_sources_only_takes_requests_its_sources_cover(clock):
+    result = _decide(clock, "manual_reconcile", "ok", summary=_summary(full=1), sources=("a", "b"))
+    assert result == (Eligibility(True, True), ClaimArgs(True, False, frozenset({"a", "b"}), False, True))
+
+
+@pytest.mark.parametrize("db_state", ["missing", "older"])
+def test_manual_reconcile_for_some_sources_cannot_build_or_upgrade(clock, db_state):
+    result = _decide(clock, "manual_reconcile", db_state, summary=_summary(full=1), sources=("a",))
+    assert result == (Eligibility(False, False), ClaimArgs(False, False, None, False, False))
+
+
+@pytest.mark.parametrize("db_state", ["ok", "missing", "older"])
+def test_manual_rebuild_takes_rebuild_requests_and_everything_full_scope(clock, db_state):
+    result = _decide(clock, "manual_rebuild", db_state, summary=_summary(full=1))
+    assert result == (Eligibility(True, True), ClaimArgs(True, True, None, True, True))
+
+
+def test_manual_rebuild_in_backoff_without_the_flag_claims_nothing_but_markers_on_a_usable_index(clock):
+    status = _status(clock, full_wait=True)
+    assert _decide(clock, "manual_rebuild", "ok", status=status)[1] == ClaimArgs(False, True, None, True, True)
+    assert _decide(clock, "manual_rebuild", "missing", status=status)[1] == ClaimArgs(False, True, None, True, False)
+
+
+def test_manual_index_only_ever_takes_markers_and_only_on_a_usable_index(clock):
+    assert _decide(clock, "manual_index", "ok", summary=_summary(full=2, incremental=1)) == (
+        Eligibility(False, True), ClaimArgs(False, False, None, False, True),
+    )
+    waiting = _status(clock, incremental_wait=True)
+    assert _decide(clock, "manual_index", "ok", status=waiting) == (
+        Eligibility(False, False), ClaimArgs(False, False, None, False, False),
+    )
+    for db_state in ("missing", "older"):
+        assert _decide(clock, "manual_index", db_state)[0] == Eligibility(False, False)
+
+
+# --- to_track_outcome ----------------------------------------------------------------------
+
+def test_to_track_outcome_takes_full_scope_from_the_merged_work(run_result):
+    result = run_result("succeeded")
+    assert to_track_outcome(result, merged=MergedRequest("reconcile", "all", (), ())).full_scope is True
+    assert to_track_outcome(result, merged=MergedRequest("rebuild", "all", (), ())).full_scope is True
+    assert to_track_outcome(result, merged=MergedRequest("reconcile", "sources", ("a",), ())).full_scope is False
+    assert to_track_outcome(result, merged=None).full_scope is False
+
+
+def test_to_track_outcome_records_a_deferred_result_as_a_failure_keeping_its_reason(run_result):
+    outcome = to_track_outcome(run_result("deferred", "schema_mismatch", message="why"), merged=None)
+    assert (outcome.result, outcome.reason_code, outcome.message) == ("failed", "schema_mismatch", "why")
+
+
+@pytest.mark.parametrize("name", ["succeeded", "completed_with_errors", "partial", "failed"])
+def test_to_track_outcome_keeps_every_other_outcome_and_the_failed_sources(run_result, name):
+    outcome = to_track_outcome(run_result(name, failed_sources=("x", "y")), merged=None)
+    assert outcome.result == name
+    assert outcome.failed_sources == ("x", "y")
+
+
+# --- C16 outcome table --------------------------------------------------------------------
+
+@pytest.fixture
+def ran(run_result):
+    def build(outcome, reason=None):
+        return Stage("ran", run_result(outcome, reason))
+
+    return build
+
+
+NOT_NEEDED = Stage("not_needed")
+BACKOFF = Stage("skipped_backoff")
+
+
+def _unavailable(reason):
+    return Stage("skipped_unavailable", reason=reason)
+
+
+def test_row_1_a_failed_stage_wins_and_the_full_sync_reason_is_preferred(ran):
+    assert combine("worker", ran("failed", "transaction_failed"), ran("succeeded")) == ("failed", "transaction_failed")
+    assert combine("worker", ran("succeeded"), ran("failed", "transaction_failed")) == ("failed", "transaction_failed")
+    assert combine("worker", ran("failed", "incomplete_run"), ran("failed", "transaction_failed")) == ("failed", "incomplete_run")
+
+
+def test_row_2_partial_in_either_stage_makes_the_run_partial(ran):
+    assert combine("worker", ran("succeeded"), ran("partial")) == ("partial", None)
+    assert combine("worker", ran("partial"), ran("succeeded")) == ("partial", None)
+    assert combine("worker", ran("completed_with_errors"), ran("partial")) == ("partial", None)
+
+
+def test_row_2_does_not_outrank_row_1(ran):
+    assert combine("worker", ran("partial"), ran("failed", "transaction_failed")) == ("failed", "transaction_failed")
+
+
+def test_row_3_a_deferred_inside_the_lease_stays_deferred_with_its_reason(ran):
+    assert combine("worker", ran("deferred", "no_index"), NOT_NEEDED) == ("deferred", "no_index")
+    assert combine("manual_index", NOT_NEEDED, ran("deferred", "schema_mismatch")) == ("deferred", "schema_mismatch")
+
+
+def test_row_4_an_unavailable_main_stage_defers_with_its_reason(ran):
+    assert combine("manual_index", NOT_NEEDED, _unavailable("schema_newer")) == ("deferred", "schema_newer")
+    assert combine("manual_reconcile", _unavailable("no_index"), ran("succeeded")) == ("deferred", "no_index")
+    assert combine("manual_rebuild", _unavailable("schema_mismatch"), NOT_NEEDED) == ("deferred", "schema_mismatch")
+
+
+def test_row_5_a_backed_off_main_stage_defers_with_backoff_even_if_the_other_stage_ran(ran):
+    assert combine("manual_reconcile", BACKOFF, ran("succeeded")) == ("deferred", "backoff")
+    assert combine("manual_index", NOT_NEEDED, BACKOFF) == ("deferred", "backoff")
+    assert combine("manual_rebuild", BACKOFF, NOT_NEEDED) == ("deferred", "backoff")
+
+
+def test_row_6_completed_with_errors(ran):
+    assert combine("worker", ran("completed_with_errors"), ran("succeeded")) == ("completed_with_errors", None)
+    assert combine("worker", NOT_NEEDED, ran("completed_with_errors")) == ("completed_with_errors", None)
+
+
+def test_row_7_succeeded_even_if_a_worker_stage_was_backed_off(ran):
+    assert combine("worker", BACKOFF, ran("succeeded")) == ("succeeded", None)
+    assert combine("worker", ran("succeeded"), NOT_NEEDED) == ("succeeded", None)
+
+
+def test_row_8_an_unavailable_stage_of_a_worker_defers_and_the_full_sync_reason_is_preferred():
+    assert combine("worker", NOT_NEEDED, _unavailable("schema_newer")) == ("deferred", "schema_newer")
+    assert combine("worker", _unavailable("no_index"), _unavailable("schema_mismatch")) == ("deferred", "no_index")
+
+
+def test_row_9_when_every_needed_stage_is_backed_off_the_run_defers_with_backoff():
+    assert combine("worker", BACKOFF, BACKOFF) == ("deferred", "backoff")
+    assert combine("worker", BACKOFF, NOT_NEEDED) == ("deferred", "backoff")
+    assert combine("worker", NOT_NEEDED, BACKOFF) == ("deferred", "backoff")
+
+
+def test_row_10_nothing_to_do_is_a_success():
+    assert combine("worker", NOT_NEEDED, NOT_NEEDED) == ("succeeded", None)
+    assert combine("manual_index", NOT_NEEDED, NOT_NEEDED) == ("succeeded", None)
+
+
+# --- RunRequest validation ----------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"kind": "nonsense"},
+        {"kind": "worker", "ignore_backoff": True},
+        {"kind": "manual_index", "ignore_backoff": True},
+        {"kind": "manual_rebuild", "sources": ("a",)},
+        {"kind": "manual_reconcile", "sources": ()},
+        {"kind": "manual_reconcile", "token_id": "t"},
+        {"kind": "worker", "wait_seconds": float("nan")},
+        {"kind": "worker", "wait_seconds": -1},
+    ],
+)
+def test_a_run_request_refuses_combinations_that_make_no_sense(kwargs):
+    with pytest.raises(ValueError):
+        RunRequest(**kwargs)
+
+
+def test_valid_run_requests_are_accepted():
+    RunRequest("worker", wait_seconds=10, token_id="abc")
+    RunRequest("manual_reconcile", sources=("a",), ignore_backoff=True)
+    RunRequest("manual_rebuild", ignore_backoff=True)
+    RunRequest("manual_index", wait_seconds=1.5)
+```
+
+建立 `tests/runtime/test_coordinator.py`：
+
+```python
+"""run_writer against the real sync core on a real (tmp_path) project: claim matrix, backoff,
+track bookkeeping, wake re-check and the damaged-file conversions (C5-C8, C10, C12, C16, C21)."""
+from dataclasses import replace
+from datetime import timedelta
+
+import pytest
+
+from agent_context.runtime import coordinator
+from agent_context.runtime.coordinator import RunRequest, run_writer
+from agent_context.runtime.observe import observe
+from agent_context.runtime.pending import create_request, new_marker, write_marker
+from agent_context.runtime.status import StatusFile, TrackState, read_status, write_status
+from agent_context.runtime.wake import read_token, try_launch
+from agent_context.store import schema, sync
+from agent_context.store.dump import canonical_dump
+from agent_context.store.lock import WriterLock
+
+
+def _run(project, spawner, clock, kind="worker", **kwargs):
+    return run_writer(project.load(), RunRequest(kind, **kwargs), spawner=spawner, clock=clock)
+
+
+def _build(project, *names):
+    for name in names or ("a.md",):
+        project.write_doc(name)
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+
+
+def _dump(project):
+    conn = schema.open_reader(project.db_path)
+    try:
+        return canonical_dump(conn)
+    finally:
+        conn.close()
+
+
+def _paths(dump):
+    return sorted(doc["relative_path"] for doc in dump["documents"])
+
+
+def _request(project, clock, *, operation="reconcile", scope="all", sources=(), reasons=("session_start",)):
+    project.layout.ensure_dirs()
+    return create_request(project.layout, operation=operation, scope=scope, sources=sources, reasons=reasons, clock=clock)
+
+
+def _marker(project, put_marker, name="a.md"):
+    project.layout.ensure_dirs()
+    put_marker(project.layout, project.canonical(name))
+
+
+def _pending_names(project):
+    layout = project.layout
+    return {
+        "dirty": sorted(path.name for path in layout.dirty_dir.iterdir()),
+        "requests": sorted(path.name for path in layout.requests_pending_dir.iterdir()),
+        "processing": sorted(path.name for path in layout.processing_dir.iterdir()),
+    }
+
+
+def _wait(clock, seconds):
+    return TrackState("failed", 1, clock.now() + timedelta(seconds=seconds), "transaction_failed", "boom", ())
+
+
+def _set_status(project, **fields):
+    write_status(project.layout, replace(StatusFile.initial(), **fields))
+
+
+class CoreSpy:
+    """Replaces the three sync cores in the coordinator and counts the calls."""
+
+    def __init__(self, monkeypatch, run_result):
+        self.calls: list[str] = []
+        self.rebuild_result = None
+        self.reconcile_result = None
+        self.marker_result = None
+        self._run_result = run_result
+        real_rebuild, real_reconcile, real_marker = coordinator.rebuild_locked, coordinator.reconcile_locked, coordinator.index_marker_paths_locked
+
+        def rebuild(config, lease):
+            self.calls.append("rebuild")
+            return self.rebuild_result if self.rebuild_result is not None else real_rebuild(config, lease)
+
+        def reconcile(config, lease, *, sources=None):
+            self.calls.append("reconcile" if sources is None else f"reconcile:{','.join(sources)}")
+            return self.reconcile_result if self.reconcile_result is not None else real_reconcile(config, lease, sources=sources)
+
+        def marker(config, lease, paths):
+            self.calls.append("marker")
+            if self.marker_result is not None:
+                return self.marker_result
+            return real_marker(config, lease, paths)
+
+        monkeypatch.setattr(coordinator, "rebuild_locked", rebuild)
+        monkeypatch.setattr(coordinator, "reconcile_locked", reconcile)
+        monkeypatch.setattr(coordinator, "index_marker_paths_locked", marker)
+
+
+@pytest.fixture
+def cores(monkeypatch, run_result):
+    return CoreSpy(monkeypatch, run_result)
+
+
+# --- the basic manual and first-build runs ---------------------------------------------------
+
+def test_manual_rebuild_without_an_index_builds_it_and_records_a_clean_run(project, spawner, clock):
+    project.write_doc("a.md")
+
+    result = _run(project, spawner, clock, "manual_rebuild")
+
+    assert (result.outcome, result.reason_code) == ("succeeded", None)
+    assert result.full_sync.outcome == "succeeded" and result.incremental is None
+    assert result.launch is None and result.status_write_failed is None and result.disposition_failed is False
+    assert result.next_retry_after is None
+    assert _paths(_dump(project)) == ["a.md"]
+    assert _pending_names(project) == {"dirty": [], "requests": [], "processing": []}
+    status = read_status(project.layout)
+    assert (status.state, status.status_generation, status.operation) == ("idle", 2, "rebuild")
+    assert status.full_sync.last_result == "succeeded" and status.full_sync.consecutive_failures == 0
+    assert status.incremental == TrackState.initial()
+    assert spawner.calls == []
+
+
+def test_manual_reconcile_without_an_index_is_a_first_build_not_a_deferral(project, spawner, clock, cores):
+    project.write_doc("a.md")
+
+    result = _run(project, spawner, clock, "manual_reconcile")
+
+    assert result.outcome == "succeeded"
+    assert cores.calls == ["rebuild"]
+    assert _paths(_dump(project)) == ["a.md"]
+
+
+def test_manual_reconcile_on_an_older_index_upgrades_it_through_a_rebuild(project, spawner, clock, cores, make_db):
+    project.write_doc("a.md")
+    make_db(project.db_path, schema_version=0)
+
+    result = _run(project, spawner, clock, "manual_reconcile")
+
+    assert result.outcome == "succeeded"
+    assert cores.calls == ["rebuild"]
+    conn = schema.open_reader(project.db_path)
+    try:
+        assert schema.read_meta(conn)["schema_version"] == schema.SCHEMA_VERSION
+    finally:
+        conn.close()
+    assert _paths(_dump(project)) == ["a.md"]
+
+
+@pytest.mark.parametrize("db", ["missing", "older"])
+def test_a_worker_with_markers_only_and_no_usable_index_synthesizes_the_full_sync(project, spawner, clock, put_marker, cores, make_db, db):
+    project.write_doc("a.md")
+    if db == "older":
+        make_db(project.db_path, schema_version=0)
+    _marker(project, put_marker)
+
+    result = _run(project, spawner, clock)
+
+    assert result.outcome == "succeeded"
+    assert cores.calls == ["rebuild", "marker"]
+    assert result.incremental.processed == (("approved-memory", "a.md"),)
+    assert _paths(_dump(project)) == ["a.md"]
+    assert _pending_names(project) == {"dirty": [], "requests": [], "processing": []}
+    assert read_status(project.layout).operation == ("reconcile+index" if db == "missing" else "rebuild+index")
+
+
+def test_a_failed_synthesized_full_sync_is_charged_and_puts_the_marker_back(project, spawner, clock, put_marker, cores, run_result):
+    project.write_doc("a.md")
+    _marker(project, put_marker)
+    cores.rebuild_result = run_result("failed", "incomplete_run", clean=False, generation=None)
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code) == ("failed", "incomplete_run")
+    assert cores.calls == ["rebuild"]
+    status = read_status(project.layout)
+    assert status.full_sync.consecutive_failures == 1
+    assert status.full_sync.next_retry_after == clock.now() + timedelta(seconds=30)
+    assert status.incremental == TrackState.initial()
+    assert _pending_names(project)["dirty"] != []
+    assert spawner.calls == []
+
+
+def test_the_first_build_that_only_has_a_marker_gets_both_stages_in_one_lease(project, spawner, clock, put_marker):
+    project.write_doc("a.md")
+    project.write_doc("b.md")
+    _marker(project, put_marker, "b.md")
+
+    result = _run(project, spawner, clock)
+
+    assert result.full_sync.documents_written == 2
+    assert result.incremental.outcome == "succeeded"
+
+
+# --- the worker's token and the lock hand-over (C12) -------------------------------------------
+
+def test_a_worker_removes_its_own_wake_token_before_anything_else(project, spawner, clock):
+    project.layout.ensure_dirs()
+    assert try_launch(project.layout, project.load().local.wake, spawner, clock=clock) == "spawned"
+    token_id = spawner.calls[0]
+
+    result = _run(project, spawner, clock, token_id=token_id)
+
+    assert result.outcome == "succeeded"
+    assert read_token(project.layout) is None
+
+
+def test_a_worker_that_cannot_get_the_lock_clears_its_token_and_hands_over_pending_work(project, spawner, clock, put_marker):
+    _build(project)
+    _marker(project, put_marker)
+    config = project.load()
+    assert try_launch(project.layout, config.local.wake, spawner, clock=clock) == "spawned"
+    old_token = spawner.calls[0]
+
+    with WriterLock(project.layout.writer_lock):
+        result = _run(project, spawner, clock, token_id=old_token)
+
+    assert (result.outcome, result.reason_code) == ("deferred", "lock_busy")
+    assert result.launch == "spawned"
+    assert len(spawner.calls) == 2 and spawner.calls[1] != old_token
+    assert read_token(project.layout).token_id == spawner.calls[1]
+    assert not project.layout.status.exists() or read_status(project.layout).full_sync == TrackState.initial()
+
+
+def test_a_timed_out_worker_does_not_wake_anyone_when_the_index_is_fatal(project, spawner, clock, put_marker, make_db):
+    make_db(project.db_path, schema_version=999)
+    _marker(project, put_marker)
+    assert try_launch(project.layout, project.load().local.wake, spawner, clock=clock) == "spawned"
+    token = spawner.calls[0]
+
+    with WriterLock(project.layout.writer_lock):
+        result = _run(project, spawner, clock, token_id=token)
+
+    assert (result.outcome, result.reason_code) == ("deferred", "lock_busy")
+    assert result.launch is None and spawner.calls == [token]
+    assert read_token(project.layout) is None
+
+
+def test_a_timed_out_worker_does_not_wake_anyone_while_a_fresh_writer_is_running(project, spawner, clock, put_marker):
+    _build(project)
+    _marker(project, put_marker)
+    write_status(
+        project.layout,
+        StatusFile("r", "running", "reconcile", clock.now(), clock.now(), 1, TrackState.initial(), TrackState.initial()),
+    )
+
+    with WriterLock(project.layout.writer_lock):
+        result = _run(project, spawner, clock)
+
+    assert result.outcome == "deferred" and result.launch is None and spawner.calls == []
+
+
+def test_a_manual_command_that_finds_the_lock_busy_defers_and_keeps_its_request(project, spawner, clock):
+    _build(project)
+
+    with WriterLock(project.layout.writer_lock):
+        result = _run(project, spawner, clock, "manual_reconcile")
+
+    assert (result.outcome, result.reason_code) == ("deferred", "lock_busy")
+    assert len(_pending_names(project)["requests"]) == 1
+    assert not project.layout.status.exists()
+
+
+# --- backoff (C10) -----------------------------------------------------------------------------
+
+def test_a_track_inside_its_backoff_is_not_claimed_while_the_other_one_still_runs(project, spawner, clock, put_marker, cores):
+    _build(project)
+    _request(project, clock)
+    _marker(project, put_marker)
+    _set_status(project, full_sync=_wait(clock, 120))
+
+    result = _run(project, spawner, clock)
+
+    assert result.outcome == "succeeded" and cores.calls == ["marker"]
+    names = _pending_names(project)
+    assert len(names["requests"]) == 1 and names["dirty"] == [] and names["processing"] == []
+    assert read_status(project.layout).full_sync.consecutive_failures == 1
+    assert spawner.calls == []
+
+
+def test_a_manual_command_inside_the_full_sync_backoff_defers_and_leaves_status_alone(project, spawner, clock, cores):
+    _build(project)
+    deadline = clock.now() + timedelta(seconds=90)
+    _set_status(project, full_sync=TrackState("failed", 2, deadline, "transaction_failed", "boom", ()))
+    before = project.layout.status.read_bytes()
+
+    result = _run(project, spawner, clock, "manual_reconcile")
+
+    assert (result.outcome, result.reason_code) == ("deferred", "backoff")
+    assert result.next_retry_after == deadline
+    assert cores.calls == []
+    assert project.layout.status.read_bytes() == before
+    assert len(_pending_names(project)["requests"]) == 1
+    assert spawner.calls == []
+
+
+def test_ignore_backoff_runs_both_tracks_inside_one_lease(project, spawner, clock, put_marker, cores):
+    _build(project)
+    _marker(project, put_marker)
+    _set_status(project, full_sync=_wait(clock, 120), incremental=_wait(clock, 120))
+
+    result = _run(project, spawner, clock, "manual_reconcile", ignore_backoff=True)
+
+    assert result.outcome == "succeeded" and cores.calls == ["reconcile", "marker"]
+    status = read_status(project.layout)
+    assert status.full_sync == TrackState("succeeded", 0, None, None, None, ())
+    assert status.incremental == TrackState("succeeded", 0, None, None, None, ())
+
+
+def test_manual_index_inside_the_incremental_backoff_leaves_the_marker_and_defers(project, spawner, clock, put_marker, cores):
+    _build(project)
+    _marker(project, put_marker)
+    _set_status(project, incremental=_wait(clock, 45))
+
+    result = _run(project, spawner, clock, "manual_index")
+
+    assert (result.outcome, result.reason_code) == ("deferred", "backoff")
+    assert result.next_retry_after == clock.now() + timedelta(seconds=45)
+    assert cores.calls == []
+    assert len(_pending_names(project)["dirty"]) == 1
+    assert spawner.calls == []
+
+
+def test_manual_reconcile_with_a_backed_off_full_sync_but_a_runnable_marker_still_defers(project, spawner, clock, put_marker, cores):
+    _build(project)
+    _marker(project, put_marker)
+    _set_status(project, full_sync=_wait(clock, 120))
+
+    result = _run(project, spawner, clock, "manual_reconcile")
+
+    assert (result.outcome, result.reason_code) == ("deferred", "backoff")
+    assert cores.calls == ["marker"]
+    assert result.incremental.outcome == "succeeded"
+
+
+def test_next_retry_after_is_the_earliest_deadline_still_ahead(project, spawner, clock, cores, run_result):
+    _build(project)
+    _request(project, clock)
+    _set_status(project, incremental=_wait(clock, 600))
+    cores.reconcile_result = run_result("failed", "transaction_failed", clean=False)
+
+    result = _run(project, spawner, clock)
+
+    assert result.next_retry_after == clock.now() + timedelta(seconds=30)
+
+
+# --- the wake loop (focus 3) and the re-check ---------------------------------------------------
+
+def test_a_deferred_core_is_charged_once_and_does_not_start_a_wake_loop(project, spawner, clock, cores, run_result):
+    _build(project)
+    _request(project, clock)
+    cores.reconcile_result = run_result("deferred", "schema_mismatch", clean=False, generation=None, message="why")
+
+    first = _run(project, spawner, clock)
+
+    assert (first.outcome, first.reason_code) == ("deferred", "schema_mismatch")
+    status = read_status(project.layout)
+    assert (status.full_sync.last_result, status.full_sync.consecutive_failures) == ("failed", 1)
+    assert status.full_sync.last_reason_code == "schema_mismatch"
+    assert status.full_sync.next_retry_after == clock.now() + timedelta(seconds=30)
+    assert len(_pending_names(project)["requests"]) == 1
+    assert first.launch is None and spawner.calls == []
+
+    second = _run(project, spawner, clock)
+
+    assert (second.outcome, second.reason_code) == ("deferred", "backoff")
+    assert cores.calls == ["reconcile"]
+    assert read_status(project.layout).full_sync.consecutive_failures == 1
+    assert spawner.calls == []
+
+    clock.advance(31)
+    third = _run(project, spawner, clock)
+    assert third.reason_code == "schema_mismatch"
+    assert read_status(project.layout).full_sync.consecutive_failures == 2
+    assert read_status(project.layout).full_sync.next_retry_after == clock.now() + timedelta(seconds=60)
+
+
+def test_work_that_arrives_while_the_core_runs_is_woken_for_exactly_once_after_release(
+    project, spawner, clock, monkeypatch, run_result,
+):
+    _build(project)
+    _request(project, clock)
+
+    def reconcile_while_a_hook_writes_a_marker(config, lease, *, sources=None):
+        write_marker(project.layout, new_marker(project.canonical("late.md"), reason="late", tool=None, clock=clock))
+        return run_result("succeeded")
+
+    monkeypatch.setattr(coordinator, "reconcile_locked", reconcile_while_a_hook_writes_a_marker)
+
+    result = _run(project, spawner, clock)
+
+    assert result.outcome == "succeeded"
+    assert result.launch == "spawned"
+    assert spawner.calls == [read_token(project.layout).token_id]
+    assert len(_pending_names(project)["dirty"]) == 1
+
+
+def test_nothing_left_after_a_run_means_no_wake(project, spawner, clock):
+    _build(project)
+    _request(project, clock)
+    assert _run(project, spawner, clock).launch is None
+    assert spawner.calls == []
+
+
+def test_an_unexpected_exception_in_the_core_leaves_the_state_for_the_next_writer(project, spawner, clock, monkeypatch, put_marker):
+    import threading
+
+    _build(project)
+    _request(project, clock)
+
+    def explode(config, lease, *, sources=None):
+        raise RuntimeError("bug in the core")
+
+    monkeypatch.setattr(coordinator, "reconcile_locked", explode)
+    with pytest.raises(RuntimeError, match="bug in the core"):
+        _run(project, spawner, clock)
+
+    assert not [thread for thread in threading.enumerate() if thread.name == coordinator.HEARTBEAT_THREAD_NAME]
+    assert read_status(project.layout).state == "running"
+    assert len(_pending_names(project)["processing"]) == 1
+    with WriterLock(project.layout.writer_lock):
+        pass
+
+    monkeypatch.undo()
+    recovered = _run(project, spawner, clock)
+    assert recovered.outcome == "succeeded"
+    assert _pending_names(project) == {"dirty": [], "requests": [], "processing": []}
+    assert read_status(project.layout).state == "idle"
+
+
+# --- C7: what a track keeps --------------------------------------------------------------------
+
+def test_a_partial_scope_success_leaves_an_earlier_full_sync_failure_exactly_as_it_was(project, spawner, clock):
+    _build(project)
+    failure = TrackState("failed", 3, clock.now() + timedelta(seconds=100), "transaction_failed", "boom", ("x",))
+    _set_status(project, full_sync=failure)
+
+    result = _run(project, spawner, clock, "manual_reconcile", sources=("approved-memory",), ignore_backoff=True)
+
+    assert result.outcome == "succeeded"
+    assert read_status(project.layout).full_sync == failure
+    assert observe(project.load(), project.layout, clock=clock).reason == "full_sync_failed"
+
+
+def test_a_worker_that_only_finds_a_source_scoped_request_does_not_touch_full_sync(project, spawner, clock, cores):
+    _build(project)
+    _request(project, clock, scope="sources", sources=("approved-memory",))
+    failure = TrackState("failed", 2, clock.now() - timedelta(seconds=1), "transaction_failed", "boom", ())
+    _set_status(project, full_sync=failure)
+
+    result = _run(project, spawner, clock)
+
+    assert result.outcome == "succeeded" and cores.calls == ["reconcile:approved-memory"]
+    assert read_status(project.layout).full_sync == failure
+    assert _pending_names(project)["requests"] == []
+
+
+def test_a_partial_incremental_run_is_observed_as_incremental_failed_until_one_succeeds(project, spawner, clock, put_marker):
+    import shutil
+
+    _build(project)
+    _marker(project, put_marker)
+    shutil.rmtree(project.approved)
+
+    partial = _run(project, spawner, clock, "manual_index")
+
+    assert partial.outcome == "partial"
+    assert read_status(project.layout).incremental.last_result == "partial"
+    assert (observe(project.load(), project.layout, clock=clock).state, observe(project.load(), project.layout, clock=clock).reason) == (
+        "failed", "incremental_failed",
+    )
+
+    project.write_doc("a.md")
+    clock.advance(31)
+    ok = _run(project, spawner, clock, "manual_index")
+
+    assert ok.outcome == "succeeded"
+    assert read_status(project.layout).incremental == TrackState("succeeded", 0, None, None, None, ())
+    assert observe(project.load(), project.layout, clock=clock).state == "clean"
+
+
+def test_a_successful_incremental_run_does_not_clear_a_full_sync_failure(project, spawner, clock, put_marker):
+    _build(project)
+    _marker(project, put_marker)
+    failure = TrackState("failed", 1, clock.now() + timedelta(seconds=600), "transaction_failed", "boom", ())
+    _set_status(project, full_sync=failure)
+
+    result = _run(project, spawner, clock, "manual_index")
+
+    assert result.outcome == "succeeded"
+    assert read_status(project.layout).full_sync == failure
+
+
+def test_two_incremental_failures_with_a_success_between_count_from_scratch(project, spawner, clock, put_marker, cores, run_result):
+    from agent_context.store.sync import MarkerPathsResult
+
+    _build(project)
+    failing = MarkerPathsResult(run_result("failed", "transaction_failed", clean=False), frozenset(), frozenset(), {})
+
+    def failures():
+        return read_status(project.layout).incremental.consecutive_failures
+
+    cores.marker_result = failing
+    _marker(project, put_marker)
+    _run(project, spawner, clock, "manual_index")
+    assert failures() == 1
+
+    cores.marker_result = None
+    clock.advance(31)
+    assert _run(project, spawner, clock, "manual_index").outcome == "succeeded"
+    assert failures() == 0
+
+    cores.marker_result = failing
+    _marker(project, put_marker)
+    _run(project, spawner, clock, "manual_index")
+    assert failures() == 1
+
+
+# --- C16 on real runs ----------------------------------------------------------------------------
+
+def _partial_markers(run_result):
+    from agent_context.store.sync import MarkerPathsResult
+
+    return MarkerPathsResult(run_result("partial", None, clean=False, failed_sources=("approved-memory",)), frozenset(), frozenset(), {})
+
+
+def test_full_sync_succeeded_and_incremental_partial_is_partial(project, spawner, clock, put_marker, cores, run_result):
+    _build(project)
+    _request(project, clock)
+    _marker(project, put_marker)
+    cores.marker_result = _partial_markers(run_result)
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code) == ("partial", None)
+    assert result.full_sync.outcome == "succeeded" and result.incremental.outcome == "partial"
+    status = read_status(project.layout)
+    assert status.full_sync.last_result == "succeeded" and status.incremental.last_result == "partial"
+    assert status.incremental.failed_sources == ("approved-memory",)
+
+
+def test_full_sync_partial_and_incremental_succeeded_is_partial(project, spawner, clock, put_marker, cores, run_result):
+    _build(project)
+    _request(project, clock)
+    _marker(project, put_marker)
+    cores.reconcile_result = run_result("partial", None, clean=False, failed_sources=("approved-memory",))
+
+    result = _run(project, spawner, clock)
+
+    assert result.outcome == "partial" and result.incremental.outcome == "succeeded"
+    assert read_status(project.layout).full_sync.consecutive_failures == 1
+
+
+def test_completed_with_errors_in_one_stage_and_success_in_the_other(project, spawner, clock, put_marker, cores, run_result):
+    _build(project)
+    _request(project, clock)
+    _marker(project, put_marker)
+    cores.reconcile_result = run_result("completed_with_errors", None, errors=1)
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code) == ("completed_with_errors", None)
+    assert read_status(project.layout).full_sync.last_result == "completed_with_errors"
+    assert read_status(project.layout).full_sync.consecutive_failures == 0
+
+
+def test_a_worker_with_both_tracks_backed_off_defers_and_reports_the_earlier_deadline(project, spawner, clock, put_marker, cores):
+    _build(project)
+    _request(project, clock)
+    _marker(project, put_marker)
+    _set_status(project, full_sync=_wait(clock, 300), incremental=_wait(clock, 45))
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code) == ("deferred", "backoff")
+    assert result.next_retry_after == clock.now() + timedelta(seconds=45)
+    assert cores.calls == [] and spawner.calls == []
+    assert {name: len(files) for name, files in _pending_names(project).items()} == {"dirty": 1, "requests": 1, "processing": 0}
+```
+
+建立 `tests/runtime/test_coordinator_damaged.py`：
+
+```python
+"""Damaged and leftover state files (C8) and the mixed marker cases of the claim matrix
+(C21): the coordinator never crashes, never drops a file silently, and only deletes what a
+completed run covers."""
+import os
+from dataclasses import replace
+from datetime import timedelta
+
+import pytest
+
+from agent_context.runtime import coordinator
+from agent_context.runtime.coordinator import RunRequest, run_writer
+from agent_context.runtime.pending import claim, create_request, new_request_id, new_run_id
+from agent_context.runtime.status import StatusFile, TrackState, read_status, write_status
+from agent_context.store import sync
+
+
+def _run(project, spawner, clock, kind="worker", **kwargs):
+    return run_writer(project.load(), RunRequest(kind, **kwargs), spawner=spawner, clock=clock)
+
+
+def _build(project):
+    project.write_doc("a.md")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+
+
+def _names(project):
+    layout = project.layout
+    return {
+        "dirty": sorted(path.name for path in layout.dirty_dir.iterdir()),
+        "requests": sorted(path.name for path in layout.requests_pending_dir.iterdir()),
+        "processing": sorted(path.name for path in layout.processing_dir.iterdir()),
+    }
+
+
+def _corrupt_marker(project, key="a" * 64):
+    project.layout.ensure_dirs()
+    path = project.layout.dirty_dir / f"{key}.json"
+    path.write_text("{this is not a marker", encoding="utf-8")
+    return path
+
+
+def _corrupt_request(project, clock):
+    project.layout.ensure_dirs()
+    path = project.layout.requests_pending_dir / f"{new_request_id(clock)}.yaml"
+    path.write_text("operation: [unterminated", encoding="utf-8")
+    return path
+
+
+def _unknown_processing(project):
+    project.layout.ensure_dirs()
+    path = project.layout.processing_dir / "left-by-hand.txt"
+    path.write_text("not a protocol file name", encoding="utf-8")
+    return path
+
+
+class Spy:
+    def __init__(self, monkeypatch):
+        self.calls: list[str] = []
+        self.fail: dict[str, object] = {}
+        real = {
+            "rebuild": coordinator.rebuild_locked, "reconcile": coordinator.reconcile_locked,
+            "marker": coordinator.index_marker_paths_locked,
+        }
+
+        def rebuild(config, lease):
+            self.calls.append("rebuild")
+            return self.fail.get("rebuild") or real["rebuild"](config, lease)
+
+        def reconcile(config, lease, *, sources=None):
+            self.calls.append("reconcile" if sources is None else "reconcile:sources")
+            return self.fail.get("reconcile") or real["reconcile"](config, lease, sources=sources)
+
+        def marker(config, lease, paths):
+            self.calls.append("marker")
+            return real["marker"](config, lease, paths)
+
+        monkeypatch.setattr(coordinator, "rebuild_locked", rebuild)
+        monkeypatch.setattr(coordinator, "reconcile_locked", reconcile)
+        monkeypatch.setattr(coordinator, "index_marker_paths_locked", marker)
+
+
+@pytest.fixture
+def spy(monkeypatch):
+    return Spy(monkeypatch)
+
+
+def test_a_corrupt_status_file_is_rebuilt_from_the_initial_state_and_logged(project, spawner, clock):
+    _build(project)
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("x",), clock=clock)
+    project.layout.status.write_text("{not json", encoding="utf-8")
+
+    result = _run(project, spawner, clock)
+
+    assert result.outcome == "succeeded"
+    status = read_status(project.layout)
+    assert (status.state, status.status_generation, status.full_sync.last_result) == ("idle", 2, "succeeded")
+    assert "status.json is corrupt" in (project.layout.logs_dir / "worker.log").read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="file permissions do not bind root")
+def test_an_unreadable_status_file_is_not_replaced_so_the_backoff_survives(project, spawner, clock, spy):
+    _build(project)
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("x",), clock=clock)
+    failure = TrackState("failed", 4, clock.now() + timedelta(seconds=400), "transaction_failed", "boom", ())
+    write_status(project.layout, replace(StatusFile.initial(), full_sync=failure))
+    before = project.layout.status.read_bytes()
+    project.layout.status.chmod(0o000)
+    try:
+        result = _run(project, spawner, clock)
+    finally:
+        project.layout.status.chmod(0o600)
+
+    assert (result.outcome, result.reason_code, result.status_write_failed) == ("failed", "state_write_failed", "initial")
+    assert spy.calls == []
+    assert project.layout.status.read_bytes() == before
+    assert len(_names(project)["requests"]) == 1 and _names(project)["processing"] == []
+    assert result.launch is None and spawner.calls == []
+
+
+def test_a_corrupt_request_becomes_a_rebuild_and_is_deleted_only_when_it_succeeds(project, spawner, clock, spy):
+    _build(project)
+    corrupt = _corrupt_request(project, clock)
+
+    result = _run(project, spawner, clock)
+
+    assert result.outcome == "succeeded" and spy.calls == ["rebuild"]
+    assert not corrupt.exists() and _names(project) == {"dirty": [], "requests": [], "processing": []}
+
+
+def test_a_corrupt_request_goes_back_to_pending_when_the_rebuild_fails(project, spawner, clock, spy, run_result):
+    _build(project)
+    corrupt = _corrupt_request(project, clock)
+    spy.fail["rebuild"] = run_result("failed", "transaction_failed", clean=False)
+
+    result = _run(project, spawner, clock)
+
+    assert result.outcome == "failed"
+    assert corrupt.exists() and _names(project)["processing"] == []
+    assert read_status(project.layout).full_sync.consecutive_failures == 1
+
+
+def test_an_unknown_processing_file_is_rebuilt_over_and_deleted_on_success_kept_on_failure(project, spawner, clock, spy, run_result):
+    _build(project)
+    unknown = _unknown_processing(project)
+    spy.fail["rebuild"] = run_result("failed", "incomplete_run", clean=False)
+
+    failed = _run(project, spawner, clock)
+
+    assert failed.outcome == "failed" and unknown.exists()
+    spy.fail.clear()
+    clock.advance(31)
+
+    succeeded = _run(project, spawner, clock)
+
+    assert succeeded.outcome == "succeeded" and not unknown.exists()
+    assert spy.calls == ["rebuild", "rebuild"]
+
+
+def test_a_corrupt_marker_alone_makes_a_full_scope_reconcile_and_is_deleted_on_success(project, spawner, clock, spy):
+    _build(project)
+    corrupt = _corrupt_marker(project)
+
+    result = _run(project, spawner, clock)
+
+    assert result.outcome == "succeeded" and spy.calls == ["reconcile"]
+    assert not corrupt.exists()
+
+
+def test_a_corrupt_marker_goes_back_to_dirty_when_the_full_sync_fails(project, spawner, clock, spy, run_result):
+    _build(project)
+    corrupt = _corrupt_marker(project)
+    spy.fail["reconcile"] = run_result("partial", None, clean=False, failed_sources=("approved-memory",))
+
+    result = _run(project, spawner, clock)
+
+    assert result.outcome == "partial"
+    assert corrupt.exists() and _names(project)["processing"] == []
+    assert read_status(project.layout).full_sync.consecutive_failures == 1
+
+
+def test_a_corrupt_marker_is_not_completed_by_a_source_scoped_reconcile(project, spawner, clock, spy):
+    _build(project)
+    corrupt = _corrupt_marker(project)
+
+    result = _run(project, spawner, clock, "manual_reconcile", sources=("approved-memory",))
+
+    assert result.outcome == "succeeded" and spy.calls == ["reconcile:sources"]
+    assert corrupt.exists()
+
+
+def test_with_good_and_corrupt_markers_and_only_full_sync_due_the_corrupt_one_is_cleared_and_the_good_one_waits(
+    project, spawner, clock, spy, put_marker,
+):
+    _build(project)
+    corrupt = _corrupt_marker(project)
+    put_marker(project.layout, project.canonical("a.md"))
+    write_status(
+        project.layout,
+        replace(StatusFile.initial(), incremental=TrackState("failed", 1, clock.now() + timedelta(seconds=90), "x", None, ())),
+    )
+
+    result = _run(project, spawner, clock)
+
+    assert result.outcome == "succeeded"
+    assert spy.calls == ["reconcile"]
+    assert not corrupt.exists()
+    assert len(_names(project)["dirty"]) == 1 and _names(project)["processing"] == []
+
+
+def test_with_good_and_corrupt_markers_and_only_incremental_due_only_the_good_one_runs(project, spawner, clock, spy, put_marker):
+    _build(project)
+    corrupt = _corrupt_marker(project)
+    put_marker(project.layout, project.canonical("a.md"))
+    write_status(
+        project.layout,
+        replace(StatusFile.initial(), full_sync=TrackState("failed", 1, clock.now() + timedelta(seconds=90), "x", None, ())),
+    )
+
+    result = _run(project, spawner, clock)
+
+    assert result.outcome == "succeeded"
+    assert spy.calls == ["marker"]
+    assert corrupt.exists()
+    assert _names(project)["dirty"] == [corrupt.name] and _names(project)["processing"] == []
+
+
+def test_manual_index_never_claims_a_corrupt_request_or_an_unknown_file_but_a_worker_does(project, spawner, clock, spy, put_marker):
+    _build(project)
+    corrupt_request = _corrupt_request(project, clock)
+    unknown = _unknown_processing(project)
+    put_marker(project.layout, project.canonical("a.md"))
+
+    manual = _run(project, spawner, clock, "manual_index")
+
+    assert manual.outcome == "succeeded" and spy.calls == ["marker"]
+    assert corrupt_request.exists() and unknown.exists()
+
+    worker = _run(project, spawner, clock)
+
+    assert worker.outcome == "succeeded" and spy.calls == ["marker", "rebuild"]
+    assert not corrupt_request.exists() and not unknown.exists()
+
+
+def test_files_left_in_processing_by_a_dead_writer_are_put_back_and_handled(project, spawner, clock, spy, put_marker):
+    project.write_doc("a.md")
+    project.write_doc("b.md")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+    put_marker(project.layout, project.canonical("b.md"))
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("x",), clock=clock)
+    claim(
+        project.layout, new_run_id(clock), claim_requests=True, full_scope=True, sources=None, allow_rebuild=True,
+        claim_markers=True, unknown=(),
+    )
+    assert len(_names(project)["processing"]) == 2 and _names(project)["dirty"] == []
+
+    result = _run(project, spawner, clock)
+
+    assert result.outcome == "succeeded" and spy.calls == ["reconcile", "marker"]
+    assert _names(project) == {"dirty": [], "requests": [], "processing": []}
+
+
+def test_dot_files_in_the_protocol_directories_are_not_work_and_are_left_alone(project, spawner, clock, spy):
+    _build(project)
+    for directory in (project.layout.dirty_dir, project.layout.requests_pending_dir, project.layout.processing_dir):
+        (directory / ".DS_Store").write_bytes(b"finder")
+
+    result = _run(project, spawner, clock)
+
+    assert result.outcome == "succeeded" and spy.calls == []
+    for directory in (project.layout.dirty_dir, project.layout.requests_pending_dir, project.layout.processing_dir):
+        assert (directory / ".DS_Store").read_bytes() == b"finder"
+```
+
+建立 `tests/runtime/test_coordinator_state_failures.py`：
+
+```python
+"""Write failures in the state directory (C15, C16 R1/R2, focus 7): a DB change that already
+committed is never reported as a failure, nothing claimed is lost, and the next writer
+recovers every time."""
+import os
+import threading
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from agent_context.runtime import coordinator
+from agent_context.runtime.coordinator import RunRequest, run_writer
+from agent_context.runtime.observe import observe
+from agent_context.runtime.pending import create_request, pending_summary
+from agent_context.runtime.status import read_status
+from agent_context.store import schema, sync
+from agent_context.store.dump import canonical_dump
+
+
+def _run(project, spawner, clock, kind="worker", **kwargs):
+    return run_writer(project.load(), RunRequest(kind, **kwargs), spawner=spawner, clock=clock)
+
+
+def _dump(db_path):
+    conn = schema.open_reader(db_path)
+    try:
+        return canonical_dump(conn)
+    finally:
+        conn.close()
+
+
+def _scenario(project, clock, put_marker):
+    """An index with a.md; then b.md appears, a reconcile request and a marker for b.md wait."""
+    project.write_doc("a.md")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+    project.write_doc("b.md")
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("x",), clock=clock)
+    put_marker(project.layout, project.canonical("b.md"))
+
+
+def _processing(project):
+    return sorted(path.name for path in project.layout.processing_dir.iterdir())
+
+
+def _assert_recovered_like_a_rebuild(project, tmp_path):
+    summary = pending_summary(project.layout)
+    assert (summary.full_sync_work, summary.incremental_work, summary.processing) == (0, 0, 0)
+    reference = sync.rebuild(_clone_config(project, tmp_path / "reference"))
+    assert reference.outcome == "succeeded"
+    assert _dump(project.db_path) == _dump(tmp_path / "reference" / "index.db")
+
+
+def _clone_config(project, state_dir: Path):
+    config = project.load()
+    return replace(config, local=replace(config.local, state_dir=state_dir, db_path=state_dir / "index.db"))
+
+
+class FailingWrites:
+    """Makes write_status raise for the chosen kind of write."""
+
+    def __init__(self, monkeypatch, *, when):
+        self.real = coordinator.write_status
+        self.when = when
+        self.failed = 0
+        monkeypatch.setattr(coordinator, "write_status", self._write)
+
+    def _write(self, layout, status):
+        if threading.current_thread().name != coordinator.HEARTBEAT_THREAD_NAME and self.when(status):
+            self.failed += 1
+            raise OSError(28, "No space left on device")
+        self.real(layout, status)
+
+
+@pytest.fixture
+def forbid_cores(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("the sync core must not run")
+
+    for name in ("rebuild_locked", "reconcile_locked", "index_marker_paths_locked"):
+        monkeypatch.setattr(coordinator, name, forbidden)
+
+
+def test_r1_when_the_initial_status_cannot_be_written_nothing_runs_and_nothing_is_lost(
+    project, spawner, clock, put_marker, monkeypatch, tmp_path, forbid_cores,
+):
+    _scenario(project, clock, put_marker)
+    failing = FailingWrites(monkeypatch, when=lambda status: status.state == "running")
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code, result.status_write_failed) == ("failed", "state_write_failed", "initial")
+    assert result.full_sync is None and result.incremental is None and result.launch is None
+    assert failing.failed == 1 and spawner.calls == []
+    assert len(_processing(project)) == 2
+    assert not project.layout.status.exists()
+
+    monkeypatch.undo()
+    recovered = _run(project, spawner, clock)
+
+    assert recovered.outcome == "succeeded"
+    _assert_recovered_like_a_rebuild(project, tmp_path)
+
+
+def test_r2_when_the_final_status_cannot_be_written_the_core_result_stands_and_the_claims_stay(
+    project, spawner, clock, put_marker, monkeypatch, tmp_path,
+):
+    _scenario(project, clock, put_marker)
+    failing = FailingWrites(monkeypatch, when=lambda status: status.state == "idle")
+    real_reconcile = coordinator.reconcile_locked
+
+    def reconcile_during_a_long_pause(config, lease, *, sources=None):
+        # By the time the run ends the leftover `running` status looks abandoned, which is
+        # exactly when a re-check would be tempted to start a worker.
+        clock.advance(61)
+        return real_reconcile(config, lease, sources=sources)
+
+    monkeypatch.setattr(coordinator, "reconcile_locked", reconcile_during_a_long_pause)
+
+    result = _run(project, spawner, clock)
+
+    assert result.outcome == "succeeded"
+    assert result.status_write_failed == "final" and result.disposition_failed is False
+    assert result.launch is None and spawner.calls == []
+    assert len(_processing(project)) == 2
+    assert ["a.md", "b.md"] == sorted(doc["relative_path"] for doc in _dump(project.db_path)["documents"])
+    assert read_status(project.layout).state == "running"
+    stale = observe(project.load(), project.layout, clock=clock)
+    assert (stale.state, stale.reason) == ("failed", "stale_worker")
+
+    monkeypatch.undo()
+    recovered = _run(project, spawner, clock)
+
+    assert recovered.outcome == "succeeded"
+    assert read_status(project.layout).state == "idle"
+    _assert_recovered_like_a_rebuild(project, tmp_path)
+
+
+def test_r2_when_a_disposition_fails_midway_the_applied_ones_stay_and_the_rest_wait_in_processing(
+    project, spawner, clock, put_marker, monkeypatch, tmp_path,
+):
+    _scenario(project, clock, put_marker)
+    real_unlink = Path.unlink
+
+    def unlink(self, missing_ok=False):
+        if "--request--" in self.name:
+            raise PermissionError(13, "Permission denied")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+    result = _run(project, spawner, clock)
+
+    assert result.outcome == "succeeded"
+    assert result.disposition_failed is True and result.status_write_failed is None
+    assert result.launch is None and spawner.calls == []
+    names = _processing(project)
+    assert len(names) == 1 and "--request--" in names[0]
+    assert not list(project.layout.dirty_dir.iterdir())
+    assert "applying dispositions failed" in (project.layout.logs_dir / "worker.log").read_text(encoding="utf-8")
+
+    monkeypatch.undo()
+    recovered = _run(project, spawner, clock)
+
+    assert recovered.outcome == "succeeded"
+    _assert_recovered_like_a_rebuild(project, tmp_path)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="directory permissions do not bind root")
+def test_a_state_directory_that_cannot_be_written_fails_the_manual_command_quietly(project, spawner, clock, forbid_cores):
+    project.write_doc("a.md")
+    project.layout.ensure_dirs()
+    project.layout.requests_pending_dir.chmod(0o500)
+    try:
+        result = _run(project, spawner, clock, "manual_rebuild")
+    finally:
+        project.layout.requests_pending_dir.chmod(0o700)
+
+    assert (result.outcome, result.reason_code, result.status_write_failed) == ("failed", "state_write_failed", "initial")
+    assert result.launch is None and spawner.calls == []
+    assert not project.db_path.exists()
+
+
+def test_a_state_directory_path_that_is_a_file_fails_the_manual_command_quietly(project, spawner, clock, forbid_cores):
+    project.state_dir.write_text("not a directory", encoding="utf-8")
+
+    result = _run(project, spawner, clock, "manual_reconcile")
+
+    assert (result.outcome, result.reason_code) == ("failed", "state_write_failed")
+    assert result.launch is None and spawner.calls == []
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="directory permissions do not bind root")
+def test_a_pending_directory_that_cannot_be_listed_fails_a_worker_without_touching_anything(project, spawner, clock, forbid_cores):
+    project.layout.ensure_dirs()
+    project.layout.dirty_dir.chmod(0o000)
+    try:
+        result = _run(project, spawner, clock)
+    finally:
+        project.layout.dirty_dir.chmod(0o700)
+
+    assert (result.outcome, result.reason_code) == ("failed", "state_write_failed")
+    assert result.launch is None and spawner.calls == []
+```
+
+建立 `tests/runtime/test_coordinator_unavailable.py`：
+
+```python
+"""An index that cannot be used: manual `index` (C20, branch A) and the fatal-index accounting
+of C22 (branch B). The point of every test here is what does NOT happen: no claim, no core,
+no heartbeat, no worker."""
+from dataclasses import replace
+from datetime import timedelta
+
+import pytest
+import yaml
+
+from agent_context.runtime import coordinator
+from agent_context.runtime.coordinator import RunRequest, run_writer
+from agent_context.runtime.observe import observe
+from agent_context.runtime.pending import create_request
+from agent_context.runtime.status import StatusFile, TrackState, read_status, write_status
+from agent_context.store import schema, sync
+
+
+def _run(project, spawner, clock, kind="worker", **kwargs):
+    return run_writer(project.load(), RunRequest(kind, **kwargs), spawner=spawner, clock=clock)
+
+
+@pytest.fixture
+def untouchable(monkeypatch):
+    """Everything a fatal or non-ok index must never reach."""
+    calls: list[str] = []
+
+    def trap(name):
+        def forbidden(*args, **kwargs):
+            calls.append(name)
+            raise AssertionError(f"{name} must not be called")
+
+        return forbidden
+
+    for name in ("claim", "merge_claimed", "decide", "apply_dispositions", "rebuild_locked", "reconcile_locked", "index_marker_paths_locked"):
+        monkeypatch.setattr(coordinator, name, trap(name))
+    monkeypatch.setattr(coordinator._Heartbeat, "start", trap("heartbeat"))
+    return calls
+
+
+def _db(project, make_db, state):
+    project.write_doc("a.md")
+    project.layout.ensure_dirs()
+    if state == "ok":
+        assert sync.rebuild(project.load()).outcome == "succeeded"
+    elif state == "older":
+        make_db(project.db_path, schema_version=0)
+    elif state == "newer":
+        make_db(project.db_path, schema_version=schema.SCHEMA_VERSION + 1)
+    elif state == "unrecognized":
+        project.db_path.parent.mkdir(parents=True, exist_ok=True)
+        project.db_path.write_bytes(b"this is not an sqlite database\n" * 16)
+
+
+def _requests(project):
+    return [yaml.safe_load(path.read_text(encoding="utf-8")) for path in sorted(project.layout.requests_pending_dir.iterdir())]
+
+
+def _dirty(project):
+    return sorted(path.name for path in project.layout.dirty_dir.iterdir())
+
+
+def _set_status(project, **fields):
+    write_status(project.layout, replace(StatusFile.initial(), **fields))
+
+
+def _failure(clock, count, seconds):
+    return TrackState("failed", count, clock.now() + timedelta(seconds=seconds), "transaction_failed", "boom", ())
+
+
+FATAL = [("newer", "schema_newer"), ("unrecognized", "schema_mismatch")]
+
+
+# --- C20: manual index on an index that is not ok ------------------------------------------------
+
+def test_manual_index_without_an_index_keeps_the_marker_asks_for_a_first_build_and_wakes_a_worker(
+    project, spawner, clock, put_marker, untouchable,
+):
+    project.write_doc("a.md")
+    project.layout.ensure_dirs()
+    put_marker(project.layout, project.canonical("a.md"))
+
+    result = _run(project, spawner, clock, "manual_index")
+
+    assert (result.outcome, result.reason_code) == ("deferred", "no_index")
+    assert result.launch == "spawned" and len(spawner.calls) == 1
+    assert _requests(project) == [
+        {"operation": "reconcile", "scope": "all", "sources": [], "reasons": ["no_index"], "created_at": clock.now().isoformat()},
+    ]
+    assert len(_dirty(project)) == 1
+    assert not project.layout.status.exists()
+    assert untouchable == []
+
+
+def test_manual_index_on_an_older_index_asks_for_the_upgrade(project, spawner, clock, put_marker, make_db, untouchable):
+    _db(project, make_db, "older")
+    put_marker(project.layout, project.canonical("a.md"))
+
+    result = _run(project, spawner, clock, "manual_index")
+
+    assert (result.outcome, result.reason_code) == ("deferred", "schema_mismatch")
+    assert result.launch == "spawned"
+    [request] = _requests(project)
+    assert (request["operation"], request["scope"], request["reasons"]) == ("rebuild", "all", ["schema_mismatch"])
+    assert len(_dirty(project)) == 1 and not project.layout.status.exists()
+
+
+@pytest.mark.parametrize("existing", [("reconcile", "all"), ("rebuild", "all")])
+def test_manual_index_does_not_duplicate_a_request_that_already_covers_the_need(project, spawner, clock, put_marker, untouchable, existing):
+    project.layout.ensure_dirs()
+    project.write_doc("a.md")
+    create_request(project.layout, operation=existing[0], scope=existing[1], sources=(), reasons=("session_start",), clock=clock)
+    put_marker(project.layout, project.canonical("a.md"))
+
+    _run(project, spawner, clock, "manual_index")
+
+    assert len(_requests(project)) == 1
+
+
+def test_manual_index_adds_a_reconcile_request_when_only_a_source_scoped_one_exists(project, spawner, clock, put_marker, untouchable):
+    project.layout.ensure_dirs()
+    project.write_doc("a.md")
+    create_request(project.layout, operation="reconcile", scope="sources", sources=("x",), reasons=("manual",), clock=clock)
+    put_marker(project.layout, project.canonical("a.md"))
+
+    _run(project, spawner, clock, "manual_index")
+
+    assert len(_requests(project)) == 2
+
+
+def test_manual_index_on_a_missing_index_inside_the_full_sync_backoff_does_not_wake(project, spawner, clock, put_marker, untouchable):
+    project.layout.ensure_dirs()
+    project.write_doc("a.md")
+    put_marker(project.layout, project.canonical("a.md"))
+    _set_status(project, full_sync=_failure(clock, 1, 30))
+
+    result = _run(project, spawner, clock, "manual_index")
+
+    assert result.reason_code == "no_index" and result.launch is None and spawner.calls == []
+
+
+@pytest.mark.parametrize(("state", "reason"), FATAL)
+def test_manual_index_on_a_fatal_index_only_leaves_the_marker(project, spawner, clock, put_marker, make_db, untouchable, state, reason):
+    _db(project, make_db, state)
+    put_marker(project.layout, project.canonical("a.md"))
+    before = project.db_path.read_bytes()
+
+    result = _run(project, spawner, clock, "manual_index")
+
+    assert (result.outcome, result.reason_code) == ("deferred", reason)
+    assert result.launch is None and spawner.calls == []
+    assert _requests(project) == [] and len(_dirty(project)) == 1
+    assert not project.layout.status.exists()
+    assert project.db_path.read_bytes() == before
+    assert str(project.db_path) in result.message
+
+
+# --- C22: fatal index accounting ---------------------------------------------------------------
+
+@pytest.mark.parametrize(("state", "reason"), FATAL)
+def test_c22_1_manual_rebuild_on_a_fatal_index_that_is_due_is_charged_once(project, spawner, clock, put_marker, make_db, untouchable, state, reason):
+    _db(project, make_db, state)
+    put_marker(project.layout, project.canonical("a.md"))
+    before = project.db_path.read_bytes()
+
+    result = _run(project, spawner, clock, "manual_rebuild")
+
+    assert (result.outcome, result.reason_code) == ("deferred", reason)
+    assert result.launch is None and spawner.calls == [] and untouchable == []
+    status = read_status(project.layout)
+    assert (status.state, status.status_generation) == ("idle", 2)
+    assert (status.full_sync.last_result, status.full_sync.consecutive_failures, status.full_sync.last_reason_code) == ("failed", 1, reason)
+    assert status.full_sync.next_retry_after == clock.now() + timedelta(seconds=30)
+    assert result.next_retry_after == status.full_sync.next_retry_after
+    assert status.incremental == TrackState.initial()
+    assert len(_requests(project)) == 1 and len(_dirty(project)) == 1
+    assert list(project.layout.processing_dir.iterdir()) == []
+    assert project.db_path.read_bytes() == before
+    assert observe(project.load(), project.layout, clock=clock).state == "unavailable"
+
+
+def test_c22_2_manual_reconcile_on_a_fatal_index_inside_the_backoff_changes_nothing(project, spawner, clock, make_db, untouchable):
+    _db(project, make_db, "newer")
+    _set_status(project, full_sync=_failure(clock, 2, 60), status_generation=5)
+    before = project.layout.status.read_bytes()
+
+    result = _run(project, spawner, clock, "manual_reconcile")
+
+    assert (result.outcome, result.reason_code) == ("deferred", "backoff")
+    assert project.layout.status.read_bytes() == before
+    assert result.next_retry_after == clock.now() + timedelta(seconds=60)
+    assert len(_requests(project)) == 1 and spawner.calls == [] and untouchable == []
+
+
+def test_c22_3_ignore_backoff_charges_a_fatal_index_even_inside_the_backoff(project, spawner, clock, make_db, untouchable):
+    _db(project, make_db, "unrecognized")
+    _set_status(project, full_sync=_failure(clock, 2, 60))
+
+    result = _run(project, spawner, clock, "manual_rebuild", ignore_backoff=True)
+
+    assert (result.outcome, result.reason_code) == ("deferred", "schema_mismatch")
+    status = read_status(project.layout)
+    assert status.full_sync.consecutive_failures == 3
+    assert status.full_sync.next_retry_after == clock.now() + timedelta(seconds=120)
+    assert untouchable == []
+
+
+@pytest.mark.parametrize(("state", "reason"), FATAL)
+def test_c22_4_a_worker_that_finds_the_index_fatal_charges_a_due_pending_request(project, spawner, clock, make_db, untouchable, state, reason):
+    _db(project, make_db, "ok")
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("session_start",), clock=clock)
+    project.db_path.unlink()
+    _db(project, make_db, state)
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code) == ("deferred", reason)
+    status = read_status(project.layout)
+    assert status.full_sync.consecutive_failures == 1 and status.full_sync.last_reason_code == reason
+    assert len(_requests(project)) == 1
+    assert result.launch is None and spawner.calls == [] and untouchable == []
+
+
+def test_a_worker_on_a_fatal_index_with_the_request_inside_the_backoff_is_not_charged_again(project, spawner, clock, make_db, untouchable):
+    _db(project, make_db, "newer")
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("session_start",), clock=clock)
+    _set_status(project, full_sync=_failure(clock, 1, 30))
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code) == ("deferred", "backoff")
+    assert read_status(project.layout).full_sync.consecutive_failures == 1
+    assert untouchable == []
+
+
+@pytest.mark.parametrize(("state", "reason"), FATAL)
+def test_an_in_flight_worker_that_finds_only_ordinary_markers_does_not_charge_or_write_status(
+    project, spawner, clock, put_marker, make_db, untouchable, state, reason,
+):
+    _db(project, make_db, state)
+    put_marker(project.layout, project.canonical("a.md"))
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code) == ("deferred", reason)
+    assert not project.layout.status.exists()
+    assert len(_dirty(project)) == 1 and list(project.layout.processing_dir.iterdir()) == []
+    assert result.launch is None and spawner.calls == [] and untouchable == []
+
+
+def test_a_damaged_marker_is_not_a_full_sync_request_so_a_fatal_index_charges_nothing(project, spawner, clock, make_db, untouchable):
+    _db(project, make_db, "newer")
+    (project.layout.dirty_dir / ("a" * 64 + ".json")).write_text("{not a marker", encoding="utf-8")
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code) == ("succeeded", None)
+    assert not project.layout.status.exists()
+    assert untouchable == []
+
+
+def test_a_worker_on_a_fatal_index_with_nothing_pending_simply_succeeds(project, spawner, clock, make_db, untouchable):
+    _db(project, make_db, "newer")
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code) == ("succeeded", None)
+    assert not project.layout.status.exists() and untouchable == []
+
+
+def test_the_fatal_message_names_the_file_and_the_manual_way_out(project, spawner, clock, make_db, untouchable):
+    _db(project, make_db, "unrecognized")
+    create_request(project.layout, operation="rebuild", scope="all", sources=(), reasons=("manual",), clock=clock)
+
+    result = _run(project, spawner, clock, "manual_rebuild")
+
+    assert str(project.db_path) in result.message
+    assert "remove" in result.message and "rebuild" in result.message
+```
+
+建立 `tests/runtime/test_heartbeat.py`：
+
+```python
+"""The heartbeat thread (C3): it covers both stages, never moves status_generation, and is
+stopped and joined before the final idle status is written."""
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+
+from agent_context.runtime import coordinator
+from agent_context.runtime.coordinator import RunRequest, run_writer
+from agent_context.runtime.pending import create_request, new_marker, write_marker
+from agent_context.runtime.status import read_status
+from agent_context.store import sync
+
+
+class TickingClock:
+    """Every reading is one second later than the previous one, from any thread."""
+
+    def __init__(self) -> None:
+        self._now = datetime(2026, 10, 8, tzinfo=timezone.utc)
+        self._mutex = threading.Lock()
+
+    def now(self) -> datetime:
+        with self._mutex:
+            self._now += timedelta(seconds=1)
+            return self._now
+
+
+def _prepare(project, clock):
+    project.write_doc("a.md")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("x",), clock=clock)
+    write_marker(project.layout, new_marker(project.canonical("a.md"), reason="x", tool=None, clock=clock))
+
+
+def _wait_for_a_new_heartbeat(layout, *, timeout=60.0):
+    first = read_status(layout)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        current = read_status(layout)
+        if current.heartbeat_at > first.heartbeat_at:
+            return first, current
+        time.sleep(0.005)
+    raise AssertionError("the heartbeat never advanced")
+
+
+def test_the_heartbeat_advances_during_both_stages_and_the_generation_moves_only_twice(project, spawner, monkeypatch, run_result):
+    clock = TickingClock()
+    _prepare(project, clock)
+    monkeypatch.setattr(coordinator, "HEARTBEAT_INTERVAL_SECONDS", 0.01)
+    observed = {}
+
+    def slow_reconcile(config, lease, *, sources=None):
+        observed["full"] = _wait_for_a_new_heartbeat(project.layout)
+        return run_result("succeeded")
+
+    def slow_markers(config, lease, paths):
+        observed["marker"] = _wait_for_a_new_heartbeat(project.layout)
+        return sync.MarkerPathsResult(run_result("succeeded"), frozenset(paths), frozenset(), {})
+
+    monkeypatch.setattr(coordinator, "reconcile_locked", slow_reconcile)
+    monkeypatch.setattr(coordinator, "index_marker_paths_locked", slow_markers)
+
+    result = run_writer(project.load(), RunRequest("worker"), spawner=spawner, clock=clock)
+
+    assert result.outcome == "succeeded"
+    for stage in ("full", "marker"):
+        before, after = observed[stage]
+        assert before.state == after.state == "running"
+        assert after.heartbeat_at > before.heartbeat_at
+        assert before.status_generation == after.status_generation == 1
+    final = read_status(project.layout)
+    assert (final.state, final.status_generation, final.heartbeat_at) == ("idle", 2, None)
+    assert not [thread for thread in threading.enumerate() if thread.name == coordinator.HEARTBEAT_THREAD_NAME]
+
+
+def test_a_heartbeat_that_is_about_to_write_cannot_overwrite_the_final_idle_status(project, spawner, clock, monkeypatch, run_result):
+    _prepare(project, clock)
+    monkeypatch.setattr(coordinator, "HEARTBEAT_INTERVAL_SECONDS", 0.005)
+    about_to_write = threading.Event()
+    release = threading.Event()
+    heartbeat_done = threading.Event()
+    events: list[str] = []
+    real_write = coordinator._StatusWriter.write
+
+    def write(self, status):
+        if threading.current_thread().name == coordinator.HEARTBEAT_THREAD_NAME:
+            events.append("heartbeat-begins")
+            about_to_write.set()
+            # Only a safety net so a broken implementation cannot hang the suite. A correct
+            # coordinator is blocked in join() until this write has finished; a broken one
+            # writes idle first and is overwritten here.
+            release.wait(timeout=1.0)
+            real_write(self, status)
+            events.append("heartbeat-ends")
+            heartbeat_done.set()
+        else:
+            if status.state == "idle":
+                events.append("final-write")
+            real_write(self, status)
+
+    def reconcile_once_the_heartbeat_is_about_to_write(config, lease, *, sources=None):
+        assert about_to_write.wait(timeout=60)
+        return run_result("succeeded")
+
+    monkeypatch.setattr(coordinator._StatusWriter, "write", write)
+    monkeypatch.setattr(coordinator, "reconcile_locked", reconcile_once_the_heartbeat_is_about_to_write)
+
+    run_writer(project.load(), RunRequest("worker"), spawner=spawner, clock=clock)
+    assert heartbeat_done.wait(timeout=30)
+
+    assert events.index("heartbeat-ends") < events.index("final-write")
+    assert read_status(project.layout).state == "idle"
+
+
+def test_a_failing_heartbeat_write_is_logged_and_does_not_fail_the_run(project, spawner, clock, monkeypatch, run_result):
+    _prepare(project, clock)
+    monkeypatch.setattr(coordinator, "HEARTBEAT_INTERVAL_SECONDS", 0.005)
+    failed = threading.Event()
+    real_write = coordinator.write_status
+
+    def write(layout, status):
+        if threading.current_thread().name == coordinator.HEARTBEAT_THREAD_NAME:
+            failed.set()
+            raise OSError("disk full")
+        real_write(layout, status)
+
+    def reconcile(config, lease, *, sources=None):
+        assert failed.wait(timeout=60)
+        return run_result("succeeded")
+
+    monkeypatch.setattr(coordinator, "write_status", write)
+    monkeypatch.setattr(coordinator, "reconcile_locked", reconcile)
+
+    result = run_writer(project.load(), RunRequest("worker"), spawner=spawner, clock=clock)
+
+    assert result.outcome == "succeeded"
+    assert "heartbeat write failed" in (project.layout.logs_dir / "worker.log").read_text(encoding="utf-8")
+    assert read_status(project.layout).state == "idle"
+```
+
+- [ ] **Step 2：執行並確認失敗**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest tests/runtime -q -W error
+```
+
+實際輸出（節錄）：
+
+```text
+=========================== short test summary info ============================
+ERROR tests/runtime/test_coordinator.py
+ERROR tests/runtime/test_coordinator_damaged.py
+ERROR tests/runtime/test_coordinator_matrix.py
+ERROR tests/runtime/test_coordinator_state_failures.py
+ERROR tests/runtime/test_coordinator_unavailable.py
+ERROR tests/runtime/test_heartbeat.py
+ERROR tests/runtime/test_status_read.py
+ERROR tests/runtime/test_trigger.py
+ERROR tests/runtime/test_worklog.py
+!!!!!!!!!!!!!!!!!!! Interrupted: 9 errors during collection !!!!!!!!!!!!!!!!!!!!
+9 errors
+```
+
+- [ ] **Step 3：實作**
+
+先是既有模組的加法（`StatusUnreadableError`／`read_status_lenient`、`try_launch(log=)`、`pending_request_covers`）：
+
+```diff
+diff --git a/src/agent_context/runtime/pending.py b/src/agent_context/runtime/pending.py
+--- a/src/agent_context/runtime/pending.py
++++ b/src/agent_context/runtime/pending.py
+@@ -391,6 +391,26 @@ def apply_dispositions(layout: StateLayout, dispositions: Mapping[Path, Disposit
+                 os.rename(path, layout.requests_pending_dir / f"{match['request_id']}.yaml")
+ 
+ 
++def pending_request_covers(layout: StateLayout, operation: RequestOperation) -> bool:
++    """True if requests/pending/ already holds a request that makes a new `operation`/all
++    request redundant: a `scope: all` request of that operation, or any rebuild (a rebuild
++    covers a reconcile). A damaged request counts as a rebuild: that is what the writer will
++    turn it into (C8). Read-only; requests held in processing/ by a running writer do not count."""
++    for entry in list_entries(layout.requests_pending_dir):
++        match = _REQUEST_FILE.fullmatch(entry.name)
++        if match is None or not entry.is_file():
++            continue
++        raw = _read_or_gone(entry)
++        if raw is None:
++            continue
++        request = _parse_request(raw, match["id"])
++        if request is None or request.operation == "rebuild":
++            return True
++        if request.scope == "all" and request.operation == operation:
++            return True
++    return False
++
++
+ def _is_processing_candidate(entry: Path) -> bool:
+     # Valid protocol names never start with a dot, so ".DS_Store" and ".tmp-*" are somebody
+     # else's files, not corrupt protocol files.
+diff --git a/src/agent_context/runtime/status.py b/src/agent_context/runtime/status.py
+--- a/src/agent_context/runtime/status.py
++++ b/src/agent_context/runtime/status.py
+@@ -74,6 +74,12 @@ class StatusCorruptError(ValueError):
+     """status.json exists but cannot be trusted (spec 6.7: observed as failed/status_corrupt)."""
+ 
+ 
++class StatusUnreadableError(StatusCorruptError):
++    """status.json could not be read at all (EACCES, EIO, ...): its content is unknown, not
++    known to be damaged. A writer must not replace it with the initial state, which would
++    forget every backoff; only a file that was read and failed to parse is rebuilt."""
++
++
+ def backoff_delay(consecutive_failures: int) -> timedelta:
+     if consecutive_failures <= 0:
+         return timedelta(0)
+@@ -202,7 +208,7 @@ def read_status(layout: StateLayout) -> StatusFile | None:
+     except FileNotFoundError:
+         return None
+     except OSError as exc:
+-        raise StatusCorruptError(f"cannot read {layout.status}: {exc}") from exc
++        raise StatusUnreadableError(f"cannot read {layout.status}: {exc}") from exc
+     try:
+         return _status_from_dict(json.loads(raw))
+     except (ValueError, KeyError, RecursionError) as exc:
+@@ -211,3 +217,13 @@ def read_status(layout: StateLayout) -> StatusFile | None:
+ 
+ def write_status(layout: StateLayout, status: StatusFile) -> None:
+     atomic_write_json(layout.status, _status_to_dict(status))
++
++
++def read_status_lenient(layout: StateLayout) -> StatusFile | None:
++    """For callers that only decide whether to wake a worker (launchers, the re-check after a
++    run): an absent, damaged or unreadable status.json all mean "no usable backoff", so both
++    tracks count as due (spec 6.3)."""
++    try:
++        return read_status(layout)
++    except StatusCorruptError:
++        return None
+diff --git a/src/agent_context/runtime/wake.py b/src/agent_context/runtime/wake.py
+--- a/src/agent_context/runtime/wake.py
++++ b/src/agent_context/runtime/wake.py
+@@ -14,7 +14,7 @@ import json
+ import os
+ import secrets
+ import time
+-from collections.abc import Iterator
++from collections.abc import Callable, Iterator
+ from contextlib import contextmanager
+ from dataclasses import dataclass
+ from datetime import datetime, timedelta
+@@ -87,7 +87,11 @@ def _is_live(token: WakeToken, now: datetime, stale_seconds: int) -> bool:
+     return abs(now - token.created_at) <= timedelta(seconds=stale_seconds)
+ 
+ 
+-def try_launch(layout: StateLayout, wake: WakeSettings, spawner: Spawner, *, clock: Clock) -> LaunchOutcome:
++def try_launch(
++    layout: StateLayout, wake: WakeSettings, spawner: Spawner, *, clock: Clock, log: Callable[[str], None] | None = None,
++) -> LaunchOutcome:
++    """`log`, when given, receives one line for a failed spawn and one for a failed token
++    cleanup; neither changes the returned outcome."""
+     now = clock.now()
+     try:
+         with _guard(layout, wait_seconds=wake.guard_wait_ms / 1000):
+@@ -104,13 +108,16 @@ def try_launch(layout: StateLayout, wake: WakeSettings, spawner: Spawner, *, clo
+     # Outside the guard on purpose: starting a process must never hold up other launchers.
+     try:
+         spawner(token.token_id)
+-    except Exception:
++    except Exception as exc:
++        if log is not None:
++            log(f"spawning the worker for token {token.token_id} failed: {exc!r}")
+         # A failing cleanup must not replace the outcome: the spawner failed, and the
+         # leftover token (if any) expires on its own after stale_seconds.
+         try:
+             _release_launcher_token(layout, token.token_id, wait_seconds=wake.guard_wait_ms / 1000)
+-        except OSError:
+-            pass
++        except OSError as cleanup_exc:
++            if log is not None:
++                log(f"removing token {token.token_id} after the failed spawn failed: {cleanup_exc!r}")
+         return "spawn_failed"
+     return "spawned"
+ 
+```
+
+建立 `src/agent_context/runtime/worklog.py`：
+
+```python
+"""The one capped log shared by the launcher, the coordinator and the detached worker
+(spec 6.9). Writing a log line must never be the reason a hook or a worker fails, so
+log_event swallows every error."""
+from __future__ import annotations
+
+import os
+
+from agent_context.runtime.statefiles import Clock, StateLayout, format_utc
+
+LOG_NAME = "worker.log"
+LOG_BACKUP_NAME = "worker.log.1"
+LOG_MAX_BYTES = 1_048_576
+
+
+def _rotate_if_needed(layout: StateLayout) -> None:
+    current = layout.logs_dir / LOG_NAME
+    try:
+        if current.stat().st_size > LOG_MAX_BYTES:
+            os.replace(current, layout.logs_dir / LOG_BACKUP_NAME)
+    except FileNotFoundError:
+        pass
+
+
+def open_capped_log(layout: StateLayout) -> int:
+    """A descriptor for appending to worker.log. A log above the cap is first moved to
+    worker.log.1 (replacing the previous backup), so at most two files of about the cap exist."""
+    layout.logs_dir.mkdir(parents=True, exist_ok=True)
+    _rotate_if_needed(layout)
+    return os.open(layout.logs_dir / LOG_NAME, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+
+
+def log_event(layout: StateLayout, clock: Clock, message: str) -> None:
+    try:
+        line = f"{format_utc(clock.now())} pid={os.getpid()} {message.replace(chr(10), ' ')}\n"
+        fd = open_capped_log(layout)
+        try:
+            os.write(fd, line.encode("utf-8", errors="backslashreplace"))
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+```
+
+建立 `src/agent_context/runtime/trigger.py`：
+
+```python
+"""The wake decision shared by every automatic trigger (C21): launchers, the re-check after a
+writer releases its lock, UserPromptSubmit and a timed-out worker's hand-over all ask the
+same question -- is there pending work whose track is past its backoff, on a usable index? --
+and then run the wake-token protocol. It only reads and creates the token (spec 6.4), so a
+hook can import it without loading the sync core."""
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+from agent_context.runtime.observe import DbState, classify_db, due_tracks
+from agent_context.runtime.pending import create_request, pending_request_covers, pending_summary
+from agent_context.runtime.statefiles import Clock, StateLayout
+from agent_context.runtime.status import read_status_lenient
+from agent_context.runtime.wake import LaunchOutcome, Spawner, try_launch
+
+if TYPE_CHECKING:
+    from agent_context.config.models import AppConfig
+
+
+def wake_if_due(
+    config: AppConfig, layout: StateLayout, spawner: Spawner, *, clock: Clock, log: Callable[[str], None] | None = None,
+) -> LaunchOutcome | None:
+    """None when nothing is due. An unreadable state directory is reported to `log` and also
+    means "nothing to do now": the next trigger looks again."""
+    try:
+        summary = pending_summary(layout)
+        due = due_tracks(summary, read_status_lenient(layout), classify_db(config.local.db_path), now=clock.now())
+    except OSError as exc:
+        if log is not None:
+            log(f"cannot inspect pending work: {exc!r}")
+        return None
+    if not due:
+        return None
+    return try_launch(layout, config.local.wake, spawner, clock=clock, log=log)
+
+
+def ensure_full_sync_request(layout: StateLayout, db_state: DbState, clock: Clock) -> None:
+    """The request a missing or older index is owed (C5): a first build for `missing`, an
+    upgrade rebuild for `older`. Nothing for any other state, and nothing new when a pending
+    request already covers it (a duplicate would be merged harmlessly, but a burst of hooks
+    during a backoff should not pile up files)."""
+    if db_state == "missing":
+        operation, reason = "reconcile", "no_index"
+    elif db_state == "older":
+        operation, reason = "rebuild", "schema_mismatch"
+    else:
+        return
+    if not pending_request_covers(layout, operation):
+        create_request(layout, operation=operation, scope="all", sources=(), reasons=(reason,), clock=clock)
+```
+
+建立 `src/agent_context/runtime/coordinator.py`：
+
+```python
+"""The one writer: takes the writer lease, recovers, claims, runs the sync core, records the
+two tracks and releases (spec 5.5, 6.3, 6.4, 6.6-6.8). Every other entry point -- the manual
+CLI commands and the detached worker -- is a thin caller of run_writer().
+
+One run is: (manual commands) publish own request -> lock -> release own wake token ->
+recover leftovers -> read status, classify the DB, census pending work -> one of three
+exclusive branches (A manual index on an unusable DB, B fatal DB accounting, C the normal
+run) -> unlock -> re-check and maybe wake a worker.
+"""
+from __future__ import annotations
+
+import math
+import threading
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+from datetime import datetime
+from pathlib import Path
+from typing import Literal
+
+from agent_context.config.models import AppConfig
+from agent_context.runtime.observe import DbState, classify_db, is_fatal
+from agent_context.runtime.pending import (
+    Disposition,
+    FullSyncVerdict,
+    MergedRequest,
+    PendingSummary,
+    UnknownProcessing,
+    apply_dispositions,
+    claim,
+    create_request,
+    decide,
+    merge_claimed,
+    new_run_id,
+    pending_summary,
+    recover_orphans,
+    synthesize_full_sync,
+)
+from agent_context.runtime.statefiles import SYSTEM_CLOCK, Clock, StateLayout
+from agent_context.runtime.status import (
+    HEARTBEAT_INTERVAL_SECONDS,
+    StatusCorruptError,
+    StatusFile,
+    StatusUnreadableError,
+    TrackOutcome,
+    is_due,
+    read_status,
+    read_status_lenient,
+    record_track_outcome,
+    write_status,
+)
+from agent_context.runtime.trigger import ensure_full_sync_request, wake_if_due
+from agent_context.runtime.wake import LaunchOutcome, Spawner, release_own_token
+from agent_context.runtime.worklog import log_event
+from agent_context.store.lock import WriterLease, WriterLock, WriterLockBusy
+from agent_context.store.sync import (
+    ReasonCode,
+    RunOutcome,
+    RunResult,
+    index_marker_paths_locked,
+    rebuild_locked,
+    reconcile_locked,
+)
+
+RunKind = Literal["worker", "manual_reconcile", "manual_rebuild", "manual_index"]
+CoordinatorReason = ReasonCode | Literal["backoff", "state_write_failed"]
+StageState = Literal["ran", "skipped_backoff", "skipped_unavailable", "not_needed"]
+Log = Callable[[str], None]
+
+HEARTBEAT_THREAD_NAME = "agent-context-heartbeat"
+_KINDS = ("worker", "manual_reconcile", "manual_rebuild", "manual_index")
+_FINISHED = ("succeeded", "completed_with_errors")
+_UNAVAILABLE_REASON: dict[str, ReasonCode] = {
+    "missing": "no_index", "older": "schema_mismatch", "unrecognized": "schema_mismatch", "newer": "schema_newer",
+}
+
+
+@dataclass(frozen=True)
+class RunRequest:
+    kind: RunKind
+    sources: tuple[str, ...] | None = None
+    ignore_backoff: bool = False
+    wait_seconds: float = 0.0
+    token_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind not in _KINDS:
+            raise ValueError(f"unknown run kind {self.kind!r}")
+        if self.ignore_backoff and self.kind not in ("manual_reconcile", "manual_rebuild"):
+            raise ValueError("ignore_backoff is only valid for manual reconcile / rebuild")
+        if self.sources is not None and (self.kind != "manual_reconcile" or not self.sources):
+            raise ValueError("sources must be a non-empty tuple and only valid for manual reconcile")
+        if self.token_id is not None and self.kind != "worker":
+            raise ValueError("token_id belongs to a detached worker")
+        if not math.isfinite(self.wait_seconds) or self.wait_seconds < 0:
+            raise ValueError(f"wait_seconds must be a finite number >= 0, got {self.wait_seconds!r}")
+
+
+@dataclass(frozen=True)
+class CoordinatorResult:
+    outcome: RunOutcome
+    reason_code: CoordinatorReason | None
+    full_sync: RunResult | None
+    incremental: RunResult | None
+    next_retry_after: datetime | None
+    launch: LaunchOutcome | None
+    status_write_failed: Literal["initial", "final"] | None
+    disposition_failed: bool
+    message: str | None = None
+
+
+@dataclass(frozen=True)
+class Eligibility:
+    full_sync: bool
+    incremental: bool
+
+
+@dataclass(frozen=True)
+class ClaimArgs:
+    claim_requests: bool
+    full_scope: bool
+    sources: frozenset[str] | None
+    allow_rebuild: bool
+    claim_markers: bool
+
+
+@dataclass(frozen=True)
+class Stage:
+    state: StageState
+    result: RunResult | None = None
+    reason: CoordinatorReason | None = None
+
+
+_NOT_NEEDED = Stage("not_needed")
+_SKIPPED_BACKOFF = Stage("skipped_backoff")
+
+
+def unavailable_reason(db_state: DbState) -> ReasonCode:
+    return _UNAVAILABLE_REASON[db_state]
+
+
+def eligibility(
+    kind: RunKind, db_state: DbState, status: StatusFile, summary: PendingSummary, *,
+    sources: tuple[str, ...] | None, ignore_backoff: bool, now: datetime,
+) -> tuple[Eligibility, ClaimArgs]:
+    """The C21 claim matrix. Fatal DBs never get here (branch B); manual_index on a DB that
+    is not ok is branch A. `incremental` already includes "the marker phase can only follow a
+    full sync when there is no usable index"."""
+    if is_fatal(db_state):
+        raise ValueError("a fatal DB has no claim eligibility")
+    nothing = (Eligibility(False, False), ClaimArgs(False, False, None, False, False))
+    ready = db_state == "ok"
+    full_due = ignore_backoff or is_due(status.full_sync, now)
+    incremental_due = ignore_backoff or is_due(status.incremental, now)
+
+    if kind == "manual_index":
+        if not ready:
+            return nothing
+        return Eligibility(False, incremental_due), ClaimArgs(False, False, None, False, incremental_due)
+
+    if kind == "worker":
+        has_work = summary.full_sync_work > 0 or (not ready and summary.incremental_work > 0)
+        full = full_due and has_work
+    elif kind == "manual_rebuild":
+        full = full_due
+    elif sources is not None:
+        if not ready:
+            return nothing
+        return (
+            Eligibility(full_due, incremental_due),
+            ClaimArgs(full_due, False, frozenset(sources), False, full_due or incremental_due),
+        )
+    else:
+        full = full_due
+    incremental = incremental_due and (ready or full)
+    allow_rebuild = kind != "manual_reconcile" or not ready
+    return Eligibility(full, incremental), ClaimArgs(full, True, None, allow_rebuild, full or incremental)
+
+
+def to_track_outcome(result: RunResult, *, merged: MergedRequest | None) -> TrackOutcome:
+    """The only place a RunResult becomes the runtime's snapshot. A `deferred` from inside the
+    lease (C6) is a failure of the track that put work back. `full_scope` comes from the work
+    actually merged (scope == all), never from what the run was allowed to claim."""
+    outcome = "failed" if result.outcome == "deferred" else result.outcome
+    full_scope = merged is not None and merged.scope == "all"
+    return TrackOutcome(outcome, result.reason_code, result.message, result.failed_sources, full_scope)
+
+
+def combine(kind: RunKind, full: Stage, marker: Stage) -> tuple[RunOutcome, CoordinatorReason | None]:
+    """C16: the first matching row of the outcome table."""
+    stages = (full, marker)
+    ran = [stage for stage in stages if stage.state == "ran"]
+    for wanted in ("failed", "partial"):
+        for stage in ran:
+            if stage.result.outcome == wanted:
+                return wanted, stage.result.reason_code
+    for stage in ran:
+        if stage.result.outcome == "deferred":
+            return "deferred", stage.result.reason_code
+    main = {"manual_reconcile": full, "manual_rebuild": full, "manual_index": marker}.get(kind)
+    if main is not None and main.state == "skipped_unavailable":
+        return "deferred", main.reason
+    if main is not None and main.state == "skipped_backoff":
+        return "deferred", "backoff"
+    for wanted in ("completed_with_errors", "succeeded"):
+        if any(stage.result.outcome == wanted for stage in ran):
+            return wanted, None
+    for stage in stages:
+        if stage.state == "skipped_unavailable":
+            return "deferred", stage.reason
+    if any(stage.state == "skipped_backoff" for stage in stages):
+        return "deferred", "backoff"
+    return "succeeded", None
+
+
+@dataclass(frozen=True)
+class _Locked:
+    result: CoordinatorResult
+    recheck: bool
+
+
+class _StatusWriter:
+    """Every status write of this process goes through one mutex (C3), so the heartbeat
+    thread and the coordinator can never interleave inside write_status()."""
+
+    def __init__(self, layout: StateLayout) -> None:
+        self._layout = layout
+        self._mutex = threading.Lock()
+
+    def write(self, status: StatusFile) -> None:
+        with self._mutex:
+            write_status(self._layout, status)
+
+
+class _Heartbeat:
+    def __init__(self, writer: _StatusWriter, running: StatusFile, clock: Clock, log: Log) -> None:
+        self._writer = writer
+        self._running = running
+        self._clock = clock
+        self._log = log
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name=HEARTBEAT_THREAD_NAME, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Set, then join: once this returns no heartbeat write is running or can start, so
+        the final idle status can never be overwritten by a late one."""
+        self._stop.set()
+        self._thread.join()
+
+    def _loop(self) -> None:
+        while not self._stop.wait(HEARTBEAT_INTERVAL_SECONDS):
+            try:
+                self._writer.write(replace(self._running, heartbeat_at=self._clock.now()))
+            except Exception as exc:
+                self._log(f"heartbeat write failed: {exc!r}")
+
+
+def _failure(
+    reason: CoordinatorReason, *, write_failed: Literal["initial", "final"] | None = None, message: str | None = None,
+) -> CoordinatorResult:
+    return CoordinatorResult("failed", reason, None, None, None, None, write_failed, False, message)
+
+
+def _earliest_retry(status: StatusFile, now: datetime) -> datetime | None:
+    waiting = [
+        track.next_retry_after for track in (status.full_sync, status.incremental)
+        if track.next_retry_after is not None and not is_due(track, now)
+    ]
+    return min(waiting) if waiting else None
+
+
+def _fatal_message(config: AppConfig, db_state: DbState) -> str | None:
+    db_path = config.local.db_path.absolute()
+    if db_state == "newer":
+        return (
+            f"{db_path} was written by a newer agent-context and is never downgraded; upgrade this tool, or "
+            "once you have confirmed the file can go, remove it by hand and run rebuild"
+        )
+    if db_state == "unrecognized":
+        return (
+            f"cannot confirm that {db_path} is an index created by this tool (its schema version cannot be "
+            "read, or it is not in WAL journal mode); once you have confirmed that, remove the file by hand "
+            "and run rebuild"
+        )
+    return None
+
+
+def _pick_message(*stages: Stage) -> str | None:
+    for stage in stages:
+        if stage.result is not None and stage.result.message is not None:
+            return stage.result.message
+    return None
+
+
+def _create_manual_request(layout: StateLayout, request: RunRequest, clock: Clock) -> None:
+    if request.kind == "manual_rebuild":
+        create_request(layout, operation="rebuild", scope="all", sources=(), reasons=("manual",), clock=clock)
+    else:
+        sources = request.sources or ()
+        create_request(
+            layout, operation="reconcile", scope="sources" if sources else "all", sources=sources, reasons=("manual",),
+            clock=clock,
+        )
+
+
+def _release_token(layout: StateLayout, token_id: str, log: Log) -> None:
+    try:
+        release_own_token(layout, token_id)
+    except OSError as exc:
+        log(f"cannot remove wake token {token_id}: {exc!r}")
+
+
+def run_writer(
+    config: AppConfig, request: RunRequest, *, spawner: Spawner, clock: Clock = SYSTEM_CLOCK,
+) -> CoordinatorResult:
+    layout = StateLayout.for_config(config)
+
+    def log(message: str) -> None:
+        log_event(layout, clock, message)
+
+    try:
+        layout.ensure_dirs()
+        if request.kind in ("manual_reconcile", "manual_rebuild"):
+            _create_manual_request(layout, request, clock)
+    except OSError as exc:
+        log(f"cannot prepare {layout.root}: {exc!r}")
+        return _failure("state_write_failed", write_failed="initial", message=str(exc))
+
+    lock = WriterLock(layout.writer_lock, wait_seconds=request.wait_seconds)
+    try:
+        lease = lock.__enter__()
+    except WriterLockBusy:
+        if request.token_id is not None:
+            _release_token(layout, request.token_id, log)
+        status = read_status_lenient(layout) or StatusFile.initial()
+        launch = wake_if_due(config, layout, spawner, clock=clock, log=log)
+        return CoordinatorResult(
+            "deferred", "lock_busy", None, None, _earliest_retry(status, clock.now()), launch, None, False,
+            "writer lock busy",
+        )
+    except OSError as exc:
+        log(f"cannot open the writer lock: {exc!r}")
+        return _failure("state_write_failed", write_failed="initial", message=str(exc))
+    try:
+        locked = _run_locked(config, layout, lease, request, clock, log)
+    finally:
+        lock.__exit__(None, None, None)
+
+    if not locked.recheck:
+        return locked.result
+    return replace(locked.result, launch=wake_if_due(config, layout, spawner, clock=clock, log=log))
+
+
+def _run_locked(
+    config: AppConfig, layout: StateLayout, lease: WriterLease, request: RunRequest, clock: Clock, log: Log,
+) -> _Locked:
+    run_id = new_run_id(clock)
+    kind = request.kind
+    if request.token_id is not None:
+        _release_token(layout, request.token_id, log)
+    try:
+        recovery = recover_orphans(layout, current_run_id=run_id)
+        status = _load_status(layout, log)
+        db_state = classify_db(config.local.db_path)
+        summary = pending_summary(layout)
+    except (StatusUnreadableError, OSError) as exc:
+        log(f"cannot read the state directory, nothing was run: {exc!r}")
+        return _Locked(_failure("state_write_failed", write_failed="initial", message=str(exc)), recheck=False)
+    now = clock.now()
+
+    if kind == "manual_index" and db_state != "ok":
+        return _branch_a(config, layout, db_state, clock, log)
+    if is_fatal(db_state):
+        return _branch_b(config, layout, request, status, db_state, summary, clock, log)
+    return _branch_c(config, layout, lease, request, run_id, recovery.unknown, status, db_state, summary, now, clock, log)
+
+
+def _load_status(layout: StateLayout, log: Log) -> StatusFile:
+    """Only a file that was read and could not be parsed is rebuilt from the initial state.
+    A read error (StatusUnreadableError) propagates: replacing a status we merely failed to
+    read would erase every backoff."""
+    try:
+        status = read_status(layout)
+    except StatusUnreadableError:
+        raise
+    except StatusCorruptError as exc:
+        log(f"status.json is corrupt, rebuilding it from the initial state: {exc}")
+        return StatusFile.initial()
+    return status if status is not None else StatusFile.initial()
+
+
+def _branch_a(config: AppConfig, layout: StateLayout, db_state: DbState, clock: Clock, log: Log) -> _Locked:
+    """C20: manual index on an index that is not ok. Never a full sync, never a status write."""
+    reason = unavailable_reason(db_state)
+    try:
+        ensure_full_sync_request(layout, db_state, clock)
+    except OSError as exc:
+        log(f"cannot record the request for a {db_state} index: {exc!r}")
+        return _Locked(_failure("state_write_failed", write_failed="initial", message=str(exc)), recheck=False)
+    outcome, outcome_reason = combine("manual_index", _NOT_NEEDED, Stage("skipped_unavailable", reason=reason))
+    result = CoordinatorResult(
+        outcome, outcome_reason, None, None, None, None, None, False, _fatal_message(config, db_state),
+    )
+    return _Locked(result, recheck=True)
+
+
+def _branch_b(
+    config: AppConfig, layout: StateLayout, request: RunRequest, status: StatusFile, db_state: DbState,
+    summary: PendingSummary, clock: Clock, log: Log,
+) -> _Locked:
+    """C22: the DB is fatal. Nothing is claimed or run; only a pending full-sync request that is
+    past its backoff is charged, once, against full_sync."""
+    reason = unavailable_reason(db_state)
+    message = _fatal_message(config, db_state)
+    now = clock.now()
+    marker = Stage("skipped_unavailable", reason=reason) if summary.incremental_work > 0 else _NOT_NEEDED
+    final = status
+    if summary.requests == 0:
+        full = _NOT_NEEDED
+    elif not (request.ignore_backoff or is_due(status.full_sync, now)):
+        full = _SKIPPED_BACKOFF
+    else:
+        full = Stage("skipped_unavailable", reason=reason)
+        writer = _StatusWriter(layout)
+        running = replace(
+            status, run_id=new_run_id(clock), state="running", operation="unavailable", started_at=now,
+            heartbeat_at=now, status_generation=status.status_generation + 1,
+        )
+        try:
+            writer.write(running)
+        except OSError as exc:
+            log(f"cannot write the initial status: {exc!r}")
+            return _Locked(_failure("state_write_failed", write_failed="initial", message=str(exc)), recheck=False)
+        charged = record_track_outcome(
+            status.full_sync, "full_sync", TrackOutcome("failed", reason, message, (), True), now=clock.now(),
+        )
+        final = replace(
+            running, state="idle", heartbeat_at=None, full_sync=charged, status_generation=running.status_generation + 1,
+        )
+        try:
+            writer.write(final)
+        except OSError as exc:
+            log(f"cannot write the final status: {exc!r}")
+            outcome, outcome_reason = combine(request.kind, full, marker)
+            return _Locked(
+                CoordinatorResult(outcome, outcome_reason, None, None, None, None, "final", False, message), recheck=False,
+            )
+    outcome, outcome_reason = combine(request.kind, full, marker)
+    result = CoordinatorResult(
+        outcome, outcome_reason, None, None, _earliest_retry(final, clock.now()), None, None, False, message,
+    )
+    return _Locked(result, recheck=False)
+
+
+def _run_full_sync(config: AppConfig, lease: WriterLease, merged: MergedRequest, db_state: DbState) -> RunResult:
+    if db_state == "missing" or merged.operation == "rebuild":
+        return rebuild_locked(config, lease)
+    return reconcile_locked(config, lease, sources=merged.sources if merged.scope == "sources" else None)
+
+
+def _branch_c(
+    config: AppConfig, layout: StateLayout, lease: WriterLease, request: RunRequest, run_id: str,
+    unknown: tuple[UnknownProcessing, ...], status: StatusFile, db_state: DbState, summary: PendingSummary,
+    now: datetime, clock: Clock, log: Log,
+) -> _Locked:
+    kind = request.kind
+    eligible, args = eligibility(
+        kind, db_state, status, summary, sources=request.sources, ignore_backoff=request.ignore_backoff, now=now,
+    )
+    try:
+        claimed = claim(
+            layout, run_id, claim_requests=args.claim_requests, full_scope=args.full_scope, sources=args.sources,
+            allow_rebuild=args.allow_rebuild, claim_markers=args.claim_markers, unknown=unknown,
+        )
+    except OSError as exc:
+        log(f"claiming pending work failed, leftovers stay in processing/: {exc!r}")
+        return _Locked(_failure("state_write_failed", write_failed="initial", message=str(exc)), recheck=False)
+
+    synthesized = None
+    if eligible.full_sync and db_state != "ok":
+        synthesized = synthesize_full_sync("no_index" if db_state == "missing" else "schema_older")
+    # A damaged marker is owed a full-scope reconcile; a run limited to some sources cannot
+    # pay it, so it is claimed (and put back by decide()) but never folded into the work.
+    mergeable = claimed if args.full_scope else replace(
+        claimed, markers=tuple(item for item in claimed.markers if item.marker is not None),
+    )
+    merged = merge_claimed(mergeable, full_sync_eligible=eligible.full_sync, synthesized=synthesized)
+    parsable = [item for item in claimed.markers if item.marker is not None]
+    plans_markers = eligible.incremental and bool(parsable)
+
+    full_work = kind != "manual_index" and (
+        summary.full_sync_work > 0 or (db_state != "ok" and summary.incremental_work > 0)
+    )
+    marker_work = summary.incremental_work > 0
+    sources_blocked = kind == "manual_reconcile" and request.sources is not None and db_state != "ok"
+
+    if merged is None and not plans_markers:
+        full = _stage_without_run(eligible.full_sync, full_work, sources_blocked, db_state)
+        marker = _marker_stage_without_run(eligible, marker_work, db_state, full)
+        dispositions = decide(claimed, full_sync=None, completed_marker_keys=frozenset())
+        return _finish_unrun(layout, kind, status, full, marker, dispositions, clock, log)
+
+    operation = "+".join([*([merged.operation] if merged is not None else []), *(["index"] if plans_markers else [])])
+    writer = _StatusWriter(layout)
+    running = replace(
+        status, run_id=run_id, state="running", operation=operation, started_at=now, heartbeat_at=now,
+        status_generation=status.status_generation + 1,
+    )
+    try:
+        writer.write(running)
+    except OSError as exc:
+        log(f"cannot write the initial status, nothing was run: {exc!r}")
+        return _Locked(_failure("state_write_failed", write_failed="initial", message=str(exc)), recheck=False)
+
+    heartbeat = _Heartbeat(writer, running, clock, log)
+    heartbeat.start()
+    full_result: RunResult | None = None
+    marker_result: RunResult | None = None
+    verdict: FullSyncVerdict | None = None
+    completed_keys: frozenset[str] = frozenset()
+    full_track, incremental_track = status.full_sync, status.incremental
+    try:
+        if merged is not None:
+            full_result = _run_full_sync(config, lease, merged, db_state)
+            full_track = record_track_outcome(
+                full_track, "full_sync", to_track_outcome(full_result, merged=merged), now=clock.now(),
+            )
+            verdict = FullSyncVerdict(merged.operation, merged.scope == "all", full_result.outcome in _FINISHED)
+        full_finished = full_result is not None and full_result.outcome in _FINISHED
+        if plans_markers and (db_state == "ok" or full_finished):
+            marker_run = index_marker_paths_locked(config, lease, [item.marker.path for item in parsable])
+            marker_result = marker_run.result
+            incremental_track = record_track_outcome(
+                incremental_track, "incremental", to_track_outcome(marker_result, merged=None), now=clock.now(),
+            )
+            completed_keys = frozenset(item.key for item in parsable if item.marker.path in marker_run.completed_paths)
+        dispositions = decide(claimed, full_sync=verdict, completed_marker_keys=completed_keys)
+    finally:
+        heartbeat.stop()
+
+    final = replace(
+        running, state="idle", heartbeat_at=None, full_sync=full_track, incremental=incremental_track,
+        status_generation=running.status_generation + 1,
+    )
+    status_write_failed: Literal["final"] | None = None
+    disposition_failed = False
+    try:
+        writer.write(final)
+    except OSError as exc:
+        status_write_failed = "final"
+        log(f"cannot write the final status, claimed files stay in processing/: {exc!r}")
+    else:
+        try:
+            apply_dispositions(layout, dispositions)
+        except (OSError, ValueError) as exc:
+            disposition_failed = True
+            log(f"applying dispositions failed, the rest stays in processing/: {exc!r}")
+
+    full = Stage("ran", full_result) if full_result is not None else _stage_without_run(
+        eligible.full_sync, full_work, sources_blocked, db_state,
+    )
+    full_finished = full_result is not None and full_result.outcome in _FINISHED
+    if marker_result is not None:
+        marker = Stage("ran", marker_result)
+    else:
+        marker = _marker_stage_without_run(eligible, marker_work, db_state, full, full_ran_ok=full_finished)
+    outcome, reason = combine(kind, full, marker)
+    result = CoordinatorResult(
+        outcome, reason, full_result, marker_result, _earliest_retry(final, clock.now()), None, status_write_failed,
+        disposition_failed, _pick_message(full, marker),
+    )
+    return _Locked(result, recheck=status_write_failed is None and not disposition_failed)
+
+
+def _stage_without_run(full_eligible: bool, full_work: bool, sources_blocked: bool, db_state: DbState) -> Stage:
+    if sources_blocked:
+        return Stage("skipped_unavailable", reason=unavailable_reason(db_state))
+    if not full_eligible:
+        return _SKIPPED_BACKOFF if full_work else _NOT_NEEDED
+    return _NOT_NEEDED
+
+
+def _marker_stage_without_run(
+    eligible: Eligibility, marker_work: bool, db_state: DbState, full: Stage, *, full_ran_ok: bool = False,
+) -> Stage:
+    if not marker_work:
+        return _NOT_NEEDED
+    if db_state != "ok" and not full_ran_ok:
+        return full if full.state in ("skipped_backoff", "skipped_unavailable") else _NOT_NEEDED
+    if not eligible.incremental:
+        return _SKIPPED_BACKOFF
+    return _NOT_NEEDED
+
+
+def _finish_unrun(
+    layout: StateLayout, kind: RunKind, status: StatusFile, full: Stage, marker: Stage,
+    dispositions: Mapping[Path, Disposition], clock: Clock, log: Log,
+) -> _Locked:
+    """Nothing runs: no status write is needed, so whatever was claimed (all of it restored by
+    decide()) goes back immediately."""
+    disposition_failed = False
+    try:
+        apply_dispositions(layout, dispositions)
+    except (OSError, ValueError) as exc:
+        disposition_failed = True
+        log(f"applying dispositions failed, the rest stays in processing/: {exc!r}")
+    outcome, reason = combine(kind, full, marker)
+    result = CoordinatorResult(
+        outcome, reason, None, None, _earliest_retry(status, clock.now()), None, None, disposition_failed, None,
+    )
+    return _Locked(result, recheck=not disposition_failed)
+```
+
+- [ ] **Step 4：執行 runtime 與 store 測試**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest tests/runtime tests/store tests/test_pipeline.py -q -W error
+```
+
+預期：`724 passed`（本 Task 新增 158 個，含分層測試 +2；各檔個數見上方表格）。
+
+- [ ] **Step 5：全套測試**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest -q -W error
+PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
+```
+
+預期：兩個環境都是 `1303 passed`。
+
+- [ ] **Step 6：commit**
+
+```bash
+git add src/agent_context/runtime tests/runtime
+git commit -m "Add the coordinator, the heartbeat and the shared wake decision" -m "run_writer is the single place that takes the writer lease, recovers, claims, runs the sync core, records the full_sync and incremental tracks and wakes at most one worker afterwards (C3-C8, C10, C12, C15, C16, C20-C22). The status is written before dispositions are applied, the heartbeat is joined before the final status, and an unusable index is charged once without being claimed or touched."
+```
+
+---
 
 ### Task 7：detached worker
 
 **Files:**
 - Create: `src/agent_context/runtime/worker.py`
-- Modify: `src/agent_context/cli.py`（隱藏的 `worker --token-id <id> --state-dir <path>` 子命令，另帶與父程序相同的 `--config-dir`／`--local-config`；`cli.py` 已有 `if __name__ == "__main__"`，`python -m agent_context.cli` 可直接執行）
-- Test: `tests/runtime/test_worker.py`、`tests/runtime/test_worker_detached.py`
+- Modify: `src/agent_context/cli.py`（hidden 的 `worker --token-id <id> --state-dir <path>`，另帶 `--config-dir`／`--local-config`；`cli.py` 已有 `if __name__ == "__main__"`，`python -m agent_context.cli` 可直接執行）
+- Create: `tests/runtime/test_worker.py`、`tests/runtime/test_worker_detached.py`
 
 **Interfaces:**
 - Produces:
-  - `spawn_detached(config_args: Sequence[str], layout: StateLayout) -> Spawner`：`subprocess.Popen([sys.executable, "-m", "agent_context.cli", "worker", "--token-id", token_id, "--state-dir", str(layout.root), *config_args], start_new_session=True, stdin=DEVNULL, stdout=log_fd, stderr=log_fd, close_fds=True)`，不等待子程序。
-  - `LOG_MAX_BYTES = 1_048_576`；`open_capped_log(layout) -> int`（超過上限時把 `worker.log` 改名為 `worker.log.1` 後重開，只保留一份備份）。
-  - `worker_main(argv_config, token_id, state_dir, *, clock) -> int`：設定載入失敗 → 以 `state_dir` 寫 log、`release_own_token`、exit 0；成功 → 記錄 token `created_at` 到開始等待 writer lock 的耗時，超過 `spawn_timeout_seconds` 寫 log（spec 6.4，只診斷）→ `run_writer(RunRequest(kind="worker", ...))`；永遠 exit 0。設定中的 `state_dir` 與命令列 `--state-dir` 不同時寫 log 並以命令列值釋放 token 後結束。
+  - `spawn_detached(config_args: Sequence[str], layout: StateLayout) -> Spawner`：`subprocess.Popen([sys.executable, "-m", "agent_context.cli", "worker", "--token-id", token_id, "--state-dir", str(layout.root), *config_args], start_new_session=True, stdin=DEVNULL, stdout=log_fd, stderr=log_fd, close_fds=True)`；`log_fd` 來自 `worklog.open_capped_log`（Task 6），Popen 之後父程序立刻關掉自己那份，不等待子程序。
+  - `worker_main(config_dir, local_config, token_id, state_dir, *, clock=SYSTEM_CLOCK, spawner=None) -> int`：永遠回 0。設定載入失敗 → 以 `--state-dir` 寫 log、釋放 token；設定中的 `state_dir` 與命令列不同 → 寫 log、以命令列值釋放 token；成功載入 → 記錄 token `created_at` 到開始等待 writer lock 的耗時，超過 `spawn_timeout_seconds` 寫 log（只診斷）→ `run_writer(RunRequest("worker", wait_seconds=lock_wait_seconds, token_id=...))`。`finally` 一定以 `release_own_token` 釋放 token（已被 coordinator 釋放時是 no-op）；任何例外只寫 log（含 traceback），不寫 stdout／stderr。`spawner=None` 時，worker 逾時交接所需的 spawner 沿用自己的設定路徑。
+- 第一行 log 是 `worker started token=<id> sid=<session id>`；`log_event` 自己加上 `pid=`，所以 detached 測試能確認 worker 是 session leader（`sid == pid`）。
 
-**測試要點：**
-- 真實 detached：中介程序呼叫 spawner 後立即 `os._exit(0)`；輪詢（有上限）確認 worker 完成（DB 建立、pending 清空、token 清除）。這驗證 POSIX session 行為，不是 Claude Code hook 環境（C13）。
-- stdout／stderr 不繼承：以 pipe 啟動中介程序，pipe 在中介程序結束後立即 EOF。
-- log 上限：預先寫入超過上限的 `worker.log` → 只剩新的 `worker.log` 與 `worker.log.1`。
-- spawn 逾時診斷：token `created_at` 早於現在超過 `spawn_timeout_seconds` → log 有紀錄，worker 照常完成。
-- 設定檔在 spawn 後被刪除 → log 有原因、token 已釋放、exit 0。
-- 逾時交接遇到 fatal DB：worker 等待 writer lock 逾時、清掉 token 後，pending 仍有 marker 但 DB 為 `newer` → spawner 未被呼叫。
+**設計要點：**
+- `worker.py` 只在 `worker_main` 內才 import `config.loader` 與 `coordinator`：launcher 會 import `spawn_detached`，模組層級不得載入同步核心（Task 8 的 import 重量測試）。
+- hidden 子命令不經過 `build_parser()`：`main()` 先看 `argv[0] == "worker"` 才用獨立的 parser，所以 `agent-context --help` 不出現它，其餘子命令的 parser 不變。
+- `os.path.abspath` 比較設定的 `state_dir` 與命令列的 `--state-dir`：launcher 傳的就是 `layout.root`，正常情況字串相同；不同代表設定在 spawn 後被改過，worker 不該照新設定去動舊目錄。
+
+**測試對照（骨架 → 測試）：**
+- 真實 detached（中介程序呼叫 spawner 後 `os._exit(0)`；有上限的輪詢確認 DB 建立、pending 清空、token 清除；只驗證 POSIX session 行為，C13）→ `test_a_worker_started_by_a_process_that_exits_right_away_still_finishes_the_work_in_its_own_session`。
+- stdout／stderr 不繼承 → `test_the_worker_does_not_hold_the_intermediarys_stdout_or_stderr_pipes`（worker 被持有的 writer lock 擋住 15 秒；若它繼承了 pipe，中介程序的 `communicate()` 要等到它放棄才會 EOF）。
+- log 上限 → `test_starting_a_worker_moves_an_oversized_log_aside_and_keeps_one_backup`（另有 `test_worklog.py`）。
+- spawn 逾時診斷 → `test_a_slow_start_is_written_to_the_log_but_the_work_is_still_done`、`test_a_start_within_the_limit_is_not_reported`。
+- 設定檔消失／state_dir 不一致 → `test_a_configuration_that_vanished_after_the_spawn_...`、`test_a_configuration_with_another_state_dir_...`。
+- 逾時交接遇到 fatal DB → `test_a_worker_that_times_out_does_not_start_another_when_the_index_is_fatal`（對照組：`..._hands_over_to_a_new_worker`）。
+- 另有：run 中途崩潰只寫 log 且釋放 token；hidden 子命令的參數轉送、必填參數、不出現在 `--help`；`Popen` 失敗時 log 描述符仍關閉。
+
+- [ ] **Step 1：寫測試**
+
+建立 `tests/runtime/test_worker.py`：
+
+```python
+"""spawn_detached's command line and worker_main's guarantees: it always returns 0, writes only
+to the log, and releases its token on every path."""
+import os
+import subprocess
+import sys
+
+import pytest
+
+from agent_context.cli import build_parser, main
+from agent_context.runtime import coordinator, worker
+from agent_context.runtime.pending import create_request
+from agent_context.runtime.wake import read_token, try_launch
+from agent_context.runtime.worker import spawn_detached, worker_main
+from agent_context.runtime.worklog import LOG_MAX_BYTES
+from agent_context.store import schema, sync
+from agent_context.store.lock import WriterLock
+
+
+def _log(project):
+    path = project.layout.logs_dir / "worker.log"
+    return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+def _start(project, spawner, clock):
+    """What a launcher does: a live token, then a worker is started with its id."""
+    project.layout.ensure_dirs()
+    assert try_launch(project.layout, project.load().local.wake, spawner, clock=clock) == "spawned"
+    return spawner.calls[-1]
+
+
+def _work(project, token_id, spawner, clock):
+    return worker_main(project.config_dir, project.local_config, token_id, project.state_dir, clock=clock, spawner=spawner)
+
+
+# --- spawn_detached ------------------------------------------------------------------------------
+
+class FakePopen:
+    instances: list["FakePopen"] = []
+
+    def __init__(self, argv, **kwargs):
+        self.argv, self.kwargs = argv, kwargs
+        FakePopen.instances.append(self)
+
+
+@pytest.fixture
+def fake_popen(monkeypatch):
+    FakePopen.instances = []
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
+    return FakePopen
+
+
+def test_the_worker_is_started_detached_with_no_stdin_and_the_log_as_its_output(layout, fake_popen):
+    spawn = spawn_detached(("--config-dir", "/c", "--local-config", "/l.yaml"), layout)
+
+    spawn("token-1")
+
+    [popen] = fake_popen.instances
+    assert popen.argv == [
+        sys.executable, "-m", "agent_context.cli", "worker", "--token-id", "token-1",
+        "--state-dir", str(layout.root), "--config-dir", "/c", "--local-config", "/l.yaml",
+    ]
+    kwargs = popen.kwargs
+    assert kwargs["start_new_session"] is True and kwargs["close_fds"] is True
+    assert kwargs["stdin"] == subprocess.DEVNULL
+    assert kwargs["stdout"] == kwargs["stderr"]
+    with pytest.raises(OSError):
+        os.fstat(kwargs["stdout"])
+
+
+def test_the_log_descriptor_is_closed_even_when_the_process_cannot_be_started(layout, monkeypatch):
+    seen = []
+
+    def boom(argv, **kwargs):
+        seen.append(kwargs["stdout"])
+        raise FileNotFoundError("no such interpreter")
+
+    monkeypatch.setattr(subprocess, "Popen", boom)
+
+    with pytest.raises(FileNotFoundError):
+        spawn_detached((), layout)("t")
+
+    with pytest.raises(OSError):
+        os.fstat(seen[0])
+
+
+def test_starting_a_worker_moves_an_oversized_log_aside_and_keeps_one_backup(layout, fake_popen):
+    layout.logs_dir.mkdir(parents=True, exist_ok=True)
+    (layout.logs_dir / "worker.log").write_bytes(b"x" * (LOG_MAX_BYTES + 1))
+
+    spawn_detached((), layout)("t")
+
+    assert sorted(path.name for path in layout.logs_dir.iterdir()) == ["worker.log", "worker.log.1"]
+    assert (layout.logs_dir / "worker.log").stat().st_size == 0
+    assert (layout.logs_dir / "worker.log.1").stat().st_size == LOG_MAX_BYTES + 1
+
+
+# --- worker_main ---------------------------------------------------------------------------------
+
+def test_a_worker_does_the_pending_work_and_releases_its_token(project, spawner, clock, put_marker, capfd):
+    project.write_doc("a.md")
+    project.layout.ensure_dirs()
+    put_marker(project.layout, project.canonical("a.md"))
+    token_id = _start(project, spawner, clock)
+
+    assert _work(project, token_id, spawner, clock) == 0
+
+    assert project.db_path.exists()
+    assert read_token(project.layout) is None
+    assert list(project.layout.dirty_dir.iterdir()) == []
+    assert f"worker started token={token_id} sid=" in _log(project)
+    captured = capfd.readouterr()
+    assert captured.out == "" and captured.err == ""
+
+
+def test_a_slow_start_is_written_to_the_log_but_the_work_is_still_done(project, spawner, clock):
+    project.write_doc("a.md")
+    project.layout.ensure_dirs()
+    create_request(project.layout, operation="rebuild", scope="all", sources=(), reasons=("x",), clock=clock)
+    token_id = _start(project, spawner, clock)
+    clock.advance(6)
+
+    assert _work(project, token_id, spawner, clock) == 0
+
+    assert "over wake.spawn_timeout_seconds=5" in _log(project)
+    assert project.db_path.exists()
+
+
+def test_a_start_within_the_limit_is_not_reported(project, spawner, clock):
+    token_id = _start(project, spawner, clock)
+    clock.advance(5)
+
+    _work(project, token_id, spawner, clock)
+
+    assert "spawn_timeout" not in _log(project)
+
+
+def test_a_configuration_that_vanished_after_the_spawn_is_logged_and_the_token_still_released(project, spawner, clock, put_marker, capfd):
+    project.layout.ensure_dirs()
+    put_marker(project.layout, project.canonical("a.md"))
+    token_id = _start(project, spawner, clock)
+    project.local_config.unlink()
+
+    assert _work(project, token_id, spawner, clock) == 0
+
+    assert "cannot load the configuration" in _log(project)
+    assert read_token(project.layout) is None
+    assert len(list(project.layout.dirty_dir.iterdir())) == 1
+    assert not project.db_path.exists()
+    captured = capfd.readouterr()
+    assert captured.out == "" and captured.err == ""
+
+
+def test_a_configuration_with_another_state_dir_is_not_obeyed_and_the_token_is_released_by_the_command_line_value(
+    project, spawner, clock, tmp_path,
+):
+    token_id = _start(project, spawner, clock)
+    other = tmp_path / "other-state"
+    text = project.local_config.read_text(encoding="utf-8").replace(str(project.state_dir), str(other))
+    project.local_config.write_text(text, encoding="utf-8")
+
+    assert _work(project, token_id, spawner, clock) == 0
+
+    assert "differs from --state-dir" in _log(project)
+    assert read_token(project.layout) is None
+    assert not other.exists()
+
+
+def test_a_crash_inside_the_run_is_logged_with_its_traceback_and_the_token_is_released(project, spawner, clock, monkeypatch, capfd):
+    token_id = _start(project, spawner, clock)
+
+    def explode(config, request, *, spawner, clock):
+        raise RuntimeError("bug in the coordinator")
+
+    monkeypatch.setattr(coordinator, "run_writer", explode)
+
+    assert _work(project, token_id, spawner, clock) == 0
+
+    log = _log(project)
+    assert "worker failed" in log and "bug in the coordinator" in log and "Traceback" in log
+    assert read_token(project.layout) is None
+    captured = capfd.readouterr()
+    assert captured.out == "" and captured.err == ""
+
+
+def test_a_worker_that_times_out_on_the_lock_hands_over_to_a_new_worker(make_project, spawner, clock, put_marker):
+    project = make_project(wake={"lock_wait_seconds": 1})
+    project.write_doc("a.md")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+    put_marker(project.layout, project.canonical("a.md"))
+    token_id = _start(project, spawner, clock)
+
+    with WriterLock(project.layout.writer_lock):
+        assert _work(project, token_id, spawner, clock) == 0
+
+    assert len(spawner.calls) == 2 and spawner.calls[1] != token_id
+    assert read_token(project.layout).token_id == spawner.calls[1]
+
+
+def test_a_worker_that_times_out_does_not_start_another_when_the_index_is_fatal(make_project, spawner, clock, put_marker, make_db):
+    project = make_project(wake={"lock_wait_seconds": 1})
+    make_db(project.db_path, schema_version=schema.SCHEMA_VERSION + 1)
+    project.layout.ensure_dirs()
+    put_marker(project.layout, project.canonical("a.md"))
+    token_id = _start(project, spawner, clock)
+
+    with WriterLock(project.layout.writer_lock):
+        assert _work(project, token_id, spawner, clock) == 0
+
+    assert spawner.calls == [token_id]
+    assert read_token(project.layout) is None
+    assert len(list(project.layout.dirty_dir.iterdir())) == 1
+
+
+# --- the hidden command ------------------------------------------------------------------------
+
+def test_the_worker_command_passes_its_arguments_to_worker_main_and_returns_its_exit_code(monkeypatch, tmp_path):
+    seen = {}
+
+    def fake_worker_main(config_dir, local_config, token_id, state_dir):
+        seen.update(config_dir=config_dir, local_config=local_config, token_id=token_id, state_dir=state_dir)
+        return 0
+
+    monkeypatch.setattr(worker, "worker_main", fake_worker_main)
+
+    code = main(["worker", "--token-id", "t1", "--state-dir", str(tmp_path / "s"), "--config-dir", str(tmp_path / "c"),
+                 "--local-config", str(tmp_path / "l.yaml")])
+
+    assert code == 0
+    assert seen == {"config_dir": tmp_path / "c", "local_config": tmp_path / "l.yaml", "token_id": "t1", "state_dir": tmp_path / "s"}
+
+
+def test_the_worker_command_needs_a_token_and_a_state_dir(capsys):
+    for argv in (["worker"], ["worker", "--token-id", "t"], ["worker", "--state-dir", "/x"]):
+        with pytest.raises(SystemExit) as excinfo:
+            main(argv)
+        assert excinfo.value.code == 2
+    capsys.readouterr()
+
+
+def test_the_worker_command_is_not_advertised_in_the_help():
+    text = build_parser().format_help()
+    assert "worker" not in text
+    assert "reconcile" in text
+```
+
+建立 `tests/runtime/test_worker_detached.py`：
+
+```python
+"""A real detached worker, started through spawn_detached by an intermediary process that
+exits at once. This only shows ordinary POSIX behaviour -- new session, no inherited pipes,
+survives its parent. It is NOT evidence about Claude Code's hook environment (C13)."""
+import os
+import re
+import subprocess
+import sys
+import time
+
+from agent_context.runtime.wake import read_token, try_launch
+from agent_context.store.lock import WriterLock
+
+_INTERMEDIARY = """
+import os, sys
+from pathlib import Path
+from agent_context.runtime.statefiles import StateLayout
+from agent_context.runtime.worker import spawn_detached
+
+layout = StateLayout(Path(sys.argv[1]))
+spawn = spawn_detached(("--config-dir", sys.argv[2], "--local-config", sys.argv[3]), layout)
+spawn(sys.argv[4])
+print("intermediary-sid", os.getsid(0), flush=True)
+os._exit(0)
+"""
+
+
+def _start_intermediary(project, token_id, child_env):
+    return subprocess.Popen(
+        [sys.executable, "-c", _INTERMEDIARY, str(project.state_dir), str(project.config_dir), str(project.local_config), token_id],
+        env=child_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+
+
+def _wait_for(predicate, *, timeout=90.0, what):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+def _prepare(project, spawner, clock, put_marker):
+    project.write_doc("a.md")
+    project.layout.ensure_dirs()
+    put_marker(project.layout, project.canonical("a.md"))
+    assert try_launch(project.layout, project.load().local.wake, spawner, clock=clock) == "spawned"
+    return spawner.calls[0]
+
+
+def test_a_worker_started_by_a_process_that_exits_right_away_still_finishes_the_work_in_its_own_session(
+    project, spawner, clock, put_marker, child_env,
+):
+    token_id = _prepare(project, spawner, clock, put_marker)
+
+    intermediary = _start_intermediary(project, token_id, child_env)
+    stdout, stderr = intermediary.communicate(timeout=60)
+    assert intermediary.returncode == 0, stderr
+
+    _wait_for(
+        lambda: project.db_path.exists() and read_token(project.layout) is None and not list(project.layout.dirty_dir.iterdir())
+        and not list(project.layout.processing_dir.iterdir()),
+        what="the detached worker to build the index and clear the pending work",
+    )
+    log = (project.layout.logs_dir / "worker.log").read_text(encoding="utf-8")
+    [(pid, sid)] = re.findall(rf"pid=(\d+) worker started token={token_id} sid=(\d+)", log)
+    assert pid == sid, "start_new_session makes the worker a session leader"
+    assert int(sid) != os.getsid(0)
+
+
+def test_the_worker_does_not_hold_the_intermediarys_stdout_or_stderr_pipes(make_project, spawner, clock, put_marker, child_env):
+    project = make_project(wake={"lock_wait_seconds": 15})
+    token_id = _prepare(project, spawner, clock, put_marker)
+
+    with WriterLock(project.layout.writer_lock):
+        started = time.monotonic()
+        intermediary = _start_intermediary(project, token_id, child_env)
+        intermediary.communicate(timeout=60)
+        elapsed = time.monotonic() - started
+        # The worker is now blocked on the lock we hold for up to 15 s. Had it inherited the
+        # pipes, communicate() would not have returned before it gave up.
+        assert elapsed < 12
+        assert not project.db_path.exists()
+
+    _wait_for(lambda: project.db_path.exists() and read_token(project.layout) is None, what="the worker to take the lock and finish")
+```
+
+- [ ] **Step 2：執行並確認失敗**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest tests/runtime/test_worker.py tests/runtime/test_worker_detached.py -q -W error
+```
+
+實際輸出（節錄）：
+
+```text
+=========================== short test summary info ============================
+ERROR tests/runtime/test_worker.py
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+1 error
+```
+
+- [ ] **Step 3：實作**
+
+建立 `src/agent_context/runtime/worker.py`：
+
+```python
+"""The detached worker (spec 6.4, 6.9): how a launcher starts one, and what the hidden
+`agent-context worker` command does once it is running. Import-light on purpose -- a hook
+reaches spawn_detached through the launcher -- so the sync core and the config loader are
+only imported inside worker_main."""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import traceback
+from collections.abc import Sequence
+from pathlib import Path
+
+from agent_context.runtime.statefiles import SYSTEM_CLOCK, Clock, StateLayout
+from agent_context.runtime.wake import Spawner, read_token, release_own_token
+from agent_context.runtime.worklog import log_event, open_capped_log
+
+
+def spawn_detached(config_args: Sequence[str], layout: StateLayout) -> Spawner:
+    """A Spawner that starts `agent-context worker` in its own session, with stdin closed and
+    stdout/stderr appended to the capped worker log, and does not wait for it (spec 6.9)."""
+
+    def spawn(token_id: str) -> None:
+        log_fd = open_capped_log(layout)
+        try:
+            subprocess.Popen(
+                [sys.executable, "-m", "agent_context.cli", "worker", "--token-id", token_id,
+                 "--state-dir", str(layout.root), *config_args],
+                start_new_session=True, stdin=subprocess.DEVNULL, stdout=log_fd, stderr=log_fd, close_fds=True,
+            )
+        finally:
+            os.close(log_fd)
+
+    return spawn
+
+
+def worker_main(
+    config_dir: Path, local_config: Path, token_id: str, state_dir: Path, *,
+    clock: Clock = SYSTEM_CLOCK, spawner: Spawner | None = None,
+) -> int:
+    """Always returns 0: a worker has no caller to tell. Whatever goes wrong is written to the
+    log, and the token is released on every path so a later launcher is not misled into
+    thinking a worker is on its way. `state_dir` comes from the command line because the
+    configuration may be the very thing that cannot be loaded."""
+    layout = StateLayout(state_dir)
+    try:
+        _work(config_dir, local_config, token_id, layout, clock, spawner)
+    except Exception:
+        log_event(layout, clock, "worker failed: " + " | ".join(traceback.format_exc().strip().splitlines()))
+    finally:
+        try:
+            release_own_token(layout, token_id)
+        except OSError as exc:
+            log_event(layout, clock, f"cannot remove wake token {token_id}: {exc!r}")
+    return 0
+
+
+def _work(
+    config_dir: Path, local_config: Path, token_id: str, layout: StateLayout, clock: Clock, spawner: Spawner | None,
+) -> None:
+    log_event(layout, clock, f"worker started token={token_id} sid={os.getsid(0)}")
+    from agent_context.config.loader import load_config
+
+    try:
+        config = load_config(config_dir, local_config)
+    except Exception as exc:
+        log_event(layout, clock, f"cannot load the configuration, giving up: {exc}")
+        return
+    if os.path.abspath(config.local.state_dir) != os.path.abspath(layout.root):
+        log_event(
+            layout, clock,
+            f"configured state_dir {config.local.state_dir} differs from --state-dir {layout.root}, giving up",
+        )
+        return
+
+    token = read_token(layout)
+    if token is not None and token.token_id == token_id:
+        elapsed = (clock.now() - token.created_at).total_seconds()
+        if elapsed > config.local.wake.spawn_timeout_seconds:
+            log_event(
+                layout, clock,
+                f"worker start took {elapsed:.1f}s, over wake.spawn_timeout_seconds={config.local.wake.spawn_timeout_seconds}",
+            )
+
+    from agent_context.runtime.coordinator import RunRequest, run_writer
+
+    if spawner is None:
+        spawner = spawn_detached(("--config-dir", str(config_dir), "--local-config", str(local_config)), layout)
+    run_writer(
+        config,
+        RunRequest("worker", wait_seconds=config.local.wake.lock_wait_seconds, token_id=token_id),
+        spawner=spawner, clock=clock,
+    )
+```
+
+`cli.py`：
+
+```diff
+diff --git a/src/agent_context/cli.py b/src/agent_context/cli.py
+--- a/src/agent_context/cli.py
++++ b/src/agent_context/cli.py
+@@ -64,6 +64,17 @@ def build_parser() -> argparse.ArgumentParser:
+     return parser
+ 
+ 
++def _build_worker_parser() -> argparse.ArgumentParser:
++    """The detached worker is started by launchers, never typed, so it is parsed on its own
++    and stays out of `agent-context --help`."""
++    parser = argparse.ArgumentParser(prog="agent-context worker")
++    parser.add_argument("--token-id", required=True)
++    parser.add_argument("--state-dir", type=Path, required=True)
++    parser.add_argument("--config-dir", type=Path, default=_default_config_dir())
++    parser.add_argument("--local-config", type=Path, default=_default_local_config_path())
++    return parser
++
++
+ def _wait_seconds(text: str) -> float:
+     try:
+         value = float(text)
+@@ -131,8 +142,15 @@ def main(argv: Sequence[str] | None = None) -> int:
+     from agent_context.pipeline import DuplicateSourceRootIdError
+     from agent_context.ownership.identity import RepoIdentityCollisionError
+ 
++    arguments = list(sys.argv[1:] if argv is None else argv)
++    if arguments[:1] == ["worker"]:
++        from agent_context.runtime.worker import worker_main
++
++        worker_args = _build_worker_parser().parse_args(arguments[1:])
++        return worker_main(worker_args.config_dir, worker_args.local_config, worker_args.token_id, worker_args.state_dir)
++
+     parser = build_parser()
+-    args = parser.parse_args(argv)
++    args = parser.parse_args(arguments)
+ 
+     if args.command in ("inventory", "rebuild", "reconcile", "index"):
+         try:
+```
+
+- [ ] **Step 4：執行 runtime 測試**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest tests/runtime tests/test_cli.py tests/test_cli_sync.py -q -W error
+```
+
+預期：`527 passed`（本 Task 新增 `test_worker.py` 14 個、`test_worker_detached.py` 2 個）。
+
+- [ ] **Step 5：全套測試**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest -q -W error
+PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
+```
+
+預期：兩個環境都是 `1319 passed`。
+
+- [ ] **Step 6：commit**
+
+```bash
+git add src/agent_context/runtime/worker.py src/agent_context/cli.py tests/runtime/test_worker.py tests/runtime/test_worker_detached.py
+git commit -m "Add the detached worker" -m "spawn_detached starts agent-context worker in its own session with stdin closed and the capped log as stdout/stderr. worker_main always exits 0, logs instead of printing, and releases its token on every path, including a configuration that can no longer be loaded."
+```
+
+---
 
 ### Task 8：launcher 與 CLI 改線
 
 **Files:**
 - Create: `src/agent_context/runtime/launch.py`
 - Modify: `src/agent_context/cli.py`
-- Test: `tests/runtime/test_launch.py`、`tests/runtime/test_launch_import_weight.py`、`tests/test_cli_runtime.py`
+- Create: `tests/runtime/test_launch.py`、`tests/runtime/test_launch_import_weight.py`、`tests/runtime/test_cli_runtime.py`
+- Modify: `tests/test_cli_sync.py`
 
 **Interfaces:**
 - Produces（Plan 4 的 hook 只呼叫這些函式）：
-  - `prefilter_path(config, raw_path: Path, cwd: Path) -> Path | None`：相對路徑以 `cwd` 解析並 canonical（不存在時沿用祖先規則，只 import `ownership.slug.canonical_path`），位於任一 `roots[].path` 或 `scan_roots[].path` 之下才回傳。
-  - `launch_post_tool_use(config, paths: Sequence[Path], *, cwd: Path, tool: str | None, spawner: Spawner | None = None, clock=SYSTEM_CLOCK) -> LaunchOutcome | None`：前置過濾 → 寫 marker → `classify_db`（C5／C11：`missing` → `reconcile`／`all`／`no_index` request；`older` → `rebuild`／`all`／`schema_mismatch` request；`pending` 已有同 operation 的 `all` request 可略過；`ok` 不建 request；fatal 不建 request、不喚醒，直接返回）→ 非 fatal 時依對應 track 的退避 `try_launch` → 返回。不取 writer lock、不輸出 stdout、不拋例外。
-  - `launch_session_start(config, *, reasons=("session_start",), spawner=None, clock=SYSTEM_CLOCK) -> LaunchOutcome | None`：spec 6.9 第 1–2 步。
-  - `wake_if_pending(config, *, spawner=None, clock=SYSTEM_CLOCK) -> LaunchOutcome | None`：給 `UserPromptSubmit`（Plan 4）。
+  - `prefilter_path(config, raw_path: Path, cwd: Path) -> Path | None`：相對路徑以 `cwd` 解析並 canonical（不存在時沿用祖先規則），位於任一 `roots[].path` 或 `scan_roots[].path` 之下才回傳。
+  - `record_paths(config, layout, raw_paths, *, cwd, reason, tool, clock) -> list[Path]`：對通過前置過濾的路徑各寫一個 marker，回傳寫入的 canonical 路徑。無法取 marker key 的路徑（NUL 字元、不是合法 UTF-8 的 surrogate escape）記 log 後略過，不影響其他路徑；寫入失敗（`OSError`）往外拋。
+  - `launch_post_tool_use(config, paths, *, cwd, tool, spawner=None, clock=SYSTEM_CLOCK) -> LaunchOutcome | None`：`ensure_dirs` → 前置過濾＋寫 marker（沒有任何 marker 就結束）→ `classify_db`（fatal：不建 request、不喚醒；`missing`／`older`：`ensure_full_sync_request`）→ `wake_if_due`。不取 writer lock、不跑同步核心、不輸出 stdout、不拋例外。
+  - `launch_session_start(config, *, reasons=("session_start",), spawner=None, clock=SYSTEM_CLOCK)`：建立 `reconcile`／`all` request（fatal DB 照建，留待修復後）→ `wake_if_due`。
+  - `wake_if_pending(config, *, spawner=None, clock=SYSTEM_CLOCK)`：只做 `wake_if_due`，不寫任何檔案、不建立目錄。
 - CLI：
-  - `reconcile [--source ...] [--wait N] [--ignore-backoff]`、`rebuild [--wait N] [--ignore-backoff]` → `run_writer(kind="manual_*")`。
-  - `index --paths ... [--wait N]` → 寫 marker 後 `run_writer(kind="manual_index")`。
-  - exit code 沿用 Plan 2a；`reconcile`／`rebuild`／`index` 的 JSON 一律增加 `next_retry_after`、`launch`、`status_write_failed`、`disposition_failed` 四個欄位（不只 `deferred` 時），讓 outcome 為 `succeeded` 但 runtime 寫入失敗時，使用者仍看得到。
+  - `reconcile [--source ...] [--wait N] [--ignore-backoff]`、`rebuild [--wait N] [--ignore-backoff]` → `run_writer(kind="manual_*")`；`index --paths ... [--wait N]` 寫 marker 後 `run_writer(kind="manual_index")`，沒有 `--ignore-backoff`。
+  - exit code 沿用 Plan 2a（`_exit_code(outcome, reason_code)`）；JSON 為單行，Plan 2a 欄位保留原意，另一律加上 `next_retry_after`、`launch`、`status_write_failed`、`disposition_failed`。
 
-**測試要點：**
-- import 重量：子程序 import `runtime.launch` 並執行一次 `launch_post_tool_use` 後，`sys.modules` 不含 `agent_context.pipeline`、`agent_context.store.sync`、`agent_context.adapters`。
-- launcher 安靜：stdout 為空；`state_dir` 唯讀、spawner raise 時不拋例外。
-- launcher 不取 writer lock：另一程序持有 writer lock 時 launcher 照常立即返回。
-- DB 不存在：只留 marker 與 `reconcile`／`no_index` request、`incremental` 不記失敗；之後 worker 首次建置並處理該 marker。schema 較舊：建立 `rebuild` request。
-- fatal DB（較新、外來 SQLite、截斷或損壞、非 WAL）各一例：只留 marker、沒有任何 request、spawner 未被呼叫，DB 目錄依 C19 斷言。
-- CLI JSON：final status 寫入失敗時 outcome 為 `succeeded`，但 JSON 的 `status_write_failed == "final"`；`apply_dispositions` 失敗時 `disposition_failed` 為真；一般成功時兩者為 `null`／`false`。
-- `launch_session_start` 與 `wake_if_pending` 在 fatal DB 時各一例：spawner 未被呼叫（`launch_session_start` 仍依 spec 6.9 建立 request，留待修復後處理）。
-- CLI `index --paths` 依 C20 四種 DB 狀態各一例（`ok`、`missing`、`older`、fatal）：outcome、reason、request 與喚醒都符合表格；以 monkeypatch 斷言 `missing`／`older` 時 CLI 程序內沒有呼叫 `rebuild_locked`／`reconcile_locked`。
-- `incremental` 退避期間 `index --paths` 只留 marker、回 `deferred`／`backoff`。
-- 手動 `reconcile` 在退避期間沒帶旗標 → request 留在 pending、`deferred`／`backoff`；帶旗標 → 執行，且同一 lease 的 marker 階段也略過退避。
-- 既有 `tests/test_cli_sync.py` 的 Plan 2a CLI 契約（exit code、JSON 欄位）不得退化；需要調整的斷言逐一在 commit message 說明原因。
+**設計要點：**
+- launcher 模組只 import `ownership.slug`、`runtime` 內的輕量模組與 `worker`（輕量）；`test_launch_import_weight.py` 在子程序裡 import 並執行三個入口，斷言 `store.sync`、`pipeline`、`adapters`、`runtime.coordinator`、`inventory` 都沒被載入、stdout 為空。
+- 每個入口最外層 `except Exception` → `log_event` → 回 `None`。`KeyboardInterrupt`／`SystemExit` 不攔。`write_marker` 對 surrogate 路徑拋的 `UnicodeEncodeError` 是 `ValueError`，`record_paths` 逐路徑攔下；其他 `OSError`（不可寫的狀態目錄、`NotADirectoryError`、`PermissionError`）由最外層攔下。損壞或不可讀的 `status.json` 經 `read_status_lenient` 視為「兩條 track 都到期」。
+- CLI 的 `index --paths` 先用 `record_paths` 寫 marker（原因 `manual_index`）；marker 寫入失敗回 `failed`／`state_write_failed`（exit 1）的 JSON，不丟 traceback。CLI 啟動 worker 用的是帶著同一組 `--config-dir`／`--local-config` 的 `spawn_detached`。
+
+**`tests/test_cli_sync.py` 的調整（逐項說明原因）：**
+1. 新增 autouse fixture，把 `worker.spawn_detached` 換成不啟動任何東西的 spawner：命令現在會像 hook 一樣喚醒 detached worker，測試不得真的啟動。
+2. `test_cli_rebuild_prints_one_json_line_...`：欄位集合加上四個 runtime 欄位，並斷言它們在一般成功時為 `null`／`null`／`null`／`false`。
+3. `test_cli_reconcile_without_an_index_is_deferred_and_exits_0` → `..._is_a_first_build_and_exits_0`：spec 6.3（v3.7）DB 不存在時任何 full sync 都是首次建置。
+4. `test_cli_reconcile_source_option_is_repeatable`、`test_cli_exit_code_table`、`test_cli_wait_must_be_finite_...`：Plan 2a 以 `sync.reconcile`／`sync.rebuild`／`sync.WriterLock` 當 seam，現在 seam 是 `coordinator.run_writer`／`coordinator.WriterLock`。exit code 表另加 `deferred`／`backoff` 與 `failed`／`state_write_failed` 兩列。
+5. `test_cli_rebuild_reports_an_unusable_index_file_as_failed_and_exits_1_...` → `test_cli_rebuild_defers_an_unusable_index_file_and_exits_0_...`：C16 第 4 列與 C22，無法使用的 index 不被碰，對外是 `deferred`（exit 0）；檔案 bytes 不變、stderr 空、訊息仍指出檔案與「確認後移除、再 rebuild」。
+
+**測試對照（骨架 → 測試）：**
+- import 重量 → `test_launch_import_weight.py`。launcher 安靜、不拋例外 → `test_launchers_print_nothing`、`test_a_launcher_survives_any_broken_state_directory_without_raising_or_printing`（3 個入口 × 9 種壞掉的狀態：狀態目錄是檔案或唯讀、`dirty/` 是檔案／唯讀／不可讀、`requests/`／`processing/` 不可讀、`status.json` 損壞／不可讀）、`test_a_spawner_that_raises_gives_spawn_failed_and_leaves_no_token`（3 個入口 × 3 種例外）、`test_a_path_that_cannot_be_encoded_is_skipped_and_the_others_still_get_markers`。
+- launcher 不取 writer lock → `test_a_launcher_never_waits_for_a_writer_that_holds_the_lock`（真實子程序持有 lock）。
+- DB 不存在／較舊／fatal 四種 → `test_without_an_index_...`、`test_with_an_older_index_the_request_is_a_rebuild`、`test_a_worker_started_this_way_builds_the_index_and_then_processes_the_marker`、`test_a_fatal_index_gets_a_marker_only_no_request_no_worker[newer|foreign_sqlite|truncated|not_wal]`（主檔 bytes 與 mtime 不變；非 `newer` 的三種不得出現 `-wal`／`-shm`，C19）。
+- `launch_session_start`／`wake_if_pending` 在 fatal DB → `test_session_start_on_a_fatal_index_keeps_its_request_...`、`test_wake_if_pending_on_a_fatal_index_wakes_nobody`。
+- CLI JSON：`test_a_final_status_write_failure_is_visible_although_the_outcome_is_succeeded`、`test_a_failed_disposition_is_visible_...`、`test_the_runtime_fields_are_present_on_every_command_...`。
+- CLI `index --paths` 四種 DB 狀態（C20）→ `test_index_on_a_usable_index_...`、`test_index_without_an_index_defers_...`、`test_index_on_an_older_index_...`、`test_index_on_a_fatal_index_only_leaves_the_marker[newer|unrecognized]`；以 monkeypatch 讓 `rebuild_locked`／`reconcile_locked` 一呼叫就失敗，斷言 `missing`／`older` 時 CLI 程序內沒有呼叫。
+- `incremental` 退避 → `test_index_inside_the_incremental_backoff_only_leaves_the_marker`。手動 `reconcile` 退避 → `test_reconcile_inside_the_backoff_leaves_its_request_and_says_when_to_come_back`、`test_reconcile_ignore_backoff_runs_and_the_marker_stage_of_the_same_lease_ignores_the_backoff_too`。
+
+- [ ] **Step 1：寫測試**
+
+建立 `tests/runtime/test_launch.py`：
+
+```python
+"""The launchers (spec 6.2, 6.9): what they leave on disk, when they wake a worker, and that
+nothing a Part A function can raise ever reaches a hook."""
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import replace
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+import yaml
+
+from agent_context.config.models import ScanRoot
+from agent_context.runtime.coordinator import RunRequest, run_writer
+from agent_context.runtime.launch import (
+    launch_post_tool_use,
+    launch_session_start,
+    prefilter_path,
+    record_paths,
+    wake_if_pending,
+)
+from agent_context.runtime.pending import pending_summary
+from agent_context.runtime.status import StatusFile, TrackState, read_status, write_status
+from agent_context.runtime.wake import read_token
+from agent_context.store import schema, sync
+
+
+@pytest.fixture
+def config(project):
+    return project.load()
+
+
+def _launch(config, project, spawner, clock, names=("a.md",), tool="Edit"):
+    return launch_post_tool_use(
+        config, [project.approved / name for name in names], cwd=project.root, tool=tool, spawner=spawner, clock=clock,
+    )
+
+
+def _build(project):
+    project.write_doc("a.md")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+
+
+def _markers(project):
+    return sorted(path.name for path in project.layout.dirty_dir.iterdir()) if project.layout.dirty_dir.exists() else []
+
+
+def _requests(project):
+    directory = project.layout.requests_pending_dir
+    return [yaml.safe_load(path.read_text(encoding="utf-8")) for path in sorted(directory.iterdir())] if directory.exists() else []
+
+
+def _set_status(project, **fields):
+    write_status(project.layout, replace(StatusFile.initial(), **fields))
+
+
+def _backoff(clock, seconds=30):
+    return TrackState("failed", 1, clock.now() + timedelta(seconds=seconds), "transaction_failed", "boom", ())
+
+
+# --- prefilter ------------------------------------------------------------------------------------
+
+def test_prefilter_resolves_relative_paths_against_the_given_cwd(config, project):
+    project.write_doc("sub/a.md")
+
+    assert prefilter_path(config, Path("sub/a.md"), project.approved) == project.canonical("sub/a.md")
+
+
+def test_prefilter_accepts_paths_under_a_source_root_or_a_scan_root_only(config, project, tmp_path):
+    scan = tmp_path / "scan"
+    scan.mkdir()
+    config = replace(config, local=replace(config.local, scan_roots=(ScanRoot("scan", scan, 3, (), False),)))
+
+    assert prefilter_path(config, project.approved / "x.md", tmp_path) is not None
+    assert prefilter_path(config, scan / "repo" / "note.md", tmp_path) is not None
+    assert prefilter_path(config, tmp_path / "elsewhere" / "x.md", tmp_path) is None
+    assert prefilter_path(config, tmp_path / "approved-but-not-really" / "x.md", tmp_path) is None
+
+
+def test_prefilter_accepts_the_root_itself_and_a_path_that_does_not_exist_yet(config, project):
+    assert prefilter_path(config, project.approved, project.root) == project.canonical("")
+    assert prefilter_path(config, project.approved / "new" / "deep" / "doc.md", project.root) == project.canonical("new/deep/doc.md")
+
+
+def test_prefilter_sees_through_a_symlinked_spelling_of_a_root(config, project, tmp_path):
+    link = tmp_path / "alias"
+    link.symlink_to(project.approved, target_is_directory=True)
+    project.write_doc("a.md")
+
+    assert prefilter_path(config, link / "a.md", tmp_path) == project.canonical("a.md")
+
+
+def test_prefilter_gives_the_same_canonical_path_as_the_sync_core(config, project, tmp_path):
+    project.write_doc("a.md")
+    link = tmp_path / "alias"
+    link.symlink_to(project.approved, target_is_directory=True)
+    for raw in (project.approved / "a.md", link / "a.md", project.approved / "missing" / "x.md", link / "missing.md"):
+        assert prefilter_path(config, raw, tmp_path) == sync._resolve_target_path(raw, tmp_path)
+
+
+# --- post tool use ---------------------------------------------------------------------------------
+
+def test_a_usable_index_gets_a_marker_and_one_worker(config, project, spawner, clock):
+    _build(project)
+
+    assert _launch(config, project, spawner, clock) == "spawned"
+
+    assert len(_markers(project)) == 1 and _requests(project) == []
+    assert spawner.calls == [read_token(project.layout).token_id]
+    assert not project.layout.status.exists()
+
+
+def test_a_second_launch_in_the_same_burst_reuses_the_worker_already_on_its_way(config, project, spawner, clock):
+    _build(project)
+    _launch(config, project, spawner, clock)
+
+    assert _launch(config, project, spawner, clock, names=("b.md",)) == "already_pending"
+
+    assert len(spawner.calls) == 1 and len(_markers(project)) == 2
+
+
+def test_the_marker_records_the_canonical_path_the_reason_and_the_tool(config, project, spawner, clock):
+    import json
+
+    _build(project)
+    _launch(config, project, spawner, clock, tool="MultiEdit")
+
+    [marker_file] = project.layout.dirty_dir.iterdir()
+    payload = json.loads(marker_file.read_text(encoding="utf-8"))
+    assert payload["path"] == str(project.canonical("a.md"))
+    assert (payload["reason"], payload["tool"]) == ("post_tool_use", "MultiEdit")
+
+
+def test_the_same_file_twice_is_one_marker(config, project, spawner, clock):
+    _build(project)
+    _launch(config, project, spawner, clock, names=("a.md", "a.md"))
+    _launch(config, project, spawner, clock)
+
+    assert len(_markers(project)) == 1
+
+
+def test_a_path_outside_every_root_leaves_nothing_and_wakes_nobody(config, project, spawner, clock, tmp_path):
+    _build(project)
+
+    outcome = launch_post_tool_use(config, [tmp_path / "elsewhere" / "x.md"], cwd=tmp_path, tool="Edit", spawner=spawner, clock=clock)
+
+    assert outcome is None and spawner.calls == [] and _markers(project) == []
+
+
+def test_without_an_index_the_launcher_leaves_a_marker_and_a_first_build_request_and_charges_nothing(config, project, spawner, clock):
+    project.write_doc("a.md")
+
+    assert _launch(config, project, spawner, clock) == "spawned"
+    assert _launch(config, project, spawner, clock, names=("b.md",)) == "already_pending"
+
+    [request] = _requests(project)
+    assert (request["operation"], request["scope"], request["reasons"]) == ("reconcile", "all", ["no_index"])
+    assert len(_markers(project)) == 2
+    assert not project.layout.status.exists()
+
+
+def test_with_an_older_index_the_request_is_a_rebuild(config, project, spawner, clock, make_db):
+    project.write_doc("a.md")
+    make_db(project.db_path, schema_version=0)
+
+    assert _launch(config, project, spawner, clock) == "spawned"
+
+    [request] = _requests(project)
+    assert (request["operation"], request["reasons"]) == ("rebuild", ["schema_mismatch"])
+
+
+def test_a_worker_started_this_way_builds_the_index_and_then_processes_the_marker(config, project, spawner, clock):
+    project.write_doc("a.md")
+    _launch(config, project, spawner, clock)
+    token_id = spawner.calls[0]
+
+    result = run_writer(config, RunRequest("worker", token_id=token_id), spawner=spawner, clock=clock)
+
+    assert result.outcome == "succeeded" and result.incremental.processed == (("approved-memory", "a.md"),)
+    assert summary_is_empty(project)
+    assert read_token(project.layout) is None
+    assert read_status(project.layout).incremental == TrackState("succeeded", 0, None, None, None, ())
+
+
+def summary_is_empty(project):
+    summary = pending_summary(project.layout)
+    return (summary.full_sync_work, summary.incremental_work, summary.processing) == (0, 0, 0)
+
+
+def _unusable(project, kind):
+    project.db_path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "newer":
+        import sqlite3
+
+        conn = sqlite3.connect(str(project.db_path))
+        conn.execute("PRAGMA journal_mode=WAL")
+        schema.create_schema(conn)
+        conn.execute("UPDATE meta SET schema_version = ?", (schema.SCHEMA_VERSION + 1,))
+        conn.commit()
+        conn.close()
+    elif kind == "foreign_sqlite":
+        import sqlite3
+
+        conn = sqlite3.connect(str(project.db_path))
+        conn.execute("CREATE TABLE notes (body TEXT)")
+        conn.commit()
+        conn.close()
+    elif kind == "truncated":
+        _unusable(project, "newer")
+        project.db_path.write_bytes(project.db_path.read_bytes()[:60])
+        for sidecar in project.db_path.parent.glob("index.db-*"):
+            sidecar.unlink()
+    elif kind == "not_wal":
+        import sqlite3
+
+        conn = sqlite3.connect(str(project.db_path))
+        conn.execute("PRAGMA journal_mode=DELETE")
+        schema.create_schema(conn)
+        conn.commit()
+        conn.close()
+    else:
+        raise AssertionError(kind)
+
+
+FATAL_KINDS = ["newer", "foreign_sqlite", "truncated", "not_wal"]
+
+
+def _db_files(project):
+    return sorted(path.name for path in project.db_path.parent.glob("index.db*"))
+
+
+@pytest.mark.parametrize("kind", FATAL_KINDS)
+def test_a_fatal_index_gets_a_marker_only_no_request_no_worker(config, project, spawner, clock, kind):
+    project.write_doc("a.md")
+    _unusable(project, kind)
+    before = (project.db_path.read_bytes(), project.db_path.stat().st_mtime_ns)
+
+    assert _launch(config, project, spawner, clock) is None
+
+    assert len(_markers(project)) == 1 and _requests(project) == []
+    assert spawner.calls == [] and read_token(project.layout) is None
+    assert (project.db_path.read_bytes(), project.db_path.stat().st_mtime_ns) == before
+    allowed = ["index.db"] if kind != "newer" else None
+    if allowed is not None:
+        assert _db_files(project) == allowed
+    else:
+        assert set(_db_files(project)) <= {"index.db", "index.db-wal", "index.db-shm"}
+
+
+def test_an_incremental_backoff_keeps_the_marker_but_wakes_nobody(config, project, spawner, clock):
+    _build(project)
+    _set_status(project, incremental=_backoff(clock))
+
+    assert _launch(config, project, spawner, clock) is None
+    assert len(_markers(project)) == 1 and spawner.calls == []
+
+    clock.advance(31)
+    assert _launch(config, project, spawner, clock) == "spawned"
+
+
+def test_a_missing_index_follows_the_full_sync_track_so_an_incremental_backoff_does_not_matter(config, project, spawner, clock):
+    project.write_doc("a.md")
+    project.layout.ensure_dirs()
+    _set_status(project, incremental=_backoff(clock, 600))
+
+    assert _launch(config, project, spawner, clock) == "spawned"
+
+
+def test_a_missing_index_waits_for_the_full_sync_backoff_but_still_leaves_its_marker_and_request(config, project, spawner, clock):
+    project.write_doc("a.md")
+    project.layout.ensure_dirs()
+    _set_status(project, full_sync=_backoff(clock, 600))
+
+    assert _launch(config, project, spawner, clock) is None
+
+    assert spawner.calls == [] and len(_markers(project)) == 1 and len(_requests(project)) == 1
+
+
+def test_a_fresh_running_writer_is_left_alone(config, project, spawner, clock):
+    _build(project)
+    project.layout.ensure_dirs()
+    _set_status(project, state="running", run_id="r", operation="reconcile", started_at=clock.now(), heartbeat_at=clock.now())
+
+    assert _launch(config, project, spawner, clock) is None
+    assert len(_markers(project)) == 1
+
+
+_HOLD = """
+import sys
+from pathlib import Path
+from agent_context.store.lock import WriterLock
+
+with WriterLock(Path(sys.argv[1])):
+    print("locked", flush=True)
+    sys.stdin.read()
+"""
+
+
+def test_a_launcher_never_waits_for_a_writer_that_holds_the_lock(config, project, spawner, clock, child_env):
+    _build(project)
+    project.layout.ensure_dirs()
+    holder = subprocess.Popen(
+        [sys.executable, "-c", _HOLD, str(project.layout.writer_lock)], env=child_env, text=True,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        assert holder.stdout.readline().strip() == "locked"
+        assert _launch(config, project, spawner, clock) == "spawned"
+        assert len(_markers(project)) == 1
+    finally:
+        holder.communicate(timeout=30)
+
+
+def test_launchers_print_nothing(config, project, spawner, clock, capfd):
+    _build(project)
+    spawner.error = RuntimeError("cannot spawn")
+
+    _launch(config, project, spawner, clock)
+    launch_session_start(config, spawner=spawner, clock=clock)
+    wake_if_pending(config, spawner=spawner, clock=clock)
+
+    captured = capfd.readouterr()
+    assert captured.out == "" and captured.err == ""
+
+
+# --- survival: nothing Part A can raise reaches the hook ---------------------------------------------
+
+@pytest.mark.parametrize("entry", ["post_tool_use", "session_start", "wake_if_pending"])
+@pytest.mark.parametrize("error", [OSError("exec failed"), RuntimeError("boom"), ValueError("bad")])
+def test_a_spawner_that_raises_gives_spawn_failed_and_leaves_no_token(config, project, spawner, clock, entry, error):
+    _build(project)
+    project.layout.ensure_dirs()
+    spawner.error = error
+    if entry == "wake_if_pending":
+        record_paths(config, project.layout, [project.approved / "a.md"], cwd=project.root, reason="test", tool=None, clock=clock)
+
+    outcome = {
+        "post_tool_use": lambda: _launch(config, project, spawner, clock),
+        "session_start": lambda: launch_session_start(config, spawner=spawner, clock=clock),
+        "wake_if_pending": lambda: wake_if_pending(config, spawner=spawner, clock=clock),
+    }[entry]()
+
+    assert outcome == "spawn_failed"
+    assert read_token(project.layout) is None
+    assert "spawning the worker" in (project.layout.logs_dir / "worker.log").read_text(encoding="utf-8")
+
+
+def _break_state(project, how):
+    layout = project.layout
+    layout.ensure_dirs()
+    if how == "state_dir_is_a_file":
+        shutil.rmtree(layout.root)
+        layout.root.write_text("a file where the state directory should be", encoding="utf-8")
+    elif how == "state_dir_read_only":
+        layout.root.chmod(0o500)
+    elif how == "dirty_read_only":
+        layout.dirty_dir.chmod(0o500)
+    elif how == "dirty_is_a_file":
+        shutil.rmtree(layout.dirty_dir)
+        layout.dirty_dir.write_text("a file", encoding="utf-8")
+    elif how == "dirty_unreadable":
+        layout.dirty_dir.chmod(0o000)
+    elif how == "requests_unreadable":
+        layout.requests_pending_dir.chmod(0o000)
+    elif how == "processing_unreadable":
+        layout.processing_dir.chmod(0o000)
+    elif how == "status_corrupt":
+        layout.status.write_text("{not json", encoding="utf-8")
+    elif how == "status_unreadable":
+        write_status(layout, StatusFile.initial())
+        layout.status.chmod(0o000)
+    else:
+        raise AssertionError(how)
+
+
+def _restore_state(project):
+    for path in (
+        project.layout.root, project.layout.dirty_dir, project.layout.requests_pending_dir,
+        project.layout.processing_dir, project.layout.status,
+    ):
+        if path.exists() and not path.is_symlink():
+            path.chmod(0o700 if path.is_dir() else 0o600)
+
+
+BROKEN_STATES = [
+    "state_dir_is_a_file", "state_dir_read_only", "dirty_is_a_file", "dirty_read_only", "dirty_unreadable",
+    "requests_unreadable", "processing_unreadable", "status_corrupt", "status_unreadable",
+]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="file permissions do not bind root")
+@pytest.mark.parametrize("how", BROKEN_STATES)
+@pytest.mark.parametrize("entry", ["post_tool_use", "session_start", "wake_if_pending"])
+def test_a_launcher_survives_any_broken_state_directory_without_raising_or_printing(config, project, spawner, clock, capfd, entry, how):
+    _build(project)
+    _break_state(project, how)
+    call = {
+        "post_tool_use": lambda: _launch(config, project, spawner, clock),
+        "session_start": lambda: launch_session_start(config, spawner=spawner, clock=clock),
+        "wake_if_pending": lambda: wake_if_pending(config, spawner=spawner, clock=clock),
+    }[entry]
+    try:
+        outcome = call()
+    finally:
+        _restore_state(project)
+
+    assert outcome in (None, "spawned", "already_pending", "guard_busy", "spawn_failed")
+    captured = capfd.readouterr()
+    assert captured.out == "" and captured.err == ""
+
+
+def test_a_corrupt_status_file_counts_as_everything_due_for_a_launcher(config, project, spawner, clock):
+    _build(project)
+    project.layout.ensure_dirs()
+    project.layout.status.write_text("{not json", encoding="utf-8")
+
+    assert _launch(config, project, spawner, clock) == "spawned"
+
+
+def test_a_path_that_cannot_be_encoded_is_skipped_and_the_others_still_get_markers(config, project, spawner, clock):
+    _build(project)
+    bad = project.approved / os.fsdecode(b"bad-\xff-name.md")
+    nul = project.approved / "nul\x00.md"
+
+    outcome = launch_post_tool_use(
+        config, [bad, nul, project.approved / "a.md"], cwd=project.root, tool="Edit", spawner=spawner, clock=clock,
+    )
+
+    assert outcome == "spawned" and len(_markers(project)) == 1
+    log = (project.layout.logs_dir / "worker.log").read_text(encoding="utf-8")
+    assert log.count("skipping a path that cannot be recorded") == 2
+
+
+def test_only_unencodable_paths_means_no_marker_and_no_worker(config, project, spawner, clock, capfd):
+    _build(project)
+    bad = project.approved / os.fsdecode(b"bad-\xff-name.md")
+
+    assert launch_post_tool_use(config, [bad], cwd=project.root, tool=None, spawner=spawner, clock=clock) is None
+    assert _markers(project) == [] and spawner.calls == []
+    assert capfd.readouterr() == ("", "")
+
+
+def test_record_paths_reports_which_canonical_paths_were_written(config, project, clock):
+    project.layout.ensure_dirs()
+    written = record_paths(
+        config, project.layout, [project.approved / "a.md", project.root / "elsewhere.md"], cwd=project.root,
+        reason="manual_index", tool=None, clock=clock,
+    )
+    assert written == [project.canonical("a.md")]
+
+
+# --- session start -------------------------------------------------------------------------------------
+
+def test_session_start_leaves_a_full_scope_request_and_wakes_a_worker(config, project, spawner, clock):
+    _build(project)
+
+    assert launch_session_start(config, spawner=spawner, clock=clock) == "spawned"
+
+    [request] = _requests(project)
+    assert (request["operation"], request["scope"], request["sources"], request["reasons"]) == ("reconcile", "all", [], ["session_start"])
+    assert len(spawner.calls) == 1
+
+
+def test_session_start_reasons_are_the_callers(config, project, spawner, clock):
+    _build(project)
+    launch_session_start(config, reasons=("session_start", "resume"), spawner=spawner, clock=clock)
+    assert _requests(project)[0]["reasons"] == ["resume", "session_start"]
+
+
+def test_session_start_inside_the_full_sync_backoff_still_leaves_its_request(config, project, spawner, clock):
+    _build(project)
+    _set_status(project, full_sync=_backoff(clock))
+
+    assert launch_session_start(config, spawner=spawner, clock=clock) is None
+    assert len(_requests(project)) == 1 and spawner.calls == []
+
+
+@pytest.mark.parametrize("kind", FATAL_KINDS)
+def test_session_start_on_a_fatal_index_keeps_its_request_for_after_the_repair_and_wakes_nobody(config, project, spawner, clock, kind):
+    _unusable(project, kind)
+
+    assert launch_session_start(config, spawner=spawner, clock=clock) is None
+
+    assert len(_requests(project)) == 1 and spawner.calls == []
+
+
+# --- wake_if_pending -----------------------------------------------------------------------------------
+
+def test_wake_if_pending_with_nothing_pending_does_nothing(config, project, spawner, clock):
+    _build(project)
+    assert wake_if_pending(config, spawner=spawner, clock=clock) is None
+    assert spawner.calls == []
+
+
+def test_wake_if_pending_without_a_state_directory_creates_nothing(config, project, spawner, clock):
+    assert wake_if_pending(config, spawner=spawner, clock=clock) is None
+    assert not project.state_dir.exists()
+
+
+def test_wake_if_pending_wakes_a_worker_for_due_work_and_writes_no_files_of_its_own(config, project, spawner, clock, put_marker):
+    _build(project)
+    project.layout.ensure_dirs()
+    put_marker(project.layout, project.canonical("a.md"))
+
+    assert wake_if_pending(config, spawner=spawner, clock=clock) == "spawned"
+
+    assert len(_markers(project)) == 1 and _requests(project) == []
+
+
+@pytest.mark.parametrize("kind", FATAL_KINDS)
+def test_wake_if_pending_on_a_fatal_index_wakes_nobody(config, project, spawner, clock, put_marker, kind):
+    _unusable(project, kind)
+    project.layout.ensure_dirs()
+    put_marker(project.layout, project.canonical("a.md"))
+
+    assert wake_if_pending(config, spawner=spawner, clock=clock) is None
+    assert spawner.calls == []
+
+
+def test_wake_if_pending_respects_the_incremental_backoff(config, project, spawner, clock, put_marker):
+    _build(project)
+    project.layout.ensure_dirs()
+    put_marker(project.layout, project.canonical("a.md"))
+    _set_status(project, incremental=_backoff(clock))
+
+    assert wake_if_pending(config, spawner=spawner, clock=clock) is None
+    clock.advance(31)
+    assert wake_if_pending(config, spawner=spawner, clock=clock) == "spawned"
+```
+
+建立 `tests/runtime/test_launch_import_weight.py`：
+
+```python
+"""A hook must not pay for the sync core (spec 6.2 step 2): importing the launcher and running
+every launcher entry point leaves the heavy modules unloaded."""
+import json
+import subprocess
+import sys
+
+FORBIDDEN = (
+    "agent_context.store.sync", "agent_context.pipeline", "agent_context.adapters",
+    "agent_context.runtime.coordinator", "agent_context.inventory",
+)
+
+_PROBE = """
+import json, sys
+from pathlib import Path
+
+forbidden = json.loads(sys.argv[5])
+
+def loaded():
+    return sorted(
+        name for name in sys.modules if any(name == bad or name.startswith(bad + ".") for bad in forbidden)
+    )
+
+import agent_context.runtime.launch as launch
+after_import = loaded()
+
+from agent_context.config.loader import load_config
+config = load_config(Path(sys.argv[1]), Path(sys.argv[2]))
+spawned = []
+launch.launch_post_tool_use(config, [Path(sys.argv[3]) / "a.md"], cwd=Path(sys.argv[3]), tool="Edit", spawner=spawned.append)
+launch.launch_session_start(config, spawner=spawned.append)
+launch.wake_if_pending(config, spawner=spawned.append)
+print(json.dumps({"after_import": after_import, "after_calls": loaded(), "spawned": len(spawned)}))
+"""
+
+
+def test_importing_and_running_the_launchers_loads_none_of_the_heavy_modules(project, child_env):
+    project.write_doc("a.md")
+
+    completed = subprocess.run(
+        [sys.executable, "-c", _PROBE, str(project.config_dir), str(project.local_config), str(project.approved), "unused", json.dumps(FORBIDDEN)],
+        env=child_env, capture_output=True, text=True, check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert report["after_import"] == []
+    assert report["after_calls"] == []
+    assert report["spawned"] >= 1
+    assert completed.stdout.strip().count("\n") == 0, "the launchers must not print"
+```
+
+建立 `tests/runtime/test_cli_runtime.py`：
+
+```python
+"""The CLI on top of the coordinator (spec 6.1, 6.2, 6.8): JSON surface, backoff flags and the
+four index states of manual `index --paths`. No test here may start a real worker."""
+import json
+import shutil
+from dataclasses import replace
+from datetime import timedelta
+
+import pytest
+import yaml
+
+from agent_context.cli import main
+from agent_context.runtime import coordinator, worker
+from agent_context.runtime.statefiles import SYSTEM_CLOCK
+from agent_context.runtime.status import StatusFile, TrackState, read_status, write_status
+from agent_context.store import schema, sync
+
+
+@pytest.fixture(autouse=True)
+def spawned(monkeypatch):
+    """Every worker the CLI would start is recorded instead."""
+    calls: list[str] = []
+    monkeypatch.setattr(worker, "spawn_detached", lambda config_args, layout: calls.append)
+    return calls
+
+
+def _cli(project, capsys, command, *extra):
+    code = main([command, "--config-dir", str(project.config_dir), "--local-config", str(project.local_config), *extra])
+    captured = capsys.readouterr()
+    lines = captured.out.strip().splitlines()
+    assert len(lines) == 1, captured.out
+    assert captured.err == ""
+    return code, json.loads(lines[0])
+
+
+def _build(project):
+    project.write_doc("a.md")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+
+
+def _requests(project):
+    directory = project.layout.requests_pending_dir
+    return [yaml.safe_load(path.read_text(encoding="utf-8")) for path in sorted(directory.iterdir())] if directory.exists() else []
+
+
+def _markers(project):
+    return sorted(path.name for path in project.layout.dirty_dir.iterdir()) if project.layout.dirty_dir.exists() else []
+
+
+def _set_status(project, **fields):
+    write_status(project.layout, replace(StatusFile.initial(), **fields))
+
+
+def _backoff(seconds):
+    return TrackState("failed", 2, SYSTEM_CLOCK.now() + timedelta(seconds=seconds), "transaction_failed", "boom", ())
+
+
+# --- the JSON surface -------------------------------------------------------------------------------
+
+def test_the_runtime_fields_are_present_on_every_command_and_neutral_on_a_clean_run(project, capsys):
+    project.write_doc("a.md")
+    for command, extra in (("rebuild", ()), ("reconcile", ()), ("index", ("--paths", str(project.approved / "a.md")))):
+        _, payload = _cli(project, capsys, command, *extra)
+        assert (payload["next_retry_after"], payload["launch"], payload["status_write_failed"], payload["disposition_failed"]) == (
+            None, None, None, False,
+        )
+
+
+def test_a_final_status_write_failure_is_visible_although_the_outcome_is_succeeded(project, capsys, monkeypatch):
+    project.write_doc("a.md")
+    real = coordinator.write_status
+
+    def failing(layout, status):
+        if status.state == "idle":
+            raise OSError(28, "No space left on device")
+        real(layout, status)
+
+    monkeypatch.setattr(coordinator, "write_status", failing)
+
+    code, payload = _cli(project, capsys, "rebuild")
+
+    assert code == 0
+    assert (payload["outcome"], payload["status_write_failed"], payload["disposition_failed"]) == ("succeeded", "final", False)
+    assert payload["launch"] is None
+
+
+def test_a_failed_disposition_is_visible_although_the_outcome_is_succeeded(project, capsys, monkeypatch):
+    project.write_doc("a.md")
+
+    def failing(layout, dispositions):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(coordinator, "apply_dispositions", failing)
+
+    code, payload = _cli(project, capsys, "rebuild")
+
+    assert code == 0
+    assert (payload["outcome"], payload["disposition_failed"], payload["status_write_failed"]) == ("succeeded", True, None)
+
+
+def test_a_state_directory_that_cannot_be_written_is_a_failed_json_not_a_traceback(project, capsys):
+    project.state_dir.write_text("a file where the state directory should be", encoding="utf-8")
+
+    code, payload = _cli(project, capsys, "index", "--paths", str(project.approved / "a.md"))
+
+    assert code == 1
+    assert (payload["outcome"], payload["reason_code"], payload["status_write_failed"]) == ("failed", "state_write_failed", "initial")
+
+
+# --- index --paths over the four index states (C20) --------------------------------------------------
+
+def test_index_on_a_usable_index_processes_the_marker_and_leaves_no_request(project, capsys):
+    _build(project)
+    project.write_doc("b.md")
+
+    code, payload = _cli(project, capsys, "index", "--paths", str(project.approved / "b.md"))
+
+    assert code == 0 and payload["outcome"] == "succeeded"
+    assert payload["processed"] == [["approved-memory", "b.md"]]
+    assert _markers(project) == [] and _requests(project) == []
+
+
+@pytest.fixture
+def full_sync_cores_forbidden(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("manual index must never run a full sync")
+
+    monkeypatch.setattr(coordinator, "rebuild_locked", forbidden)
+    monkeypatch.setattr(coordinator, "reconcile_locked", forbidden)
+    monkeypatch.setattr(sync, "rebuild_locked", forbidden)
+    monkeypatch.setattr(sync, "reconcile_locked", forbidden)
+
+
+def test_index_without_an_index_defers_keeps_the_marker_and_asks_for_a_first_build(project, capsys, spawned, full_sync_cores_forbidden):
+    project.write_doc("a.md")
+
+    code, payload = _cli(project, capsys, "index", "--paths", str(project.approved / "a.md"))
+
+    assert code == 0
+    assert (payload["outcome"], payload["reason_code"], payload["launch"]) == ("deferred", "no_index", "spawned")
+    assert len(spawned) == 1 and len(_markers(project)) == 1
+    [request] = _requests(project)
+    assert (request["operation"], request["scope"], request["reasons"]) == ("reconcile", "all", ["no_index"])
+    assert not project.db_path.exists() and not project.layout.status.exists()
+
+
+def test_index_on_an_older_index_defers_and_asks_for_the_upgrade(project, capsys, spawned, make_db, full_sync_cores_forbidden):
+    project.write_doc("a.md")
+    make_db(project.db_path, schema_version=0)
+
+    code, payload = _cli(project, capsys, "index", "--paths", str(project.approved / "a.md"))
+
+    assert code == 0
+    assert (payload["outcome"], payload["reason_code"], payload["launch"]) == ("deferred", "schema_mismatch", "spawned")
+    [request] = _requests(project)
+    assert (request["operation"], request["reasons"]) == ("rebuild", ["schema_mismatch"])
+    assert len(_markers(project)) == 1
+
+
+@pytest.mark.parametrize(
+    ("state", "reason"), [("newer", "schema_newer"), ("unrecognized", "schema_mismatch")],
+)
+def test_index_on_a_fatal_index_only_leaves_the_marker(project, capsys, spawned, make_db, full_sync_cores_forbidden, state, reason):
+    project.write_doc("a.md")
+    if state == "newer":
+        make_db(project.db_path, schema_version=schema.SCHEMA_VERSION + 1)
+    else:
+        project.db_path.parent.mkdir(parents=True)
+        project.db_path.write_bytes(b"not an sqlite database\n" * 8)
+    before = project.db_path.read_bytes()
+
+    code, payload = _cli(project, capsys, "index", "--paths", str(project.approved / "a.md"))
+
+    assert code == 0
+    assert (payload["outcome"], payload["reason_code"], payload["launch"]) == ("deferred", reason, None)
+    assert spawned == [] and _requests(project) == [] and len(_markers(project)) == 1
+    assert project.db_path.read_bytes() == before
+
+
+def test_index_inside_the_incremental_backoff_only_leaves_the_marker(project, capsys, spawned):
+    _build(project)
+    project.write_doc("b.md")
+    _set_status(project, incremental=_backoff(120))
+
+    code, payload = _cli(project, capsys, "index", "--paths", str(project.approved / "b.md"))
+
+    assert code == 0
+    assert (payload["outcome"], payload["reason_code"]) == ("deferred", "backoff")
+    assert payload["next_retry_after"] is not None
+    assert len(_markers(project)) == 1 and spawned == []
+
+
+def test_index_has_no_ignore_backoff_flag(project, capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        main(["index", "--config-dir", str(project.config_dir), "--local-config", str(project.local_config),
+              "--paths", "a.md", "--ignore-backoff"])
+    assert excinfo.value.code == 2
+    assert "--ignore-backoff" in capsys.readouterr().err
+
+
+# --- reconcile / rebuild and the backoff (C10) --------------------------------------------------------
+
+def test_reconcile_inside_the_backoff_leaves_its_request_and_says_when_to_come_back(project, capsys, spawned):
+    _build(project)
+    _set_status(project, full_sync=_backoff(300))
+
+    code, payload = _cli(project, capsys, "reconcile")
+
+    assert code == 0
+    assert (payload["outcome"], payload["reason_code"]) == ("deferred", "backoff")
+    assert payload["next_retry_after"] is not None
+    assert len(_requests(project)) == 1
+    assert read_status(project.layout).full_sync.consecutive_failures == 2
+    assert spawned == []
+
+
+def test_reconcile_ignore_backoff_runs_and_the_marker_stage_of_the_same_lease_ignores_the_backoff_too(project, capsys):
+    _build(project)
+    project.write_doc("b.md")
+    from agent_context.runtime.launch import record_paths
+
+    record_paths(project.load(), project.layout, [project.approved / "b.md"], cwd=project.root, reason="test", tool=None, clock=SYSTEM_CLOCK)
+    _set_status(project, full_sync=_backoff(300), incremental=_backoff(300))
+
+    code, payload = _cli(project, capsys, "reconcile", "--ignore-backoff")
+
+    assert code == 0 and payload["outcome"] == "succeeded"
+    assert payload["processed"] == [["approved-memory", "b.md"]]
+    status = read_status(project.layout)
+    assert status.full_sync.consecutive_failures == 0 and status.incremental.consecutive_failures == 0
+    assert _requests(project) == [] and _markers(project) == []
+
+
+def test_rebuild_ignore_backoff_is_accepted(project, capsys):
+    _build(project)
+    _set_status(project, full_sync=_backoff(300))
+
+    code, payload = _cli(project, capsys, "rebuild", "--ignore-backoff")
+
+    assert code == 0 and payload["outcome"] == "succeeded"
+
+
+def test_ignore_backoff_reaches_the_coordinator(project, capsys, monkeypatch):
+    seen = []
+
+    def fake(config, request, *, spawner, clock=None):
+        seen.append(request)
+        return coordinator.CoordinatorResult("succeeded", None, None, None, None, None, None, False)
+
+    monkeypatch.setattr(coordinator, "run_writer", fake)
+
+    _cli(project, capsys, "rebuild", "--ignore-backoff")
+    _cli(project, capsys, "reconcile", "--source", "x")
+
+    assert seen == [
+        coordinator.RunRequest("manual_rebuild", ignore_backoff=True),
+        coordinator.RunRequest("manual_reconcile", sources=("x",)),
+    ]
+
+
+def test_rebuild_failure_leaves_its_request_and_charges_the_full_sync_track(project, capsys):
+    project.write_doc("a.md")
+    shutil.rmtree(project.approved)
+
+    code, payload = _cli(project, capsys, "rebuild")
+
+    assert code == 1 and (payload["outcome"], payload["reason_code"]) == ("failed", "incomplete_run")
+    assert len(_requests(project)) == 1 and _requests(project)[0]["operation"] == "rebuild"
+    assert read_status(project.layout).full_sync.consecutive_failures == 1
+    assert payload["next_retry_after"] is not None
+
+
+def test_a_busy_writer_lock_is_a_deferred_exit_zero(project, capsys):
+    from agent_context.store.lock import WriterLock
+
+    _build(project)
+    with WriterLock(project.layout.writer_lock):
+        code, payload = _cli(project, capsys, "reconcile")
+
+    assert code == 0 and (payload["outcome"], payload["reason_code"]) == ("deferred", "lock_busy")
+```
+
+調整 `tests/test_cli_sync.py`（原因見上）：
+
+```diff
+diff --git a/tests/test_cli_sync.py b/tests/test_cli_sync.py
+--- a/tests/test_cli_sync.py
++++ b/tests/test_cli_sync.py
+@@ -7,7 +7,13 @@ import pytest
+ import yaml
+ 
+ from agent_context.cli import main
+-from agent_context.store import sync
++from agent_context.runtime import coordinator, worker
++
++
++@pytest.fixture(autouse=True)
++def _never_start_a_real_worker(monkeypatch):
++    """The commands now wake detached workers like a hook would; none of these tests may start one."""
++    monkeypatch.setattr(worker, "spawn_detached", lambda config_args, layout: (lambda token_id: None))
+ 
+ 
+ def _write_project_config(tmp_path):
+@@ -61,7 +67,11 @@ def test_cli_rebuild_prints_one_json_line_with_run_result_fields_and_exits_0(tmp
+     assert set(payload) == {
+         "outcome", "reason_code", "documents_written", "documents_deleted", "ingest_errors",
+         "failed_sources", "clean", "index_generation", "message", "processed",
++        "next_retry_after", "launch", "status_write_failed", "disposition_failed",
+     }
++    assert (payload["next_retry_after"], payload["launch"], payload["status_write_failed"], payload["disposition_failed"]) == (
++        None, None, None, False,
++    )
+     assert payload["outcome"] == "succeeded"
+     assert payload["documents_written"] == 1
+     assert payload["index_generation"] == 1
+@@ -69,13 +79,15 @@ def test_cli_rebuild_prints_one_json_line_with_run_result_fields_and_exits_0(tmp
+     assert payload["processed"] == []
+ 
+ 
+-def test_cli_reconcile_without_an_index_is_deferred_and_exits_0(tmp_path, capsys):
++def test_cli_reconcile_without_an_index_is_a_first_build_and_exits_0(tmp_path, capsys):
++    # Plan 2a deferred this as no_index; spec 6.3 (v3.7) turns any full sync on a missing index into the first build.
+     exit_code, captured = _run(tmp_path, capsys, "reconcile")
+ 
+     assert exit_code == 0
+     payload = _json_line(captured)
+-    assert payload["outcome"] == "deferred"
+-    assert payload["reason_code"] == "no_index"
++    assert payload["outcome"] == "succeeded"
++    assert payload["documents_written"] == 1
++    assert payload["index_generation"] == 1
+ 
+ 
+ def test_cli_reconcile_after_rebuild_writes_nothing(tmp_path, capsys):
+@@ -104,17 +116,16 @@ def test_cli_reconcile_unknown_source_exits_2(tmp_path, capsys):
+ def test_cli_reconcile_source_option_is_repeatable(tmp_path, capsys, monkeypatch):
+     seen = {}
+ 
+-    def _fake_reconcile(config, *, sources=None, wait_seconds=0.0):
+-        seen["sources"] = sources
+-        seen["wait_seconds"] = wait_seconds
+-        return sync.RunResult("succeeded", None, 0, 0, 0, (), True, 1, None)
++    def _fake_run_writer(config, request, *, spawner, clock=None):
++        seen["request"] = request
++        return coordinator.CoordinatorResult("succeeded", None, None, None, None, None, None, False)
+ 
+-    monkeypatch.setattr(sync, "reconcile", _fake_reconcile)
++    monkeypatch.setattr(coordinator, "run_writer", _fake_run_writer)
+ 
+     exit_code, _ = _run(tmp_path, capsys, "reconcile", "--source", "a", "--source", "b", "--wait", "2.5")
+ 
+     assert exit_code == 0
+-    assert seen == {"sources": ["a", "b"], "wait_seconds": 2.5}
++    assert seen["request"] == coordinator.RunRequest("manual_reconcile", sources=("a", "b"), wait_seconds=2.5)
+ 
+ 
+ def test_cli_reconcile_partial_exits_1(tmp_path, capsys):
+@@ -216,7 +227,9 @@ def _make_unusable_index(db_path: Path, kind: str) -> None:
+ 
+ 
+ @pytest.mark.parametrize("kind", _UNUSABLE_INDEX_KINDS)
+-def test_cli_rebuild_reports_an_unusable_index_file_as_failed_and_exits_1_without_a_traceback(tmp_path, capsys, kind):
++def test_cli_rebuild_defers_an_unusable_index_file_and_exits_0_without_a_traceback(tmp_path, capsys, kind):
++    # Plan 2a reported failed/exit 1. Spec 6.6 (v3.7, C22): a run that cannot use the index
++    # never touches it and reports deferred; the message still names the file and the manual way out.
+     _write_project_config(tmp_path)
+     db_path = tmp_path / "state" / "index.db"
+     _make_unusable_index(db_path, kind)
+@@ -224,10 +237,11 @@ def test_cli_rebuild_reports_an_unusable_index_file_as_failed_and_exits_1_withou
+ 
+     exit_code, captured = _run(tmp_path, capsys, "rebuild")
+ 
+-    assert exit_code == 1
++    assert exit_code == 0
+     payload = _json_line(captured)
+-    assert payload["outcome"] == "failed"
++    assert payload["outcome"] == "deferred"
+     assert payload["reason_code"] == "schema_mismatch"
++    assert "remove" in payload["message"] and "rebuild" in payload["message"]
+     assert str(db_path) in payload["message"]
+     assert captured.err == ""
+     assert db_path.read_bytes() == before
+@@ -257,7 +271,7 @@ def test_cli_wait_must_be_a_finite_non_negative_number_and_never_tries_the_lock(
+     def _must_not_lock(*args, **kwargs):
+         raise AssertionError("an invalid --wait must be rejected before any lock attempt")
+ 
+-    monkeypatch.setattr(sync, "WriterLock", _must_not_lock)
++    monkeypatch.setattr(coordinator, "WriterLock", _must_not_lock)
+ 
+     with pytest.raises(SystemExit) as excinfo:
+         _run(tmp_path, capsys, command_args[0], *command_args[1:], "--wait", wait)
+@@ -300,19 +314,21 @@ def test_cli_repo_identity_collision_exits_3_with_identity_collision_reason(tmp_
+         ("deferred", "lock_busy", 0),
+         ("deferred", "no_index", 0),
+         ("deferred", "schema_mismatch", 0),
++        ("deferred", "backoff", 0),
+         ("partial", None, 1),
+         ("failed", "transaction_failed", 1),
+         ("failed", "incomplete_run", 1),
+         ("failed", "schema_newer", 1),
+         ("failed", "schema_mismatch", 1),
++        ("failed", "state_write_failed", 1),
+         ("failed", "config_error", 2),
+         ("failed", "identity_collision", 3),
+     ],
+ )
+ def test_cli_exit_code_table(tmp_path, capsys, monkeypatch, outcome, reason_code, expected_exit):
+     monkeypatch.setattr(
+-        sync, "rebuild",
+-        lambda config, *, wait_seconds=0.0: sync.RunResult(outcome, reason_code, 0, 0, 0, (), False, None, None),
++        coordinator, "run_writer",
++        lambda config, request, *, spawner, clock=None: coordinator.CoordinatorResult(outcome, reason_code, None, None, None, None, None, False),
+     )
+ 
+     exit_code, captured = _run(tmp_path, capsys, "rebuild")
+```
+
+- [ ] **Step 2：執行並確認失敗**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest tests/runtime/test_launch.py tests/runtime/test_launch_import_weight.py tests/runtime/test_cli_runtime.py tests/test_cli_sync.py -q -W error
+```
+
+實際輸出（節錄）：
+
+```text
+=========================== short test summary info ============================
+ERROR tests/runtime/test_launch.py
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+1 error
+```
+
+- [ ] **Step 3：實作**
+
+建立 `src/agent_context/runtime/launch.py`：
+
+```python
+"""Launchers: the only functions a hook calls (spec 6.2, 6.9; Plan 4 wires them to Claude Code).
+
+A launcher writes its marker or request, asks "is anything due?", wakes at most one detached
+worker and returns. It takes no writer lock, runs no sync core, prints nothing, and swallows
+every exception into the capped log: a hook must never fail or pollute stdout. It is also
+import-light -- sync core, pipeline and adapters are never loaded here (spec 6.2 step 2); the
+test_launch_import_weight test pins that.
+"""
+from __future__ import annotations
+
+from collections.abc import Sequence
+from functools import partial
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from agent_context.ownership.slug import canonical_path
+from agent_context.runtime.observe import classify_db, is_fatal
+from agent_context.runtime.pending import create_request, new_marker, write_marker
+from agent_context.runtime.statefiles import SYSTEM_CLOCK, Clock, StateLayout
+from agent_context.runtime.trigger import ensure_full_sync_request, wake_if_due
+from agent_context.runtime.wake import LaunchOutcome, Spawner
+from agent_context.runtime.worker import spawn_detached
+from agent_context.runtime.worklog import log_event
+
+if TYPE_CHECKING:
+    from agent_context.config.models import AppConfig
+
+
+def _resolve(path: Path) -> Path | None:
+    """The canonical spelling of a path that may not exist yet: the nearest existing ancestor
+    is canonicalized and the missing tail re-attached. It is the same rule as the sync core's
+    _resolve_target_path, repeated here because importing that module would load the whole
+    core into every hook; a test pins the two together."""
+    current = path
+    missing: list[str] = []
+    while True:
+        try:
+            current.lstat()
+            break
+        except OSError:
+            parent = current.parent
+            if parent == current:
+                return None
+            missing.append(current.name)
+            current = parent
+    try:
+        resolved = canonical_path(current, strict=True)
+    except OSError:
+        return None
+    for segment in reversed(missing):
+        resolved = resolved / segment
+    return resolved
+
+
+def prefilter_path(config: AppConfig, raw_path: Path, cwd: Path) -> Path | None:
+    """Spec 6.2 step 2: the canonical absolute path when it lies under a configured source
+    root or scan root, else None. Whitelists, excludes and document identities are the sync
+    core's business, not a hook's."""
+    resolved = _resolve(raw_path if raw_path.is_absolute() else cwd / raw_path)
+    if resolved is None:
+        return None
+    roots = [root.path for root in config.local.roots] + [scan.path for scan in config.local.scan_roots]
+    for root in roots:
+        canonical_root = canonical_path(root, strict=False)
+        if resolved == canonical_root or canonical_root in resolved.parents:
+            return resolved
+    return None
+
+
+def record_paths(
+    config: AppConfig, layout: StateLayout, raw_paths: Sequence[Path], *, cwd: Path, reason: str, tool: str | None,
+    clock: Clock,
+) -> list[Path]:
+    """Writes one marker per path that passes the prefilter; returns those canonical paths.
+    A path that cannot even be named in a marker (a NUL byte, or bytes that are not valid
+    UTF-8, which the key hash needs) is logged and skipped so it cannot cost the other paths
+    their markers. A failure to write a marker is an OSError and propagates."""
+    written: list[Path] = []
+    for raw_path in raw_paths:
+        try:
+            path = prefilter_path(config, Path(raw_path), cwd)
+            if path is None:
+                continue
+            write_marker(layout, new_marker(path, reason=reason, tool=tool, clock=clock))
+        except ValueError as exc:
+            log_event(layout, clock, f"skipping a path that cannot be recorded: {exc!r}")
+            continue
+        written.append(path)
+    return written
+
+
+def _spawner(layout: StateLayout, spawner: Spawner | None) -> Spawner:
+    return spawner if spawner is not None else spawn_detached((), layout)
+
+
+def launch_post_tool_use(
+    config: AppConfig, paths: Sequence[Path], *, cwd: Path, tool: str | None, spawner: Spawner | None = None,
+    clock: Clock = SYSTEM_CLOCK,
+) -> LaunchOutcome | None:
+    """Spec 6.2 steps 2-5. `spawner=None` starts the real detached worker with the default
+    configuration paths; a caller with non-default paths builds one with spawn_detached()."""
+    layout = StateLayout.for_config(config)
+    try:
+        layout.ensure_dirs()
+        written = record_paths(config, layout, paths, cwd=cwd, reason="post_tool_use", tool=tool, clock=clock)
+        if not written:
+            return None
+        db_state = classify_db(config.local.db_path)
+        if is_fatal(db_state):
+            return None
+        ensure_full_sync_request(layout, db_state, clock)
+        return wake_if_due(config, layout, _spawner(layout, spawner), clock=clock, log=partial(log_event, layout, clock))
+    except Exception as exc:
+        log_event(layout, clock, f"launch_post_tool_use failed: {exc!r}")
+        return None
+
+
+def launch_session_start(
+    config: AppConfig, *, reasons: Sequence[str] = ("session_start",), spawner: Spawner | None = None,
+    clock: Clock = SYSTEM_CLOCK,
+) -> LaunchOutcome | None:
+    """Spec 6.9 steps 1-2: always leave a full-scope reconcile request; wake a worker if the
+    index is usable and the full-sync track is past its backoff. On a fatal index the request
+    waits for the repair, and nobody is woken."""
+    layout = StateLayout.for_config(config)
+    try:
+        layout.ensure_dirs()
+        create_request(layout, operation="reconcile", scope="all", sources=(), reasons=tuple(reasons), clock=clock)
+        return wake_if_due(config, layout, _spawner(layout, spawner), clock=clock, log=partial(log_event, layout, clock))
+    except Exception as exc:
+        log_event(layout, clock, f"launch_session_start failed: {exc!r}")
+        return None
+
+
+def wake_if_pending(
+    config: AppConfig, *, spawner: Spawner | None = None, clock: Clock = SYSTEM_CLOCK,
+) -> LaunchOutcome | None:
+    """For UserPromptSubmit (spec 7.6): writes no marker or request, only wakes a worker when
+    pending work is due."""
+    layout = StateLayout.for_config(config)
+    try:
+        return wake_if_due(config, layout, _spawner(layout, spawner), clock=clock, log=partial(log_event, layout, clock))
+    except Exception as exc:
+        log_event(layout, clock, f"wake_if_pending failed: {exc!r}")
+        return None
+```
+
+`cli.py`（`--ignore-backoff`、`_exit_code`、`_payload`、`_run_sync_command` 改走 coordinator）：
+
+```diff
+diff --git a/src/agent_context/cli.py b/src/agent_context/cli.py
+--- a/src/agent_context/cli.py
++++ b/src/agent_context/cli.py
+@@ -9,7 +9,6 @@ at a nonexistent path; such installs must always pass --config-dir explicitly.
+ from __future__ import annotations
+ 
+ import argparse
+-import dataclasses
+ import json
+ import math
+ import sys
+@@ -18,7 +17,7 @@ from pathlib import Path
+ from typing import TYPE_CHECKING
+ 
+ if TYPE_CHECKING:
+-    from agent_context.store.sync import RunResult
++    from agent_context.runtime.coordinator import CoordinatorResult
+ 
+ 
+ def _default_config_dir() -> Path:
+@@ -47,9 +46,11 @@ def build_parser() -> argparse.ArgumentParser:
+ 
+     rebuild_parser = subparsers.add_parser("rebuild", help="Full index rebuild (spec 5.5)")
+     _add_sync_common_arguments(rebuild_parser)
++    _add_ignore_backoff_argument(rebuild_parser)
+ 
+     reconcile_parser = subparsers.add_parser("reconcile", help="Enumerate sources and apply differences (spec 6.5)")
+     _add_sync_common_arguments(reconcile_parser)
++    _add_ignore_backoff_argument(reconcile_parser)
+     reconcile_parser.add_argument("--source", action="append", default=None, metavar="ID", help="Limit to this source_root_id; repeatable")
+ 
+     index_parser = subparsers.add_parser("index", help="Incrementally update specific paths (spec 6.2)")
+@@ -92,6 +93,13 @@ def _add_sync_common_arguments(parser: argparse.ArgumentParser) -> None:
+     parser.add_argument("--wait", type=_wait_seconds, default=0.0, metavar="N", help="Wait up to N seconds for the writer lock (default: do not wait)")
+ 
+ 
++def _add_ignore_backoff_argument(parser: argparse.ArgumentParser) -> None:
++    parser.add_argument(
++        "--ignore-backoff", action="store_true",
++        help="Run even if the full-sync track (and the marker stage of the same run) is inside its retry backoff (spec 6.8)",
++    )
++
++
+ def _run_inventory_command(args: argparse.Namespace) -> int:
+     from agent_context.config.loader import load_config
+     from agent_context.inventory import report_to_json, report_to_markdown, run_inventory
+@@ -110,31 +118,71 @@ def _run_inventory_command(args: argparse.Namespace) -> int:
+     return 1 if has_enumeration_error or report.slug_index_errors else 0
+ 
+ 
+-def _sync_exit_code(result: "RunResult") -> int:
+-    if result.reason_code == "identity_collision":
++def _exit_code(outcome: str, reason_code: str | None) -> int:
++    if reason_code == "identity_collision":
+         return 3
+-    if result.reason_code == "config_error":
++    if reason_code == "config_error":
+         return 2
+-    if result.outcome in ("partial", "failed"):
++    if outcome in ("partial", "failed"):
+         return 1
+     return 0
+ 
+ 
++def _payload(result: "CoordinatorResult") -> dict[str, object]:
++    """One JSON object per run. The RunResult fields keep their Plan 2a meaning (sums over the
++    stages that ran); the last four are the runtime's and are always present."""
++    stages = [stage for stage in (result.full_sync, result.incremental) if stage is not None]
++    generations = [stage.index_generation for stage in (result.incremental, result.full_sync) if stage is not None and stage.index_generation is not None]
++    return {
++        "outcome": result.outcome,
++        "reason_code": result.reason_code,
++        "documents_written": sum(stage.documents_written for stage in stages),
++        "documents_deleted": sum(stage.documents_deleted for stage in stages),
++        "ingest_errors": sum(stage.ingest_errors for stage in stages),
++        "failed_sources": sorted({source for stage in stages for source in stage.failed_sources}),
++        "clean": result.full_sync.clean if result.full_sync is not None else False,
++        "index_generation": generations[0] if generations else None,
++        "message": result.message,
++        "processed": [list(identity) for identity in result.incremental.processed] if result.incremental is not None else [],
++        "next_retry_after": result.next_retry_after.isoformat() if result.next_retry_after is not None else None,
++        "launch": result.launch,
++        "status_write_failed": result.status_write_failed,
++        "disposition_failed": result.disposition_failed,
++    }
++
++
+ def _run_sync_command(args: argparse.Namespace) -> int:
+     from agent_context.config.loader import load_config
+-    from agent_context.store import sync
++    from agent_context.runtime import coordinator
++    from agent_context.runtime.launch import record_paths
++    from agent_context.runtime.statefiles import SYSTEM_CLOCK, StateLayout
++    from agent_context.runtime.worker import spawn_detached
+ 
+     config = load_config(args.config_dir, args.local_config)
++    layout = StateLayout.for_config(config)
++    spawner = spawn_detached(("--config-dir", str(args.config_dir), "--local-config", str(args.local_config)), layout)
++
+     if args.command == "rebuild":
+-        result = sync.rebuild(config, wait_seconds=args.wait)
++        request = coordinator.RunRequest("manual_rebuild", ignore_backoff=args.ignore_backoff, wait_seconds=args.wait)
+     elif args.command == "reconcile":
+-        result = sync.reconcile(config, sources=args.source, wait_seconds=args.wait)
++        sources = tuple(args.source) if args.source else None
++        request = coordinator.RunRequest(
++            "manual_reconcile", sources=sources, ignore_backoff=args.ignore_backoff, wait_seconds=args.wait,
++        )
+     else:
++        request = coordinator.RunRequest("manual_index", wait_seconds=args.wait)
+         cwd = args.cwd if args.cwd is not None else Path.cwd()
+-        result = sync.index_paths(config, args.paths, cwd=cwd, wait_seconds=args.wait)
+-
+-    print(json.dumps(dataclasses.asdict(result), sort_keys=True))
+-    return _sync_exit_code(result)
++        try:
++            layout.ensure_dirs()
++            record_paths(config, layout, args.paths, cwd=cwd, reason="manual_index", tool=None, clock=SYSTEM_CLOCK)
++        except OSError as exc:
++            result = coordinator.CoordinatorResult("failed", "state_write_failed", None, None, None, None, "initial", False, str(exc))
++            print(json.dumps(_payload(result), sort_keys=True))
++            return _exit_code(result.outcome, result.reason_code)
++
++    result = coordinator.run_writer(config, request, spawner=spawner)
++    print(json.dumps(_payload(result), sort_keys=True))
++    return _exit_code(result.outcome, result.reason_code)
+ 
+ 
+ def main(argv: Sequence[str] | None = None) -> int:
+```
+
+- [ ] **Step 4：執行測試**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest tests/runtime tests/test_cli.py tests/test_cli_sync.py -q -W error
+```
+
+預期：`625 passed`（本 Task 新增 `test_launch.py` 78 個、`test_launch_import_weight.py` 1 個、`test_cli_runtime.py` 17 個；`test_cli_sync.py` 的個數隨 exit code 表多兩列）。
+
+- [ ] **Step 5：全套測試**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest -q -W error
+PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
+```
+
+預期：兩個環境都是 `1417 passed`。
+
+- [ ] **Step 6：commit**
+
+```bash
+git add src/agent_context/runtime/launch.py src/agent_context/cli.py tests/runtime/test_launch.py tests/runtime/test_launch_import_weight.py tests/runtime/test_cli_runtime.py tests/test_cli_sync.py
+git commit -m "Route the CLI through the coordinator and add the launchers" -m "reconcile, rebuild and index now run under run_writer; hooks get launch_post_tool_use, launch_session_start and wake_if_pending, which only write markers or requests and wake one worker. test_cli_sync changes: reconcile on a missing index is now the first build (spec 6.3); an unusable index file is deferred, not failed (C16/C22); the seams moved from sync.* to coordinator.*; a no-spawn fixture keeps the CLI from starting real workers."
+```
+
+---
 
 ### Task 9：fault oracle 補欄與並行／crash 整合測試
 
 **Files:**
-- Modify: Plan 2a 的 fault oracle 測試模組（展開時以 `grep -rn "fault oracle" tests/` 找出實際位置）
+- Modify: `tests/store/test_sync_fault_oracle.py`（Plan 2a 的 fault oracle，以 `grep -rln "fault oracle" tests/` 找到）、`tests/runtime/conftest.py`（子程序用的 `CHILD_PRELUDE`、`start_child`、`finish_child`、`wait_for_file`）
 - Create: `tests/runtime/test_concurrency.py`、`tests/runtime/test_crash_matrix.py`
+- 沒有 `src/` 變更：這一組是整合測試，驗收 Task 6–8 已經實作的協定；Step 2 預期直接全綠，Step 3 以變異檢查證明它們會抓到錯誤。
 
-**內容：**
-- fault oracle：spec 8.3 每一列補上 request、`consecutive_failures`、observed state 三欄的斷言，透過 `run_writer` 執行；「writer 在 processing 階段被終止」以真實子程序 `SIGKILL` 模擬。
-- crash matrix（真實子程序；依 C18 由 `tests/runtime/` 的 helper 在子程序內 monkeypatch durable boundary，被包住的函式完成後 helper 對自己送 `SIGKILL`；`src/` 不含任何 kill hook）：
-  - launcher：`write_marker` 後（request 前）、`create_request` 後（token 前）、token 寫入後（spawn 前）。
-  - writer：`claim` 後、`reconcile_locked`／`rebuild_locked` 回傳後（DB 已 commit、final status 前）、final `write_status` 成功後（`apply_dispositions` 前）、`apply_dispositions` 後。
-  - 每個 kill point 之後執行一次 `wake_if_pending` 與 `run_writer`，斷言最終 pending 為空、DB 與 rebuild 的 `canonical_dump()` 相同、spawner 呼叫次數有上限。
-- 並行（spec 8.2 的 marker／request／wake／track 列）：
-  - 兩個 `launch_post_tool_use` 同時執行；marker 認領競爭。
-  - 兩個 launcher 同時建立 request 都不遺失；writer 執行期間新建的 request 不被刪除；部分 source 的執行不清除 `scope: all` 的 request。
-  - writer 完成最後一次 marker 掃描後才出現的 marker：釋放後重新檢查或 wake token 必定讓它被處理。
-  - C12 交接時序：以 barrier 讓 writer 在「釋放後重新檢查看到舊 token」之後暫停，等待中的 worker 逾時並完成交接，最終 pending 被處理。
-  - 多個觸發點同時需要喚醒時只啟動一個 worker。
-  - request 合併：`rebuild` 優先；DB 不存在時任何 request 都走首次建置；`rebuild` 失敗後自動重試仍執行 `rebuild`。
-  - 失敗 track：incremental 暫時失敗後下一次成功，observed state 回到非 failed；incremental 成功不清除 `full_sync` 的失敗。
-- 不在本計畫：shadow 模式、session 注入去重、`notice_key` 只通知一次（spec 8.2 對應列屬 Plan 4）。
+**內容與設計要點：**
+- **fault oracle**：每一列除了原本的 `RunResult` 斷言，再透過 `run_writer` 重跑一次，斷言 spec 8.3 的另外三欄——request（`deleted`／`pending` 且 operation 不變／`absent`，marker 是否放回 `dirty/`）、`full_sync` 與 `incremental` 的 `consecutive_failures`、observed state 與原因——並確認 `processing/` 為空、DB 的資料斷言（`check`）同樣成立。`newer_schema_fails_closed` 在 coordinator 是 `deferred`／`schema_newer`（C22：核心不執行，request 原封不動，`full_sync` 記一次失敗），所以該列有自己的 writer 期望值。「`rebuild` 失敗後自動重試」的重試部分在 `test_concurrency.py`；三個「writer 被終止」的列在 `test_crash_matrix.py`，以真實 `SIGKILL`。
+- **子程序的撰寫方式**（C18）：`CHILD_PRELUDE` 提供 `kill_after(module, name, when)`——在子程序內把 durable boundary 函式包一層，原函式完成後對自己送 `SIGKILL`；`src/` 沒有任何 kill hook，也不讀環境變數終止自己。ordering 一律用 ready-file／go-file：子程序寫 `ready-<name>`，等父程序建立 `go`；其餘「卡在某個點」用 `entered-*`／`release` 檔案。子程序一律使用固定 clock（`T0`），token 與 heartbeat 的新舊由測試決定，與機器快慢無關。
+- **crash matrix — launcher**：`write_marker` 後（request 前）、`create_request` 後（token 前）、token 寫入後（spawn 前）；DB `missing` 三個點、DB `ok` 兩個點（沒有 request 步驟）。每個點之後：`wake_if_pending` 必須讓有人負責（token 殘留的情況是 `already_pending`，要等 `stale_seconds` 後才會重新啟動，測試以注入 clock 固定這個上限），再跑一次 `run_writer`，斷言 pending 為空、`canonical_dump()` 與另建的 rebuild 相同、spawner 只被呼叫一次。
+- **crash matrix — writer**：`claim` 後、initial `running` status 後、核心回傳後（DB 已 commit、final status 前）、final status 後（處置前）、`apply_dispositions` 後。每個點檢查被終止當下的磁碟狀態與 reader 的觀察（`running` → 時間往後 120 秒後是 `failed`／`stale_worker`，final status 之後是 `requested` 而不是 `running`／`stale_worker`；reader 不得改動任何協定狀態檔），再 `wake_if_pending` ＋ `run_writer`，斷言最終結果同上。
+- **並行**：兩個 hook 同時、同一檔案的兩個 hook、兩個 `SessionStart`、六種觸發點同時（只啟動一個 worker）；兩個程序同時認領 40 個 marker（每個只被認領一次）；兩個手動 `index` 同時；writer 執行期間新出現的 request 與 marker（request 不被刪除、釋放後被喚醒一次）；C12 交接時序；request 合併（`rebuild` 優先、DB 不存在走首次建置、`rebuild` 失敗後重試仍是 `rebuild`、source 範圍的執行不消耗 `scope: all` 的 request、手動 `reconcile` 不消耗 `rebuild` request）。
+- **C12 交接時序**（focus 3(b)）怎麼固定：父程序先建立 token T；子程序 W（writer）在 `index_marker_paths_locked` 內卡住並持有 lock；等待中的子程序 X 帶著 T，它的 `WriterLock` 被換成「收到 `x-proceed` 才宣告等待逾時」的替身；父程序在 W 認領之後才寫入新 marker，放行 W。W 釋放 lock 後重新檢查，看到活著的 T，回報 `already_pending`、沒有 spawn；之後父程序才放行 X：X 刪除 T、重新檢查、啟動新的 worker T2。斷言新 token 是 T2 且只有 X 的 spawner 被呼叫一次——如果 X 逾時後不重新檢查，這份工作就沒有人負責。
+
+**測試對照（骨架 → 測試）：**
+- fault oracle 補欄 → `test_fault_oracle_through_the_coordinator[...]`（12 列）。
+- launcher kill point → `test_a_launcher_killed_between_two_durable_steps_never_leaves_work_without_an_owner[...]`（5 個）；writer kill point → `test_a_writer_killed_at_a_durable_boundary_is_recovered_by_the_next_one[...]`（5 個）。
+- 兩個 launcher 同時 → `test_two_hooks_firing_together_...`、`test_two_hooks_for_the_same_file_...`；marker 認領競爭 → `test_two_markers_claimed_by_two_processes_at_once_...`；兩個 launcher 同時建立 request → `test_two_session_starts_together_...`；writer 執行期間新建的 request 與 marker → `test_work_that_appears_while_a_writer_runs_...`；部分 source 的執行不清除 `scope: all` → `test_a_run_limited_to_some_sources_does_not_consume_a_request_for_everything`；C12 交接 → `test_a_writer_that_released_just_before_a_waiting_worker_gives_up_...`；只啟動一個 worker → `test_many_different_triggers_at_once_start_a_single_worker`；request 合併與重試 → 最後五個測試；失敗 track 在 Task 6。
+
+- [ ] **Step 1：寫測試**
+
+`tests/runtime/conftest.py` 加入子程序共用設施：
+
+```diff
+diff --git a/tests/runtime/conftest.py b/tests/runtime/conftest.py
+--- a/tests/runtime/conftest.py
++++ b/tests/runtime/conftest.py
+@@ -4,7 +4,10 @@ from __future__ import annotations
+ 
+ import hashlib
+ import os
++import signal
+ import sqlite3
++import subprocess
++import sys
+ import time
+ from collections.abc import Callable
+ from dataclasses import dataclass
+@@ -253,3 +256,100 @@ def put_marker(clock: "FakeClock") -> Callable[[StateLayout, Path], None]:
+ 
+     return put
+ 
++
++# Source text prepended to every subprocess script of the concurrency and crash tests. Kill
++# points are injected HERE, by wrapping a durable boundary inside the child; src/ has no hook
++# for it (C18). All clocks in children are fixed, so token and heartbeat ages are decided by
++# the test, not by how long a loaded machine takes.
++CHILD_PRELUDE = r"""
++import json, os, signal, sys, time
++from datetime import datetime, timezone
++from pathlib import Path
++
++from agent_context.config.loader import load_config
++
++T0 = datetime(2026, 10, 8, 0, 0, 0, tzinfo=timezone.utc)
++
++
++class FixedClock:
++    def now(self):
++        return T0
++
++
++def wait_for(path, timeout=120):
++    deadline = time.monotonic() + timeout
++    while not Path(path).exists():
++        if time.monotonic() > deadline:
++            raise SystemExit("timed out waiting for " + str(path))
++        time.sleep(0.01)
++
++
++def touch(path):
++    Path(path).write_text("1")
++
++
++def rendezvous(directory, name):
++    # Every child announces itself, then waits for the parent's go-file: a start line, not a sleep.
++    touch(Path(directory) / ("ready-" + name))
++    wait_for(Path(directory) / "go")
++
++
++def kill_after(module, name, when=lambda *args, **kwargs: True):
++    real = getattr(module, name)
++
++    def wrapper(*args, **kwargs):
++        result = real(*args, **kwargs)
++        if when(*args, **kwargs):
++            os.kill(os.getpid(), signal.SIGKILL)
++        return result
++
++    setattr(module, name, wrapper)
++
++
++class FileSpawner:
++    def __init__(self, path):
++        self.path = path
++
++    def __call__(self, token_id):
++        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
++        os.write(fd, (token_id + "\n").encode())
++        os.close(fd)
++"""
++
++
++@pytest.fixture
++def start_child(child_env: dict[str, str]):
++    """Starts `python -c PRELUDE+body args...` with captured text pipes."""
++
++    def start(body: str, *args: object) -> subprocess.Popen:
++        return subprocess.Popen(
++            [sys.executable, "-c", CHILD_PRELUDE + body, *map(str, args)], env=child_env,
++            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
++        )
++
++    return start
++
++
++@pytest.fixture
++def finish_child():
++    def finish(proc: subprocess.Popen, *, killed: bool = False, timeout: float = 180) -> str:
++        stdout, stderr = proc.communicate(timeout=timeout)
++        if killed:
++            assert proc.returncode == -signal.SIGKILL, f"expected SIGKILL, got {proc.returncode}: {stderr}"
++        else:
++            assert proc.returncode == 0, stderr
++        return stdout
++
++    return finish
++
++
++@pytest.fixture
++def wait_for_file():
++    def wait(path: Path, timeout: float = 120) -> None:
++        deadline = time.monotonic() + timeout
++        while not Path(path).exists():
++            if time.monotonic() > deadline:
++                raise AssertionError(f"timed out waiting for {path}")
++            time.sleep(0.01)
++
++    return wait
+```
+
+fault oracle 補欄：
+
+```diff
+diff --git a/tests/store/test_sync_fault_oracle.py b/tests/store/test_sync_fault_oracle.py
+--- a/tests/store/test_sync_fault_oracle.py
++++ b/tests/store/test_sync_fault_oracle.py
+@@ -1,7 +1,11 @@
+-"""Table-driven fault oracle (spec 8.3, restricted to the sync rows -- request/marker/
+-wake-token/status-file columns belong to Plan 2b). Every row declares the
+-expected RunResult (outcome, reason_code, clean), whether a new index generation was
+-published, and a data assertion over the DB before/after the faulty run.
++"""Table-driven fault oracle (spec 8.3). Every row declares the expected RunResult (outcome,
++reason_code, clean), whether a new index generation was published, and a data assertion over
++the DB before/after the faulty run.
++
++Plan 2b adds the other columns of the spec table: each row is run a second time through the
++coordinator (run_writer, the path the CLI and the detached worker take) and also declares what
++becomes of the request or marker, how far consecutive_failures moves, and the observed state.
++The three "writer killed" rows need a real SIGKILL and live in tests/runtime/test_crash_matrix.py.
+ """
+ from __future__ import annotations
+ 
+@@ -9,9 +13,11 @@ import shutil
+ import sqlite3
+ from collections.abc import Callable
+ from dataclasses import dataclass
++from datetime import datetime, timezone
+ from pathlib import Path
+ 
+ import pytest
++import yaml
+ 
+ from agent_context.config.models import (
+     AppConfig,
+@@ -24,6 +30,12 @@ from agent_context.config.models import (
+     WakeSettings,
+ )
+ from agent_context.metadata.enums import Authority, RetrievalPolicy, Scope
++from agent_context.ownership.slug import canonical_path
++from agent_context.runtime.coordinator import RunRequest, run_writer
++from agent_context.runtime.observe import observe
++from agent_context.runtime.pending import new_marker, write_marker
++from agent_context.runtime.statefiles import StateLayout
++from agent_context.runtime.status import read_status
+ from agent_context.store import schema, sync
+ from agent_context.store.dump import canonical_dump
+ 
+@@ -84,6 +96,10 @@ class _Prepared:
+     config: AppConfig
+     act: Callable[[], sync.RunResult]
+     check: Callable[[_Snapshot | None, _Snapshot | None], None]
++    request: RunRequest | None = None
++    """The same fault, run through the coordinator."""
++    markers: tuple[Path, ...] = ()
++    """Paths a hook would have left markers for before the coordinator run (manual index)."""
+ 
+ 
+ @dataclass(frozen=True)
+@@ -96,6 +112,17 @@ class _Fault:
+     published: bool
+     """True iff the run must leave a NEW index generation visible to readers: for an
+     existing DB, meta.index_generation grew; for a first build, the DB file now exists."""
++    request: str
++    """What is left of the manual request after the coordinator run: `deleted`, `pending`
++    (put back, same operation) or `absent` (the row has no request, e.g. manual index)."""
++    full_failures: int
++    incremental_failures: int
++    observed: tuple[str, str | None]
++    """(observed state, reason) of spec 6.7 after the run."""
++    writer: tuple[str, str | None] | None = None
++    """(outcome, reason_code) of the coordinator when it differs from the sync-level RunResult."""
++    marker: str = "none"
++    """`restored` when a marker must be back in dirty/ after the run."""
+ 
+ 
+ def _approved_root(tmp_path, source_root_id="approved-memory", dirname="approved", required=True):
+@@ -132,7 +159,7 @@ def _prepare_root_enumeration_failure(tmp_path, gitutil, monkeypatch):
+         assert ("second", "s.md") in paths  # the failed root's old data is kept
+         assert ("approved-memory", "b.md") in paths  # the healthy root still updates
+ 
+-    return _Prepared(config, lambda: sync.reconcile(config), check)
++    return _Prepared(config, lambda: sync.reconcile(config), check, RunRequest("manual_reconcile"))
+ 
+ 
+ def _prepare_single_document_parse_failure(tmp_path, gitutil, monkeypatch):
+@@ -145,7 +172,7 @@ def _prepare_single_document_parse_failure(tmp_path, gitutil, monkeypatch):
+         assert after.dump["documents"] == []  # the stale good version is removed
+         assert [e["relative_path"] for e in after.dump["ingest_errors"]] == ["a.md"]
+ 
+-    return _Prepared(config, lambda: sync.reconcile(config), check)
++    return _Prepared(config, lambda: sync.reconcile(config), check, RunRequest("manual_reconcile"))
+ 
+ 
+ def _prepare_reconcile_write_transaction_failure(tmp_path, gitutil, monkeypatch):
+@@ -162,7 +189,7 @@ def _prepare_reconcile_write_transaction_failure(tmp_path, gitutil, monkeypatch)
+     def check(before, after):
+         assert after.dump == before.dump  # rolled back: the old version is untouched
+ 
+-    return _Prepared(config, lambda: sync.reconcile(config), check)
++    return _Prepared(config, lambda: sync.reconcile(config), check, RunRequest("manual_reconcile"))
+ 
+ 
+ def _prepare_rebuild_existing_db_not_clean(tmp_path, gitutil, monkeypatch):
+@@ -175,7 +202,7 @@ def _prepare_rebuild_existing_db_not_clean(tmp_path, gitutil, monkeypatch):
+         assert after.dump == before.dump
+         assert after.meta == before.meta
+ 
+-    return _Prepared(config, lambda: sync.rebuild(config), check)
++    return _Prepared(config, lambda: sync.rebuild(config), check, RunRequest("manual_rebuild"))
+ 
+ 
+ def _prepare_first_build_required_root_failure(tmp_path, gitutil, monkeypatch):
+@@ -186,7 +213,7 @@ def _prepare_first_build_required_root_failure(tmp_path, gitutil, monkeypatch):
+         leftovers = [p.name for p in config.local.state_dir.iterdir() if ".build-" in p.name] if config.local.state_dir.exists() else []
+         assert leftovers == []
+ 
+-    return _Prepared(config, lambda: sync.rebuild(config), check)
++    return _Prepared(config, lambda: sync.rebuild(config), check, RunRequest("manual_rebuild"))
+ 
+ 
+ def _prepare_first_build_single_document_error(tmp_path, gitutil, monkeypatch):
+@@ -199,7 +226,7 @@ def _prepare_first_build_single_document_error(tmp_path, gitutil, monkeypatch):
+         assert after.meta["last_clean_generation"] == after.meta["index_generation"]
+         assert len(after.dump["ingest_errors"]) == 1
+ 
+-    return _Prepared(config, lambda: sync.rebuild(config), check)
++    return _Prepared(config, lambda: sync.rebuild(config), check, RunRequest("manual_rebuild"))
+ 
+ 
+ def _prepare_index_paths_transaction_failure(tmp_path, gitutil, monkeypatch):
+@@ -216,7 +243,10 @@ def _prepare_index_paths_transaction_failure(tmp_path, gitutil, monkeypatch):
+     def check(before, after):
+         assert after.dump == before.dump
+ 
+-    return _Prepared(config, lambda: sync.index_paths(config, [tmp_path / "approved" / "a.md"], cwd=tmp_path), check)
++    return _Prepared(
++        config, lambda: sync.index_paths(config, [tmp_path / "approved" / "a.md"], cwd=tmp_path), check,
++        RunRequest("manual_index"), (canonical_path(tmp_path / "approved" / "a.md", strict=False),),
++    )
+ 
+ 
+ def _prepare_repo_becomes_git_error(tmp_path, gitutil, monkeypatch):
+@@ -229,7 +259,7 @@ def _prepare_repo_becomes_git_error(tmp_path, gitutil, monkeypatch):
+         assert {r["source_root_id"] for r in before.dump["source_roots"]} <= {r["source_root_id"] for r in after.dump["source_roots"]}
+         assert {r["repo_identity"] for r in before.dump["repos"]} <= {r["repo_identity"] for r in after.dump["repos"]}
+ 
+-    return _Prepared(config, lambda: sync.reconcile(config), check)
++    return _Prepared(config, lambda: sync.reconcile(config), check, RunRequest("manual_reconcile"))
+ 
+ 
+ def _prepare_repo_vanishes_with_incomplete_discovery(tmp_path, gitutil, monkeypatch):
+@@ -249,7 +279,7 @@ def _prepare_repo_vanishes_with_incomplete_discovery(tmp_path, gitutil, monkeypa
+         assert all(row in after.dump["source_roots"] for row in before.dump["source_roots"])
+         assert after.dump["repos"] == before.dump["repos"]
+ 
+-    return _Prepared(config, lambda: sync.reconcile(config), check)
++    return _Prepared(config, lambda: sync.reconcile(config), check, RunRequest("manual_reconcile"))
+ 
+ 
+ def _prepare_repo_vanishes_cleanly(tmp_path, gitutil, monkeypatch):
+@@ -263,7 +293,7 @@ def _prepare_repo_vanishes_cleanly(tmp_path, gitutil, monkeypatch):
+         assert after.dump["source_roots"] == []
+         assert after.dump["repos"] == []
+ 
+-    return _Prepared(config, lambda: sync.reconcile(config), check)
++    return _Prepared(config, lambda: sync.reconcile(config), check, RunRequest("manual_reconcile"))
+ 
+ 
+ def _prepare_older_schema_recovers_through_rebuild(tmp_path, gitutil, monkeypatch):
+@@ -277,7 +307,7 @@ def _prepare_older_schema_recovers_through_rebuild(tmp_path, gitutil, monkeypatc
+         assert after.meta["schema_version"] == schema.SCHEMA_VERSION
+         assert [d["relative_path"] for d in after.dump["documents"]] == ["a.md"]
+ 
+-    return _Prepared(config, lambda: sync.rebuild(config), check)
++    return _Prepared(config, lambda: sync.rebuild(config), check, RunRequest("manual_rebuild"))
+ 
+ 
+ def _prepare_newer_schema_fails_closed(tmp_path, gitutil, monkeypatch):
+@@ -295,22 +325,36 @@ def _prepare_newer_schema_fails_closed(tmp_path, gitutil, monkeypatch):
+         finally:
+             raw.close()
+ 
+-    return _Prepared(config, lambda: sync.rebuild(config), check)
++    return _Prepared(config, lambda: sync.rebuild(config), check, RunRequest("manual_rebuild"))
+ 
+ 
+ _FAULTS = (
+-    _Fault("root_enumeration_failure_reconcile", _prepare_root_enumeration_failure, "partial", None, False, True),
+-    _Fault("single_document_parse_failure", _prepare_single_document_parse_failure, "completed_with_errors", None, True, True),
+-    _Fault("reconcile_write_transaction_failure", _prepare_reconcile_write_transaction_failure, "failed", "transaction_failed", False, False),
+-    _Fault("rebuild_existing_db_not_clean", _prepare_rebuild_existing_db_not_clean, "failed", "incomplete_run", False, False),
+-    _Fault("first_build_required_root_failure", _prepare_first_build_required_root_failure, "failed", "incomplete_run", False, False),
+-    _Fault("first_build_single_document_error", _prepare_first_build_single_document_error, "completed_with_errors", None, True, True),
+-    _Fault("index_paths_transaction_failure", _prepare_index_paths_transaction_failure, "failed", "transaction_failed", False, False),
+-    _Fault("repo_becomes_git_error", _prepare_repo_becomes_git_error, "partial", None, False, False),
+-    _Fault("repo_vanishes_with_incomplete_discovery", _prepare_repo_vanishes_with_incomplete_discovery, "partial", None, False, False),
+-    _Fault("repo_vanishes_cleanly", _prepare_repo_vanishes_cleanly, "succeeded", None, True, True),
+-    _Fault("older_schema_recovers_through_rebuild", _prepare_older_schema_recovers_through_rebuild, "succeeded", None, True, True),
+-    _Fault("newer_schema_fails_closed", _prepare_newer_schema_fails_closed, "failed", "schema_newer", False, False),
++    _Fault("root_enumeration_failure_reconcile", _prepare_root_enumeration_failure, "partial", None, False, True,
++           "pending", 1, 0, ("failed", "full_sync_failed")),
++    _Fault("single_document_parse_failure", _prepare_single_document_parse_failure, "completed_with_errors", None, True, True,
++           "deleted", 0, 0, ("clean", None)),
++    _Fault("reconcile_write_transaction_failure", _prepare_reconcile_write_transaction_failure, "failed", "transaction_failed", False, False,
++           "pending", 1, 0, ("failed", "full_sync_failed")),
++    _Fault("rebuild_existing_db_not_clean", _prepare_rebuild_existing_db_not_clean, "failed", "incomplete_run", False, False,
++           "pending", 1, 0, ("failed", "full_sync_failed")),
++    _Fault("first_build_required_root_failure", _prepare_first_build_required_root_failure, "failed", "incomplete_run", False, False,
++           "pending", 1, 0, ("unavailable", "no_index")),
++    _Fault("first_build_single_document_error", _prepare_first_build_single_document_error, "completed_with_errors", None, True, True,
++           "deleted", 0, 0, ("clean", None)),
++    _Fault("index_paths_transaction_failure", _prepare_index_paths_transaction_failure, "failed", "transaction_failed", False, False,
++           "absent", 0, 1, ("failed", "incremental_failed"), marker="restored"),
++    _Fault("repo_becomes_git_error", _prepare_repo_becomes_git_error, "partial", None, False, False,
++           "pending", 1, 0, ("failed", "full_sync_failed")),
++    _Fault("repo_vanishes_with_incomplete_discovery", _prepare_repo_vanishes_with_incomplete_discovery, "partial", None, False, False,
++           "pending", 1, 0, ("failed", "full_sync_failed")),
++    _Fault("repo_vanishes_cleanly", _prepare_repo_vanishes_cleanly, "succeeded", None, True, True,
++           "deleted", 0, 0, ("clean", None)),
++    _Fault("older_schema_recovers_through_rebuild", _prepare_older_schema_recovers_through_rebuild, "succeeded", None, True, True,
++           "deleted", 0, 0, ("clean", None)),
++    # The coordinator never runs the core on a newer index (C22): the request stays untouched and
++    # the attempt is charged to full_sync once, so the outcome is deferred where the bare core said failed.
++    _Fault("newer_schema_fails_closed", _prepare_newer_schema_fails_closed, "failed", "schema_newer", False, False,
++           "pending", 1, 0, ("unavailable", "schema_newer"), writer=("deferred", "schema_newer")),
+ )
+ 
+ 
+@@ -330,3 +374,46 @@ def test_fault_oracle(fault, tmp_path, gitutil, monkeypatch):
+     elif after is not None and after.meta["schema_version"] == before.meta["schema_version"]:
+         assert (after.meta["index_generation"] > before.meta["index_generation"]) is fault.published
+     prepared.check(before, after)
++
++
++class _Clock:
++    def now(self) -> datetime:
++        return datetime(2026, 10, 8, tzinfo=timezone.utc)
++
++
++def _pending_requests(layout: StateLayout) -> list[dict]:
++    return [yaml.safe_load(path.read_text(encoding="utf-8")) for path in sorted(layout.requests_pending_dir.iterdir())]
++
++
++@pytest.mark.parametrize("fault", _FAULTS, ids=lambda fault: fault.name)
++def test_fault_oracle_through_the_coordinator(fault, tmp_path, gitutil, monkeypatch):
++    prepared = fault.prepare(tmp_path, gitutil, monkeypatch)
++    config, clock, spawned = prepared.config, _Clock(), []
++    layout = StateLayout.for_config(config)
++    layout.ensure_dirs()
++    for path in prepared.markers:
++        write_marker(layout, new_marker(path, reason="test", tool=None, clock=clock))
++    before = _snapshot(config.local.db_path)
++
++    result = run_writer(config, prepared.request, spawner=spawned.append, clock=clock)
++    after = _snapshot(config.local.db_path)
++
++    assert (result.outcome, result.reason_code) == (fault.writer or (fault.outcome, fault.reason_code))
++    status = read_status(layout)
++    assert status.full_sync.consecutive_failures == fault.full_failures
++    assert status.incremental.consecutive_failures == fault.incremental_failures
++    requests = _pending_requests(layout)
++    if fault.request == "pending":
++        assert [request["operation"] for request in requests] == ["rebuild" if prepared.request.kind == "manual_rebuild" else "reconcile"]
++    else:
++        assert requests == []
++    assert [path.name for path in layout.dirty_dir.iterdir()] != [] if fault.marker == "restored" else not any(layout.dirty_dir.iterdir())
++    assert list(layout.processing_dir.iterdir()) == []
++    observation = observe(config, layout, clock=clock)
++    assert (observation.state, observation.reason) == fault.observed
++    if before is None:
++        assert (after is not None) is fault.published
++    elif after is not None and after.meta["schema_version"] == before.meta["schema_version"]:
++        assert (after.meta["index_generation"] > before.meta["index_generation"]) is fault.published
++    prepared.check(before, after)
++    assert spawned == []
+```
+
+建立 `tests/runtime/test_crash_matrix.py`：
+
+```python
+"""Real SIGKILLs at the durable boundaries of a launcher and of a writer (C18), then the
+recovery path: a wake-up and a worker run must leave nothing pending and an index equal to a
+fresh rebuild, with a bounded number of workers started. Kill points are injected by wrapping a
+function INSIDE the child; src/ contains no kill hook."""
+from dataclasses import replace
+
+import pytest
+
+from agent_context.runtime.coordinator import RunRequest, run_writer
+from agent_context.runtime.launch import wake_if_pending
+from agent_context.runtime.observe import observe
+from agent_context.runtime.pending import create_request, pending_summary
+from agent_context.runtime.status import read_status
+from agent_context.runtime.wake import read_token
+from agent_context.store import schema, sync
+from agent_context.store.dump import canonical_dump
+
+LAUNCH_CHILD = """
+config = load_config(Path(sys.argv[1]), Path(sys.argv[2]))
+point = sys.argv[3]
+from agent_context.runtime import launch, trigger, wake
+
+if point == "after_marker":
+    kill_after(launch, "write_marker")
+elif point == "after_request":
+    kill_after(trigger, "create_request")
+elif point == "after_token":
+    kill_after(wake, "atomic_write_json")
+launch.launch_post_tool_use(
+    config, [Path(sys.argv[4])], cwd=Path(sys.argv[5]), tool="Edit", spawner=FileSpawner(sys.argv[6]), clock=FixedClock(),
+)
+"""
+
+WRITER_CHILD = """
+config = load_config(Path(sys.argv[1]), Path(sys.argv[2]))
+point = sys.argv[3]
+from agent_context.runtime import coordinator
+from agent_context.runtime.coordinator import RunRequest, run_writer
+
+if point == "after_claim":
+    kill_after(coordinator, "claim")
+elif point == "after_running_status":
+    kill_after(coordinator, "write_status", when=lambda layout, status: status.state == "running")
+elif point == "after_core":
+    kill_after(coordinator, "reconcile_locked")
+elif point == "after_final_status":
+    kill_after(coordinator, "write_status", when=lambda layout, status: status.state == "idle")
+elif point == "after_dispositions":
+    kill_after(coordinator, "apply_dispositions")
+run_writer(config, RunRequest("worker"), spawner=lambda token_id: None, clock=FixedClock())
+"""
+
+
+def _dump(db_path):
+    conn = schema.open_reader(db_path)
+    try:
+        return canonical_dump(conn)
+    finally:
+        conn.close()
+
+
+def _reference_dump(project, tmp_path):
+    config = project.load()
+    reference = replace(config, local=replace(config.local, state_dir=tmp_path / "reference", db_path=tmp_path / "reference" / "index.db"))
+    assert sync.rebuild(reference).outcome == "succeeded"
+    return _dump(reference.local.db_path)
+
+
+def _state_files(project):
+    layout = project.layout
+    return {
+        "dirty": sorted(path.name for path in layout.dirty_dir.iterdir()),
+        "requests": sorted(path.name for path in layout.requests_pending_dir.iterdir()),
+        "processing": sorted(path.name for path in layout.processing_dir.iterdir()),
+    }
+
+
+def _assert_nothing_pending(project):
+    summary = pending_summary(project.layout)
+    assert (summary.full_sync_work, summary.incremental_work, summary.processing) == (0, 0, 0)
+    assert _state_files(project) == {"dirty": [], "requests": [], "processing": []}
+
+
+# --- launcher ---------------------------------------------------------------------------------------
+
+LAUNCHER_POINTS = [
+    ("missing", "after_marker"), ("missing", "after_request"), ("missing", "after_token"),
+    ("ok", "after_marker"), ("ok", "after_token"),
+]
+
+
+@pytest.mark.parametrize(("db", "point"), LAUNCHER_POINTS)
+def test_a_launcher_killed_between_two_durable_steps_never_leaves_work_without_an_owner(
+    project, spawner, clock, start_child, finish_child, tmp_path, db, point,
+):
+    project.write_doc("a.md")
+    if db == "ok":
+        assert sync.rebuild(project.load()).outcome == "succeeded"
+        project.write_doc("a.md", "Edited.\n")
+    project.layout.ensure_dirs()
+    spawn_log = tmp_path / "child-spawns.log"
+
+    proc = start_child(LAUNCH_CHILD, project.config_dir, project.local_config, point, project.approved / "a.md", project.root, spawn_log)
+    finish_child(proc, killed=True)
+
+    files = _state_files(project)
+    assert len(files["dirty"]) == 1
+    assert len(files["requests"]) == (1 if db == "missing" and point != "after_marker" else 0)
+    assert (read_token(project.layout) is not None) == (point == "after_token")
+    assert not spawn_log.exists()
+
+    config = project.load()
+    launched = wake_if_pending(config, spawner=spawner, clock=clock)
+    if point == "after_token":
+        # The dead launcher's token still says "a worker is coming": bounded by wake.stale_seconds.
+        assert launched == "already_pending" and spawner.calls == []
+        clock.advance(config.local.wake.stale_seconds + 1)
+        launched = wake_if_pending(config, spawner=spawner, clock=clock)
+    assert launched == "spawned" and len(spawner.calls) == 1
+
+    result = run_writer(config, RunRequest("worker", token_id=spawner.calls[0]), spawner=spawner, clock=clock)
+
+    assert result.outcome == "succeeded"
+    _assert_nothing_pending(project)
+    assert _dump(project.db_path) == _reference_dump(project, tmp_path)
+    assert len(spawner.calls) == 1 and read_token(project.layout) is None
+
+
+# --- writer: the three 8.3 rows and the two boundaries around them --------------------------------------
+
+WRITER_POINTS = {
+    # point: (status.state right after the kill, files left in processing/, observed at once, observed once the heartbeat is stale)
+    "after_claim": (None, 2, ("requested", "reconcile_request"), ("requested", "reconcile_request")),
+    "after_running_status": ("running", 2, ("running", None), ("failed", "stale_worker")),
+    "after_core": ("running", 2, ("running", None), ("failed", "stale_worker")),
+    "after_final_status": ("idle", 2, ("requested", "reconcile_request"), ("requested", "reconcile_request")),
+    "after_dispositions": ("idle", 0, ("clean", None), ("clean", None)),
+}
+
+
+@pytest.mark.parametrize("point", list(WRITER_POINTS))
+def test_a_writer_killed_at_a_durable_boundary_is_recovered_by_the_next_one(
+    project, spawner, clock, put_marker, start_child, finish_child, dir_snapshot, tmp_path, point,
+):
+    project.write_doc("a.md")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+    project.write_doc("a.md", "Edited.\n")
+    project.write_doc("b.md")
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("session_start",), clock=clock)
+    put_marker(project.layout, project.canonical("b.md"))
+    state, processing, observed_now, observed_stale = WRITER_POINTS[point]
+
+    proc = start_child(WRITER_CHILD, project.config_dir, project.local_config, point)
+    finish_child(proc, killed=True)
+
+    config = project.load()
+    assert len(_state_files(project)["processing"]) == processing
+    status = read_status(project.layout)
+    assert (status.state if status else None) == state
+    if point == "after_final_status":
+        # Row 11 of spec 8.3: the result is already in the final status, no running/stale_worker is left.
+        assert (status.full_sync.last_result, status.full_sync.consecutive_failures) == ("succeeded", 0)
+        assert (status.incremental.last_result, status.incremental.consecutive_failures) == ("succeeded", 0)
+    if point == "after_core":
+        assert "b.md" in [doc["relative_path"] for doc in _dump(project.db_path)["documents"]]
+
+    def protocol_files():
+        return {key: value for key, value in dir_snapshot(project.state_dir).items() if not key.startswith("index.db")}
+
+    before = protocol_files()
+    observation = observe(config, project.layout, clock=clock)
+    assert (observation.state, observation.reason) == observed_now
+    clock.advance(120)
+    stale = observe(config, project.layout, clock=clock)
+    assert (stale.state, stale.reason) == observed_stale
+    assert protocol_files() == before, "a reader must not change any state file"
+
+    launched = wake_if_pending(config, spawner=spawner, clock=clock)
+    expect_wake = point != "after_dispositions"
+    assert launched == ("spawned" if expect_wake else None)
+    token = spawner.calls[0] if expect_wake else None
+
+    result = run_writer(config, RunRequest("worker", token_id=token), spawner=spawner, clock=clock)
+
+    assert result.outcome == "succeeded"
+    _assert_nothing_pending(project)
+    final = read_status(project.layout)
+    assert (final.state, final.full_sync.consecutive_failures, final.incremental.consecutive_failures) == ("idle", 0, 0)
+    assert observe(config, project.layout, clock=clock).state == "clean"
+    assert _dump(project.db_path) == _reference_dump(project, tmp_path)
+    assert len(spawner.calls) <= 1
+```
+
+建立 `tests/runtime/test_concurrency.py`：
+
+```python
+"""Spec 8.2 concurrency rows for the marker / request / wake / track protocol. Real
+subprocesses; every ordering is fixed by ready-files and go-files, never by sleeping. Children
+use a fixed clock, so what counts as a live token or a fresh heartbeat is decided by the test."""
+import json
+from dataclasses import replace
+
+import yaml
+
+from agent_context.runtime import coordinator
+from agent_context.runtime.coordinator import RunRequest, run_writer
+from agent_context.runtime.pending import create_request, new_marker, pending_summary, write_marker
+from agent_context.runtime.status import TrackState, read_status
+from agent_context.runtime.wake import read_token, try_launch
+from agent_context.store import schema, sync
+from agent_context.store.dump import canonical_dump
+
+HOOK_CHILD = """
+config = load_config(Path(sys.argv[1]), Path(sys.argv[2]))
+directory, name, spawn_log, entry = sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+from agent_context.runtime import launch
+
+rendezvous(directory, name)
+spawner = FileSpawner(spawn_log)
+if entry == "post_tool_use":
+    outcome = launch.launch_post_tool_use(
+        config, [Path(sys.argv[7])], cwd=Path(sys.argv[8]), tool="Edit", spawner=spawner, clock=FixedClock(),
+    )
+elif entry == "session_start":
+    outcome = launch.launch_session_start(config, spawner=spawner, clock=FixedClock())
+else:
+    outcome = launch.wake_if_pending(config, spawner=spawner, clock=FixedClock())
+print(outcome)
+"""
+
+CLAIM_CHILD = """
+from agent_context.runtime.pending import claim, new_run_id
+from agent_context.runtime.statefiles import StateLayout
+
+layout = StateLayout(Path(sys.argv[1]))
+rendezvous(sys.argv[2], sys.argv[3])
+claimed = claim(
+    layout, new_run_id(FixedClock()), claim_requests=False, full_scope=True, sources=None, allow_rebuild=False,
+    claim_markers=True, unknown=(),
+)
+print(json.dumps(sorted(item.key for item in claimed.markers)))
+"""
+
+BLOCKED_WRITER_CHILD = """
+config = load_config(Path(sys.argv[1]), Path(sys.argv[2]))
+directory, spawn_log, stage = sys.argv[3], sys.argv[4], sys.argv[5]
+from agent_context.runtime import coordinator
+from agent_context.runtime.coordinator import RunRequest, run_writer
+
+real_reconcile, real_markers = coordinator.reconcile_locked, coordinator.index_marker_paths_locked
+
+def hold(label, real):
+    def wrapper(*args, **kwargs):
+        touch(Path(directory) / ("entered-" + label))
+        wait_for(Path(directory) / "release")
+        return real(*args, **kwargs)
+    return wrapper
+
+coordinator.reconcile_locked = hold("reconcile", real_reconcile)
+coordinator.index_marker_paths_locked = hold("markers", real_markers)
+result = run_writer(config, RunRequest("worker"), spawner=FileSpawner(spawn_log), clock=FixedClock())
+print(json.dumps({"outcome": result.outcome, "launch": result.launch}))
+"""
+
+TIMED_OUT_WORKER_CHILD = """
+config = load_config(Path(sys.argv[1]), Path(sys.argv[2]))
+directory, spawn_log, token_id = sys.argv[3], sys.argv[4], sys.argv[5]
+from agent_context.runtime import coordinator
+from agent_context.runtime.coordinator import RunRequest, run_writer
+from agent_context.store.lock import WriterLockBusy
+
+class LockWaitThatTimesOutWhenTold:
+    # Stands in for WriterLock(wait_seconds=...) running out of time: the wait "ends" exactly
+    # when the parent says so, which is what lets the test place it after the writer's re-check.
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        touch(Path(directory) / "x-waiting")
+        wait_for(Path(directory) / "x-proceed")
+        raise WriterLockBusy("simulated: the wait for the writer lock ran out")
+
+coordinator.WriterLock = LockWaitThatTimesOutWhenTold
+result = run_writer(config, RunRequest("worker", wait_seconds=5, token_id=token_id), spawner=FileSpawner(spawn_log), clock=FixedClock())
+print(json.dumps({"outcome": result.outcome, "reason": result.reason_code, "launch": result.launch}))
+"""
+
+MANUAL_INDEX_CHILD = """
+config = load_config(Path(sys.argv[1]), Path(sys.argv[2]))
+directory, name, spawn_log, target = sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+from agent_context.runtime.coordinator import RunRequest, run_writer
+from agent_context.runtime.launch import record_paths
+from agent_context.runtime.statefiles import StateLayout
+
+layout = StateLayout.for_config(config)
+rendezvous(directory, name)
+record_paths(config, layout, [Path(target)], cwd=Path(sys.argv[7]), reason="manual_index", tool=None, clock=FixedClock())
+result = run_writer(config, RunRequest("manual_index", wait_seconds=60), spawner=FileSpawner(spawn_log), clock=FixedClock())
+print(json.dumps({"outcome": result.outcome, "documents": sorted(item[1] for item in (result.incremental.processed if result.incremental else ()))}))
+"""
+
+# A launcher that loses the race for wake.lock gives up after guard_wait_ms and reports
+# guard_busy. On a loaded machine 50 ms is not a safe margin for a test that counts outcomes.
+RACING_LAUNCHERS = {"guard_wait_ms": 10_000}
+
+
+def _dump(db_path):
+    conn = schema.open_reader(db_path)
+    try:
+        return canonical_dump(conn)
+    finally:
+        conn.close()
+
+
+def _reference_dump(project, tmp_path):
+    config = project.load()
+    reference = replace(config, local=replace(config.local, state_dir=tmp_path / "reference", db_path=tmp_path / "reference" / "index.db"))
+    assert sync.rebuild(reference).outcome == "succeeded"
+    return _dump(reference.local.db_path)
+
+
+def _lines(path):
+    return path.read_text(encoding="utf-8").split() if path.exists() else []
+
+
+def _requests(project):
+    return [yaml.safe_load(path.read_text(encoding="utf-8")) for path in sorted(project.layout.requests_pending_dir.iterdir())]
+
+
+def _markers(project):
+    return sorted(path.name for path in project.layout.dirty_dir.iterdir())
+
+
+def _build(project, *names):
+    for name in names or ("a.md",):
+        project.write_doc(name)
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+
+
+def _release_together(directory, wait_for_file, names):
+    for name in names:
+        wait_for_file(directory / f"ready-{name}")
+    (directory / "go").write_text("1")
+
+
+# --- hooks racing ----------------------------------------------------------------------------------
+
+def test_two_hooks_firing_together_leave_both_markers_and_start_exactly_one_worker(
+    make_project, start_child, finish_child, wait_for_file, tmp_path,
+):
+    project = make_project(wake=RACING_LAUNCHERS)
+    _build(project, "a.md", "b.md")
+    project.write_doc("a.md", "Edited a.\n")
+    project.write_doc("b.md", "Edited b.\n")
+    directory, spawn_log = tmp_path / "rendezvous", tmp_path / "spawns.log"
+    directory.mkdir()
+    children = [
+        start_child(HOOK_CHILD, project.config_dir, project.local_config, directory, name, spawn_log, "post_tool_use", project.approved / name, project.root)
+        for name in ("a.md", "b.md")
+    ]
+    _release_together(directory, wait_for_file, ("a.md", "b.md"))
+
+    outcomes = sorted(finish_child(child).strip() for child in children)
+
+    assert outcomes == ["already_pending", "spawned"]
+    assert len(_markers(project)) == 2
+    assert _lines(spawn_log) == [read_token(project.layout).token_id]
+
+
+def test_two_hooks_for_the_same_file_leave_one_marker(make_project, start_child, finish_child, wait_for_file, tmp_path):
+    project = make_project(wake=RACING_LAUNCHERS)
+    _build(project)
+    directory, spawn_log = tmp_path / "rendezvous", tmp_path / "spawns.log"
+    directory.mkdir()
+    children = [
+        start_child(HOOK_CHILD, project.config_dir, project.local_config, directory, f"p{i}", spawn_log, "post_tool_use", project.approved / "a.md", project.root)
+        for i in range(2)
+    ]
+    _release_together(directory, wait_for_file, ("p0", "p1"))
+
+    for child in children:
+        finish_child(child)
+
+    assert len(_markers(project)) == 1 and len(_lines(spawn_log)) == 1
+
+
+def test_two_session_starts_together_keep_both_requests_and_start_one_worker(make_project, start_child, finish_child, wait_for_file, tmp_path):
+    project = make_project(wake=RACING_LAUNCHERS)
+    _build(project)
+    directory, spawn_log = tmp_path / "rendezvous", tmp_path / "spawns.log"
+    directory.mkdir()
+    children = [
+        start_child(HOOK_CHILD, project.config_dir, project.local_config, directory, f"s{i}", spawn_log, "session_start")
+        for i in range(2)
+    ]
+    _release_together(directory, wait_for_file, ("s0", "s1"))
+
+    outcomes = sorted(finish_child(child).strip() for child in children)
+
+    assert outcomes == ["already_pending", "spawned"]
+    assert len(_requests(project)) == 2 and len(_lines(spawn_log)) == 1
+
+
+def test_many_different_triggers_at_once_start_a_single_worker(make_project, start_child, finish_child, wait_for_file, tmp_path, put_marker):
+    project = make_project(wake=RACING_LAUNCHERS)
+    _build(project, "a.md", "b.md")
+    project.write_doc("a.md", "Edited a.\n")
+    put_marker(project.layout, project.canonical("a.md"))
+    directory, spawn_log = tmp_path / "rendezvous", tmp_path / "spawns.log"
+    directory.mkdir()
+    plan = [("hook-a", "post_tool_use", "a.md"), ("hook-b", "post_tool_use", "b.md"), ("start-1", "session_start", None),
+            ("start-2", "session_start", None), ("prompt-1", "wake_if_pending", None), ("prompt-2", "wake_if_pending", None)]
+    children = []
+    for name, entry, target in plan:
+        extra = (project.approved / target, project.root) if target else ()
+        children.append(start_child(HOOK_CHILD, project.config_dir, project.local_config, directory, name, spawn_log, entry, *extra))
+    _release_together(directory, wait_for_file, [name for name, _, _ in plan])
+
+    outcomes = [finish_child(child).strip() for child in children]
+
+    assert outcomes.count("spawned") == 1
+    assert set(outcomes) <= {"spawned", "already_pending"}
+    assert _lines(spawn_log) == [read_token(project.layout).token_id]
+
+
+def test_two_markers_claimed_by_two_processes_at_once_are_claimed_exactly_once(project, start_child, finish_child, wait_for_file, tmp_path, clock):
+    project.layout.ensure_dirs()
+    keys = []
+    for index in range(40):
+        marker = new_marker(project.approved / f"doc-{index:02d}.md", reason="test", tool=None, clock=clock)
+        write_marker(project.layout, marker)
+        keys.append(marker.key)
+    directory = tmp_path / "rendezvous"
+    directory.mkdir()
+    children = [start_child(CLAIM_CHILD, project.state_dir, directory, f"c{i}") for i in range(2)]
+    _release_together(directory, wait_for_file, ("c0", "c1"))
+
+    claimed = [json.loads(finish_child(child)) for child in children]
+
+    assert sorted(claimed[0] + claimed[1]) == sorted(keys)
+    assert set(claimed[0]).isdisjoint(claimed[1])
+    assert _markers(project) == []
+    assert len(list(project.layout.processing_dir.iterdir())) == 40
+
+
+def test_two_manual_index_runs_at_once_both_succeed_and_nothing_is_left(project, start_child, finish_child, wait_for_file, tmp_path):
+    _build(project, "a.md")
+    project.write_doc("b.md")
+    project.write_doc("c.md")
+    directory, spawn_log = tmp_path / "rendezvous", tmp_path / "spawns.log"
+    directory.mkdir()
+    children = [
+        start_child(MANUAL_INDEX_CHILD, project.config_dir, project.local_config, directory, name, spawn_log, project.approved / name, project.root)
+        for name in ("b.md", "c.md")
+    ]
+    _release_together(directory, wait_for_file, ("b.md", "c.md"))
+
+    results = [json.loads(finish_child(child)) for child in children]
+
+    assert [result["outcome"] for result in results] == ["succeeded", "succeeded"]
+    assert sorted(item["relative_path"] for item in _dump(project.db_path)["documents"]) == ["a.md", "b.md", "c.md"]
+    summary = pending_summary(project.layout)
+    assert (summary.full_sync_work, summary.incremental_work, summary.processing) == (0, 0, 0)
+    assert len(_lines(spawn_log)) <= 1
+
+
+# --- a writer running while the world changes ---------------------------------------------------------
+
+def test_work_that_appears_while_a_writer_runs_survives_and_is_woken_for_after_the_release(
+    project, start_child, finish_child, wait_for_file, tmp_path, clock, put_marker, spawner,
+):
+    _build(project)
+    project.write_doc("a.md", "Edited.\n")
+    project.write_doc("b.md")
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("session_start",), clock=clock)
+    directory, spawn_log = tmp_path / "rendezvous", tmp_path / "spawns.log"
+    directory.mkdir()
+    writer = start_child(BLOCKED_WRITER_CHILD, project.config_dir, project.local_config, directory, spawn_log, "reconcile")
+    wait_for_file(directory / "entered-reconcile")
+
+    late_request = create_request(
+        project.layout, operation="reconcile", scope="all", sources=(), reasons=("late",), clock=clock,
+    )
+    put_marker(project.layout, project.canonical("b.md"))
+    (directory / "release").write_text("1")
+    report = json.loads(finish_child(writer))
+
+    assert report == {"outcome": "succeeded", "launch": "spawned"}
+    assert [request["reasons"] for request in _requests(project)] == [["late"]]
+    assert _markers(project) != []
+    assert _lines(spawn_log) == [read_token(project.layout).token_id]
+
+    result = run_writer(project.load(), RunRequest("worker", token_id=_lines(spawn_log)[0]), spawner=spawner, clock=clock)
+
+    assert result.outcome == "succeeded"
+    summary = pending_summary(project.layout)
+    assert (summary.full_sync_work, summary.incremental_work, summary.processing) == (0, 0, 0)
+    assert _dump(project.db_path) == _reference_dump(project, tmp_path)
+    assert late_request.request_id not in "".join(path.name for path in project.layout.requests_pending_dir.iterdir())
+
+
+def test_a_writer_that_released_just_before_a_waiting_worker_gives_up_still_leaves_someone_responsible(
+    project, start_child, finish_child, wait_for_file, tmp_path, clock, put_marker, spawner,
+):
+    """C12 / focus 3(b): the writer's re-check sees the waiting worker's token and starts nobody;
+    the worker then gives up. The worker's own re-check after removing its token must pick the
+    pending work up."""
+    _build(project)
+    project.write_doc("a.md", "Edited.\n")
+    project.write_doc("b.md")
+    put_marker(project.layout, project.canonical("a.md"))
+    assert try_launch(project.layout, project.load().local.wake, spawner, clock=clock) == "spawned"
+    old_token = spawner.calls[0]
+    directory = tmp_path / "rendezvous"
+    directory.mkdir()
+    writer_log, worker_log = tmp_path / "writer-spawns.log", tmp_path / "worker-spawns.log"
+
+    writer = start_child(BLOCKED_WRITER_CHILD, project.config_dir, project.local_config, directory, writer_log, "markers")
+    wait_for_file(directory / "entered-markers")
+    put_marker(project.layout, project.canonical("b.md"))
+    waiting = start_child(TIMED_OUT_WORKER_CHILD, project.config_dir, project.local_config, directory, worker_log, old_token)
+    wait_for_file(directory / "x-waiting")
+
+    (directory / "release").write_text("1")
+    writer_report = json.loads(finish_child(writer))
+
+    assert writer_report == {"outcome": "succeeded", "launch": "already_pending"}
+    assert _lines(writer_log) == [] and read_token(project.layout).token_id == old_token
+
+    (directory / "x-proceed").write_text("1")
+    worker_report = json.loads(finish_child(waiting))
+
+    assert worker_report == {"outcome": "deferred", "reason": "lock_busy", "launch": "spawned"}
+    new_token = read_token(project.layout).token_id
+    assert new_token != old_token and _lines(worker_log) == [new_token]
+
+    result = run_writer(project.load(), RunRequest("worker", token_id=new_token), spawner=spawner, clock=clock)
+
+    assert result.outcome == "succeeded"
+    summary = pending_summary(project.layout)
+    assert (summary.full_sync_work, summary.incremental_work, summary.processing) == (0, 0, 0)
+    assert _dump(project.db_path) == _reference_dump(project, tmp_path)
+
+
+# --- request merging (in process, real cores) ------------------------------------------------------------
+
+class CoreCalls:
+    def __init__(self, monkeypatch):
+        self.calls: list[str] = []
+        real_rebuild, real_reconcile = coordinator.rebuild_locked, coordinator.reconcile_locked
+
+        def rebuild(config, lease):
+            self.calls.append("rebuild")
+            return real_rebuild(config, lease)
+
+        def reconcile(config, lease, *, sources=None):
+            self.calls.append("reconcile")
+            return real_reconcile(config, lease, sources=sources)
+
+        monkeypatch.setattr(coordinator, "rebuild_locked", rebuild)
+        monkeypatch.setattr(coordinator, "reconcile_locked", reconcile)
+
+
+def test_a_rebuild_request_wins_over_a_reconcile_request_and_both_are_consumed(project, spawner, clock, monkeypatch):
+    _build(project)
+    core = CoreCalls(monkeypatch)
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("session_start",), clock=clock)
+    create_request(project.layout, operation="rebuild", scope="all", sources=(), reasons=("manual",), clock=clock)
+
+    result = run_writer(project.load(), RunRequest("worker"), spawner=spawner, clock=clock)
+
+    assert result.outcome == "succeeded" and core.calls == ["rebuild"]
+    assert _requests(project) == []
+
+
+def test_without_an_index_any_request_means_the_first_build(project, spawner, clock, monkeypatch):
+    project.write_doc("a.md")
+    project.layout.ensure_dirs()
+    core = CoreCalls(monkeypatch)
+    create_request(project.layout, operation="reconcile", scope="sources", sources=("approved-memory",), reasons=("manual",), clock=clock)
+
+    result = run_writer(project.load(), RunRequest("worker"), spawner=spawner, clock=clock)
+
+    assert result.outcome == "succeeded" and core.calls == ["rebuild"]
+    assert project.db_path.exists() and _requests(project) == []
+
+
+def test_a_failed_rebuild_is_retried_as_a_rebuild_never_as_a_reconcile(project, spawner, clock, monkeypatch):
+    _build(project)
+    core = CoreCalls(monkeypatch)
+    project.write_doc("a.md", "Edited.\n")
+    hidden = project.root / "approved-hidden"
+    project.approved.rename(hidden)
+
+    failed = run_writer(project.load(), RunRequest("manual_rebuild"), spawner=spawner, clock=clock)
+
+    assert failed.outcome == "failed" and core.calls == ["rebuild"]
+    [request] = _requests(project)
+    assert request["operation"] == "rebuild"
+    assert read_status(project.layout).full_sync.consecutive_failures == 1
+
+    hidden.rename(project.approved)
+    clock.advance(31)
+    retried = run_writer(project.load(), RunRequest("worker"), spawner=spawner, clock=clock)
+
+    assert retried.outcome == "succeeded" and core.calls == ["rebuild", "rebuild"]
+    assert _requests(project) == []
+    assert read_status(project.layout).full_sync == TrackState("succeeded", 0, None, None, None, ())
+
+
+def test_a_run_limited_to_some_sources_does_not_consume_a_request_for_everything(project, spawner, clock):
+    _build(project)
+    everything = create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("session_start",), clock=clock)
+
+    result = run_writer(project.load(), RunRequest("manual_reconcile", sources=("approved-memory",)), spawner=spawner, clock=clock)
+
+    assert result.outcome == "succeeded"
+    assert [path.name for path in project.layout.requests_pending_dir.iterdir()] == [f"{everything.request_id}.yaml"]
+    assert result.launch == "spawned"
+
+
+def test_a_rebuild_request_is_not_consumed_by_a_manual_reconcile(project, spawner, clock):
+    _build(project)
+    rebuild = create_request(project.layout, operation="rebuild", scope="all", sources=(), reasons=("manual",), clock=clock)
+
+    run_writer(project.load(), RunRequest("manual_reconcile"), spawner=spawner, clock=clock)
+
+    assert [path.name for path in project.layout.requests_pending_dir.iterdir()] == [f"{rebuild.request_id}.yaml"]
+```
+
+- [ ] **Step 2：執行（預期直接通過）**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest tests/runtime/test_concurrency.py tests/runtime/test_crash_matrix.py tests/store/test_sync_fault_oracle.py -q -W error
+```
+
+預期：`47 passed`（`test_concurrency.py` 13 個、`test_crash_matrix.py` 10 個、fault oracle 由 12 個增為 24 個）。
+
+- [ ] **Step 3：變異檢查（證明這組測試會失敗）**
+
+逐一把下列一行改動套進 `src/`、跑指定的測試、確認失敗，再還原：
+
+| 植入的錯誤 | 檔案 | 失敗的測試 |
+|---|---|---|
+| 把 `recover_orphans` 換成「什麼都不放回」 | `runtime/coordinator.py` | `test_a_writer_killed_at_a_durable_boundary_is_recovered_by_the_next_one[after_claim]`, `test_a_writer_killed_at_a_durable_boundary_is_recovered_by_the_next_one[after_running_status]`, `test_a_writer_killed_at_a_durable_boundary_is_recovered_by_the_next_one[after_core]` 等 4 個 |
+| 先套用處置、再寫 final status | `runtime/coordinator.py` | `test_a_writer_killed_at_a_durable_boundary_is_recovered_by_the_next_one[after_final_status]`, `test_a_writer_killed_at_a_durable_boundary_is_recovered_by_the_next_one[after_dispositions]` |
+| 逾時的 worker 刪掉 token 後不重新檢查 | `runtime/coordinator.py` | `test_a_writer_that_released_just_before_a_waiting_worker_gives_up_still_leaves_someone_responsible` |
+| writer 釋放後不重新檢查 | `runtime/coordinator.py` | `test_work_that_appears_while_a_writer_runs_survives_and_is_woken_for_after_the_release`, `test_a_writer_that_released_just_before_a_waiting_worker_gives_up_still_leaves_someone_responsible`, `test_a_run_limited_to_some_sources_does_not_consume_a_request_for_everything` |
+| launcher 不建立 `missing`／`older` 的 request | `runtime/launch.py` | `test_a_launcher_killed_between_two_durable_steps_never_leaves_work_without_an_owner[missing-after_request]`, `test_a_launcher_killed_between_two_durable_steps_never_leaves_work_without_an_owner[missing-after_token]` |
+| fatal DB 不記帳 | `runtime/coordinator.py` | `test_fault_oracle_through_the_coordinator[newer_schema_fails_closed]` |
+| 手動 `reconcile` 可以認領 `rebuild` request | `runtime/coordinator.py` | `test_a_rebuild_request_is_not_consumed_by_a_manual_reconcile` |
+| `rebuild` 優先權被拿掉（只剩 DB 不存在才走 rebuild） | `runtime/coordinator.py` | `test_a_rebuild_request_wins_over_a_reconcile_request_and_both_are_consumed`, `test_a_failed_rebuild_is_retried_as_a_rebuild_never_as_a_reconcile` |
+| source 範圍的執行也能認領 `scope: all` 的 request | `runtime/pending.py` | `test_a_run_limited_to_some_sources_does_not_consume_a_request_for_everything` |
+
+- [ ] **Step 4：重複執行與全套測試**
+
+並行／crash／detached 測試各在兩個 Python 重複執行三次，確認沒有 flaky：
+
+```bash
+for i in 1 2 3; do PYTHONPATH=src .venv/bin/pytest tests/runtime/test_concurrency.py tests/runtime/test_crash_matrix.py tests/runtime/test_worker_detached.py tests/runtime/test_heartbeat.py -q -W error; done
+for i in 1 2 3; do PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest tests/runtime/test_concurrency.py tests/runtime/test_crash_matrix.py tests/runtime/test_worker_detached.py tests/runtime/test_heartbeat.py -q -W error; done
+PYTHONPATH=src .venv/bin/pytest -q -W error
+PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
+```
+
+預期：六次重複都是 `28 passed`；全套兩個環境都是 `1452 passed`（Part A 結束時的 1131 個加上 Part B 累計新增的 321 個）。
+
+- [ ] **Step 5：Part B 驗收**
+
+```bash
+git status --short
+git diff --stat dd245a0 -- src
+git diff dd245a0 --name-only -- src
+```
+
+預期：`git status --short` 在 commit 前只列出本 Task 的測試檔；`src` 的變更限於：`adapters/discovery.py`、`pipeline.py`、`store/sync.py`、`cli.py`，以及 `runtime/` 底下的 `status.py`、`wake.py`、`pending.py`（只加不改）和新的 `coordinator.py`、`worker.py`、`launch.py`、`worklog.py`、`trigger.py`。除了 `cli.py` 的行為改線（見「展開說明」偏離第 2 條），Plan 2a 與 Part A 既有程式碼的行為沒有被改動。
+
+- [ ] **Step 6：commit**
+
+```bash
+git add tests/runtime/conftest.py tests/store/test_sync_fault_oracle.py tests/runtime/test_concurrency.py tests/runtime/test_crash_matrix.py
+git commit -m "Add the fault-oracle columns and the concurrency and crash matrix tests" -m "Every fault row is also run through run_writer and checked for request, consecutive_failures and observed state. Real SIGKILLs hit a launcher between its durable steps and a writer at five boundaries; each is followed by a wake-up and a worker run and must end with nothing pending and an index equal to a fresh rebuild. Orderings are fixed with ready/go files, never sleeps."
+```
 
 ---
 
