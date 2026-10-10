@@ -14211,6 +14211,7 @@ def test_a_corrupt_status_is_repaired_even_when_there_is_nothing_to_do(project, 
     assert read_status(project.layout) == StatusFile.rebuilt(clock.now())
     log = _log(project)
     assert "attempting to rebuild" in log
+    assert "cannot parse" in log and "JSONDecodeError" in log
     assert "was rebuilt from the initial state; its previous backoff information could not be kept" in log
 
 
@@ -14647,10 +14648,10 @@ diff --git a/src/agent_context/runtime/coordinator.py b/src/agent_context/runtim
 +    except (StatusUnreadableError, OSError) as exc:
 +        log(f"cannot read the state directory, nothing was run: {exc!r}")
 +        return _Locked(_io_failure(str(exc)), recheck=False)
-+    if status is None:
++    if isinstance(status, StatusCorruptError):
 +        # Read, but not parseable: repair it before anything else, so that the damage is gone
 +        # whatever the rest of this run does, and without charging either track.
-+        log("status.json is corrupt, attempting to rebuild it from the initial state")
++        log(f"status.json is corrupt, attempting to rebuild it from the initial state: {status}")
 +        status = StatusFile.rebuilt(clock.now())
 +        try:
 +            write_status(layout, status)
@@ -14678,19 +14679,18 @@ diff --git a/src/agent_context/runtime/coordinator.py b/src/agent_context/runtim
 -    """Only a file that was read and could not be parsed is rebuilt from the initial state.
 -    A read error (StatusUnreadableError) propagates: replacing a status we merely failed to
 -    read would erase every backoff."""
-+def _load_status(layout: StateLayout) -> StatusFile | None:
-+    """None means "read, but could not be parsed": the caller repairs it. A file that was never
++def _load_status(layout: StateLayout) -> StatusFile | StatusCorruptError:
++    """The error means "read, but could not be parsed": the caller repairs it. A file that was never
 +    written is the initial state. A read error (StatusUnreadableError) propagates: replacing a
 +    status we merely failed to read would erase every backoff."""
      try:
          status = read_status(layout)
      except StatusUnreadableError:
          raise
--    except StatusCorruptError as exc:
+     except StatusCorruptError as exc:
 -        log(f"status.json is corrupt, rebuilding it from the initial state: {exc}")
 -        return StatusFile.initial()
-+    except StatusCorruptError:
-+        return None
++        return exc
      return status if status is not None else StatusFile.initial()
  
  
@@ -15044,7 +15044,8 @@ def test_consecutive_hooks_within_the_cooldown_do_not_spawn_and_the_cooldown_exp
 
     cooldown = read_token(project.layout)
     assert cooldown is not None and cooldown.cooldown is True and cooldown.token_id != original
-    assert "starting a wake cooldown of 60s" in _log(project)
+    log = _log(project)
+    assert "attempting a wake cooldown of 60s" in log and "wake cooldown of 60s installed" in log
     config = project.load()
     for _ in range(3):
         assert wake_if_pending(config, spawner=spawner, clock=clock) == "cooldown"
@@ -15098,7 +15099,8 @@ def test_a_cooldown_does_not_overwrite_a_valid_token_another_hook_installed_mean
 
     token = read_token(project.layout)
     assert token.token_id == others[0] and token.cooldown is False
-    assert "is still live" in _log(project)
+    log = _log(project)
+    assert "is still live" in log and "attempting a wake cooldown" in log and "installed" not in log
 
 
 def test_a_cooldown_changes_no_track(project, spawner, clock, monkeypatch):
@@ -15122,7 +15124,8 @@ def test_a_cooldown_that_cannot_be_written_is_only_logged(project, spawner, cloc
 
     assert _work(project, "no-such-token", spawner, clock) == 0
 
-    assert "cannot install a cooldown" in _log(project)
+    log = _log(project)
+    assert "attempting a wake cooldown" in log and "cannot install a cooldown" in log and "installed" not in log
     assert spawner.calls == [] and project.layout.wake_token.is_dir()
 
 
@@ -15193,18 +15196,23 @@ ERROR tests/runtime/test_worker_cooldown.py
 diff --git a/src/agent_context/runtime/wake.py b/src/agent_context/runtime/wake.py
 --- a/src/agent_context/runtime/wake.py
 +++ b/src/agent_context/runtime/wake.py
-@@ -2,7 +2,9 @@
+@@ -2,9 +2,12 @@
  per burst of pending work, and a worker only ever removes its own token.
  
  Every create / replace / delete of wake.token happens inside the guard lock (wake.lock),
 -which is held for microseconds. A launcher gives up after guard_wait_ms and leaves the
+-work pending, and its spawn-failure cleanup is bounded the same way; a worker cleaning up
+-its own token must not give up (release_own_token).
 +which is held for microseconds. A token may also be a cooldown (spec 6.4): written by a worker
 +that could not record its outcome durably, it keeps launchers from spawning another worker
-+until it ages out like any token, and nobody owns it, so no worker ever deletes it. A launcher gives up after guard_wait_ms and leaves the
- work pending, and its spawn-failure cleanup is bounded the same way; a worker cleaning up
- its own token must not give up (release_own_token).
++until it ages out like any token, and nobody owns it, so no worker ever deletes it.
++A launcher gives up after guard_wait_ms and leaves the work pending, and its spawn-failure
++cleanup is bounded the same way; a worker cleaning up its own token must not give up
++(release_own_token).
  """
-@@ -25,7 +27,7 @@ from agent_context.runtime.statefiles import Clock, StateLayout, atomic_write_js
+ from __future__ import annotations
+ 
+@@ -25,7 +28,7 @@ from agent_context.runtime.statefiles import Clock, StateLayout, atomic_write_js
  if TYPE_CHECKING:
      from agent_context.config.models import WakeSettings
  
@@ -15213,7 +15221,7 @@ diff --git a/src/agent_context/runtime/wake.py b/src/agent_context/runtime/wake.
  
  _GUARD_POLL_SECONDS = 0.002
  
-@@ -35,6 +37,7 @@ class WakeToken:
+@@ -35,6 +38,7 @@ class WakeToken:
      token_id: str
      owner_pid: int
      created_at: datetime
@@ -15221,7 +15229,7 @@ diff --git a/src/agent_context/runtime/wake.py b/src/agent_context/runtime/wake.
  
  
  class Spawner(Protocol):
-@@ -70,13 +73,17 @@ def _guard(layout: StateLayout, *, wait_seconds: float, poll_seconds: float = _G
+@@ -70,13 +74,17 @@ def _guard(layout: StateLayout, *, wait_seconds: float, poll_seconds: float = _G
  
  def read_token(layout: StateLayout) -> WakeToken | None:
      """Unlocked read. A token that is missing, unparseable, incomplete or carries a naive
@@ -15241,7 +15249,7 @@ diff --git a/src/agent_context/runtime/wake.py b/src/agent_context/runtime/wake.
      except (OSError, ValueError, KeyError, TypeError, RecursionError):
          return None
  
-@@ -91,13 +98,15 @@ def try_launch(
+@@ -91,13 +99,15 @@ def try_launch(
      layout: StateLayout, wake: WakeSettings, spawner: Spawner, *, clock: Clock, log: Callable[[str], None] | None = None,
  ) -> LaunchOutcome:
      """`log`, when given, receives one line for a failed spawn and one for a failed token
@@ -15259,7 +15267,7 @@ diff --git a/src/agent_context/runtime/wake.py b/src/agent_context/runtime/wake.
              token = WakeToken(secrets.token_hex(16), os.getpid(), now)
              atomic_write_json(
                  layout.wake_token,
-@@ -122,6 +131,43 @@ def try_launch(
+@@ -122,6 +132,43 @@ def try_launch(
      return "spawned"
  
  
@@ -15348,7 +15356,7 @@ diff --git a/src/agent_context/runtime/worker.py b/src/agent_context/runtime/wor
  from agent_context.runtime.worklog import log_event, open_capped_log
  
  
-@@ -82,12 +83,24 @@ def _work(
+@@ -82,12 +83,25 @@ def _work(
                  f"worker start took {elapsed:.1f}s, over wake.spawn_timeout_seconds={config.local.wake.spawn_timeout_seconds}",
              )
  
@@ -15370,11 +15378,12 @@ diff --git a/src/agent_context/runtime/worker.py b/src/agent_context/runtime/wor
 +            layout, clock,
 +            f"the outcome could not be recorded (reason={result.reason_code} "
 +            f"status_write_failed={result.status_write_failed} disposition_failed={result.disposition_failed}), "
-+            f"starting a wake cooldown of {config.local.wake.stale_seconds}s",
++            f"attempting a wake cooldown of {config.local.wake.stale_seconds}s",
 +        )
-+        install_cooldown(
++        if install_cooldown(
 +            layout, config.local.wake, clock=clock, own_token_id=token_id, log=partial(log_event, layout, clock),
-+        )
++        ):
++            log_event(layout, clock, f"wake cooldown of {config.local.wake.stale_seconds}s installed")
 ```
 
 - [ ] **Step 8：執行並確認通過**
@@ -15423,18 +15432,20 @@ git diff --stat -- src
 diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md b/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md
 --- a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md
 +++ b/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md
-@@ -690,7 +690,7 @@ track 歸屬：可解析的 request、損壞的 request、損壞的 marker、檔
+@@ -690,26 +690,31 @@ track 歸屬：可解析的 request、損壞的 request、損壞的 marker、檔
  
  1. Writer 完成工作後先釋放 lock。
  2. 釋放後重新列出 `dirty/`、`requests/pending/` 與遺留的 `processing/*`。
 -3. 依 6.3 的到期判定：DB 不是 fatal，且有對應 track 已過退避期限（6.8）的 pending work 時，依下方的 wake token 規則啟動 detached worker。最後的 status 寫入失敗或套用處置失敗（6.6）時，本次不做這項喚醒，等下一次外部觸發。
 +3. 依 6.3 的到期判定：DB 不是 fatal，且有對應 track 已過退避期限（6.8）的 pending work，或 `status.json` 無法解析（6.7）時，依下方的 wake token 規則啟動 detached worker。最後的 status 寫入失敗或套用處置失敗（6.6）時，本次不做這項喚醒，等下一次外部觸發。
  
- 任何在步驟 2 之前出現的 marker 或 request 會被這次檢查看到；在步驟 2 之後出現的，其 launcher 在寫完檔案後才做喚醒判斷，此時 writer 已釋放 lock，launcher 依下方的 wake token 規則自行啟動 worker，或發現已有未過期的 token，由該 worker 負責：該 worker 取得 lock 後會處理它，等待逾時時會重新列出 pending work（見下方「Worker」）。退避期限內的工作除外，留待期限過後的下一次觸發（6.8）。因此 pending work 不會在沒有任何程序負責的情況下留下。
+-任何在步驟 2 之前出現的 marker 或 request 會被這次檢查看到；在步驟 2 之後出現的，其 launcher 在寫完檔案後才做喚醒判斷，此時 writer 已釋放 lock，launcher 依下方的 wake token 規則自行啟動 worker，或發現已有未過期的 token，由該 worker 負責：該 worker 取得 lock 後會處理它，等待逾時時會重新列出 pending work（見下方「Worker」）。退避期限內的工作除外，留待期限過後的下一次觸發（6.8）。因此 pending work 不會在沒有任何程序負責的情況下留下。
++任何在步驟 2 之前出現的 marker 或 request 會被這次檢查看到；在步驟 2 之後出現的，其 launcher 在寫完檔案後才做喚醒判斷，此時 writer 已釋放 lock，launcher 依下方的 wake token 規則自行啟動 worker，或發現已有未過期的 token，由該 worker 負責：該 worker 取得 lock 後會處理它，等待逾時時會重新列出 pending work（見下方「Worker」）。退避期限內的工作除外，留待期限過後的下一次觸發（6.8）；喚醒冷卻（見下方）期間內也一樣，沒有 worker 在處理，pending work 刻意留到冷卻期滿後的下一次觸發。除這兩種有明確期限的等待之外，pending work 不會在沒有任何程序負責的情況下留下。
  
-@@ -698,18 +698,23 @@ track 歸屬：可解析的 request、損壞的 request、損壞的 marker、檔
+ **Wake token 避免重複啟動**
  
- `state/wake.token` 表示「已有 worker 負責處理 pending work」。為了避免舊 worker 刪到新 worker 的 token，token 具有所有權，所有建立、過期取代與刪除動作都必須在 guard lock 內完成：
+-`state/wake.token` 表示「已有 worker 負責處理 pending work」。為了避免舊 worker 刪到新 worker 的 token，token 具有所有權，所有建立、過期取代與刪除動作都必須在 guard lock 內完成：
++`state/wake.token` 表示「已有 worker 負責處理 pending work」；冷卻 token（見下方）例外，它表示沒有 worker 在處理，只是在冷卻期間內暫不啟動新的 worker。為了避免舊 worker 刪到新 worker 的 token，token 具有所有權，所有建立、過期取代與刪除動作都必須在 guard lock 內完成：
  
 -- Token 內容：`token_id`（隨機值）、`owner_pid`、`created_at`。
 +- Token 內容：`token_id`（隨機值）、`owner_pid`、`created_at`；冷卻 token（見下方）另帶 `cooldown: true`，欄位不存在或為 false 就是一般的 worker token。
@@ -15507,7 +15518,7 @@ diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.m
    - Plan 2b 最終審查後的補充：6.6 新增 `internal_error`（同步核心丟出未預期的例外）：該階段記一次 `failed` 並設定退避、認領的工作放回、status 回到 `idle`、錯誤堆疊寫入 log，指令以 `failed`（exit 1）結束；status 寫入發生任何錯誤（不只 I/O 錯誤）都依 `state_write_failed` 處理。
    - Plan 2b Part B 程式碼審查後的補充（codex-reviewer）：6.9 第 1 步由「建立 request」改為「確保有一筆 pending request 涵蓋這次需求」，已有涵蓋的 pending request 時不重複建立，`processing/` 內的 request 不算涵蓋，使 fatal DB 或持續部分失敗時連續的 SessionStart 不會讓 request 無限累積。
    - Plan 2b Part B 文件同步後的補充：6.7 規定寫入 `status.json` 的每個自由文字欄位，其中的 lone surrogate code point 在序列化時一律替換為 U+FFFD，其他 Unicode 原樣保留；原本只在 `internal_error` 的訊息上處理，現在涵蓋所有自由文字欄位。
-+  - Plan 2b Part C 審查後的補充（codex-reviewer）：6.7 規定無法解析的 `status.json` 由下一次取得 writer lock 的執行在做任何其他事之前修復，不論有沒有工作；兩條 track 回到初始狀態且不算失敗，重建後的 `status_generation` 以 UTC Unix epoch 微秒數作為 seed 而不是從 1 重新開始；讀不到內容不是損壞，不得重建，也不會單獨喚醒 worker；無法解析且 DB 不是 fatal 時，沒有 pending work 也會啟動一個 worker 修復。6.4、6.6、6.8 新增喚醒冷卻：detached worker 的執行因狀態目錄 I/O 失敗、status 寫入失敗或處置套用失敗而無法持久記錄結果時，留下帶 `cooldown` 標記的 token，期間內 launcher 不啟動 worker，不改變任何 track。
++  - Plan 2b Part C 審查後的補充（codex-reviewer）：6.7 規定無法解析的 `status.json` 由下一次取得 writer lock 的執行在做任何其他事之前修復，不論有沒有工作；兩條 track 回到初始狀態且不算失敗，重建後的 `status_generation` 以 UTC Unix epoch 微秒數作為 seed 而不是從 1 重新開始；讀不到內容不是損壞，不得重建，也不會單獨喚醒 worker；無法解析且 DB 不是 fatal 時，沒有 pending work 也會啟動一個 worker 修復。6.4、6.6、6.8 新增喚醒冷卻：detached worker 的執行因狀態目錄 I/O 失敗、status 寫入失敗或處置套用失敗而無法持久記錄結果時，留下帶 `cooldown` 標記的 token，期間內 launcher 不啟動 worker，不改變任何 track；冷卻期間沒有 worker 在處理 pending work，6.4 因此把冷卻與退避並列為 pending work 可以有期限地等待的兩種情況。
  
  - v3.6（2026-10-08）：依真實資料量測結果修正（使用者決定）。
    - 3.7：ownership resolver 指紋的拓撲部分，從「整個 slug index」縮小為「該文件自己的 `claude_slug` 對應的 slug」。每列納入 canonical 目錄字串；pre-read slug 與 `parse()` 的 hint 共用同一個 adapter 方法，每個 adapter 都要明確實作（codex-reviewer msg 993）。v3.5 的做法在真實資料上，每次執行都要對約 20,000 個目錄執行 git（約 505 秒）；這只涉及被引用的 slug，正確性不變。
