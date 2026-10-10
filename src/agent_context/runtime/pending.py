@@ -391,6 +391,26 @@ def apply_dispositions(layout: StateLayout, dispositions: Mapping[Path, Disposit
                 os.rename(path, layout.requests_pending_dir / f"{match['request_id']}.yaml")
 
 
+def pending_request_covers(layout: StateLayout, operation: RequestOperation) -> bool:
+    """True if requests/pending/ already holds a request that makes a new `operation`/all
+    request redundant: a `scope: all` request of that operation, or any rebuild (a rebuild
+    covers a reconcile). A damaged request counts as a rebuild: that is what the writer will
+    turn it into (C8). Read-only; requests held in processing/ by a running writer do not count."""
+    for entry in list_entries(layout.requests_pending_dir):
+        match = _REQUEST_FILE.fullmatch(entry.name)
+        if match is None or not entry.is_file():
+            continue
+        raw = _read_or_gone(entry)
+        if raw is None:
+            continue
+        request = _parse_request(raw, match["id"])
+        if request is None or request.operation == "rebuild":
+            return True
+        if request.scope == "all" and request.operation == operation:
+            return True
+    return False
+
+
 def _is_processing_candidate(entry: Path) -> bool:
     # Valid protocol names never start with a dot, so ".DS_Store" and ".tmp-*" are somebody
     # else's files, not corrupt protocol files.

@@ -549,6 +549,10 @@ Golden test 使用正規化後的 logical identity。同一台機器上的等價
 
 手動 `reconcile`／`rebuild` 一律先依 6.3 建立自己的 request，再取得 writer lock 執行。`full_sync` 仍在退避期限內（6.8）且未帶 `--ignore-backoff` 時不執行：request 留在 `requests/pending/`，以 `outcome: deferred`、`reason_code: backoff` 回報，exit 0，輸出的 JSON 帶有 `next_retry_after` 與提示。帶 `--ignore-backoff` 時，同一次持有 writer lock 的期間內，`full_sync` 與後續 marker 階段的 `incremental` 兩條 track 都略過退避。`index --paths` 沒有這個旗標。
 
+手動 `reconcile --source <id>...` 在建立自己的 request 之前，先以目前的設定（static root，以及目前 discovery 找到的 source）檢查每個 `source_root_id`；有不存在的 id 時以 `outcome: failed`、`reason_code: config_error`（exit 2）回報，不建立 request，DB 是否存在都一樣。若 id 在檢查之後、執行之前才消失（discovery 的結果改變），而且 discovery 與 ownership 都完整、沒有錯誤，這次執行照 6.3 略過不存在的 id、處理其餘的 id，request 被刪除，但這個指令回報 `outcome: failed`、`reason_code: config_error`（exit 2），並對 `full_sync` 記一次失敗；discovery 或 ownership 不完整時，依 6.3 不略過，結果為 `partial`，request 放回 pending。
+
+DB 為 fatal（6.3）時，手動 `reconcile`／`rebuild` 不執行，以 `outcome: failed`、`reason_code: schema_newer` 或 `schema_mismatch` 回報，exit 1，輸出的 JSON 帶有人工處理指示。這個指令沒有完成使用者要求的事，而且需要人工處理，所以不能以 exit 0 回報。
+
 `doctor` 的 exit code：observed state（6.7）為 `clean`、`running`、`requested` 時為 0；`failed`、`unavailable` 時為 1；設定檔錯誤為 2；identity invariant 違反為 3。JSON 與文字輸出都明列 observed state；需要「只接受 clean」的腳本應讀輸出中的 state 欄位，不能只看 exit code。
 
 ### 6.2 `index --paths`（PostToolUse 路徑）
@@ -619,6 +623,8 @@ Dirty marker 與 reconcile request 都放在 DB 外，因為取不到 lock 的�
    - `reasons` 取聯集。
    - DB 不存在時，不論合併結果是 `reconcile` 或 `rebuild`，一律執行 5.5 的首次建置流程。
 3. 只處理部分 source 的執行（例如 `reconcile --source X`），只認領 `operation: reconcile` 且 scope 完全被涵蓋的 request；`scope: all` 的 request 只能由完整範圍的執行認領；`operation: rebuild` 的 request 只能由 rebuild 認領。
+   - 在 discovery 與 ownership 都完整、沒有錯誤的前提下（見下一點），request 內的 `source_root_id` 在執行當時已不在規劃中（來源被移除，或 discovery 的結果改變）時，這些 id 被略過並寫入 log（DB 不存在或 schema 較舊時由首次建置、升級的完整範圍執行處理，同樣寫入 log），其餘的 id 照常處理。已存在的 source 全部成功後（包含所有 id 都不存在、沒有任何 source 可處理的情況），這筆 request 照一般成功的規則刪除；過期的 id 不會讓 request 被放回 pending，所以不會永遠重試。這個結果不取決於 DB 狀態，也不取決於由誰來執行（手動指令、detached worker、lock 忙碌後交接給 worker、fatal DB 修復之後）。DB 不存在或 schema 較舊時，部分範圍的 request 不能執行，要等首次建置或升級的完整範圍執行認領並刪除。
+   - 「不在規劃中」只有在 discovery 與 ownership 都完整、沒有錯誤時才代表來源已經消失（3.3：舊 source 只能在完整、無錯誤的 discovery 之後移除）。scan root 暫時讀不到時，該 id 與「真的消失」無法區分，所以不略過也不刪除：已知的 id 照常處理，結果是 `partial`，不存在的 id 列入失敗的 source，這筆 request 放回 pending、`full_sync` 記一次失敗，等 scan root 恢復後再處理。
 4. 一次執行包含兩個階段：full-sync 階段（reconcile 或 rebuild）與 marker 階段（6.6 的 `incremental`）。哪些階段會執行，取決於各 track 的退避期限與 DB 狀態（見下方「Pending work 的 track 歸屬與認領資格」）；沒有執行的階段，其認領的檔案一律放回或留在原處。
 5. Writer 先在記憶體中算出每個認領檔案的處置（刪除、放回、留在 `processing/`），停止 heartbeat 並成功寫入最後的 idle status（6.7）之後，才實際套用處置：
    - 執行成功：只刪除本次認領、且已涵蓋的 processing 檔案；marker 只有在同步核心明確回報該路徑為 `completed`（6.6）時才刪除。執行期間新出現在 `dirty/` 或 `requests/pending/` 的檔案不受影響。
@@ -776,8 +782,9 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關�
 
 **status 寫入失敗**：
 
-- 開始時寫入 `running` status 失敗：不執行任何同步核心，outcome 為 `failed`、`reason_code: state_write_failed`，本次結束後不做 6.4 的喚醒。
+- 開始時寫入 `running` status 失敗：不執行任何同步核心，outcome 為 `failed`、`reason_code: state_write_failed`，回報中標明是開始時的 status 寫入失敗，本次結束後不做 6.4 的喚醒。
 - 最後的 status 寫入失敗，或套用處置中途失敗：outcome 仍依下方的合併規則由同步核心的結果決定（不把已 commit 的 DB 變更改報成失敗），但本次結束後不做喚醒，等下一次外部觸發復原；已套用的處置不回退，其餘檔案留在 `processing/`，並寫入 log。
+- 其他狀態目錄的 I/O 失敗（建立目錄或 request、開啟 lock、讀取 `status.json`、列舉 pending、放回遺留檔案、認領）：不執行任何同步核心，outcome 為 `failed`、`reason_code: state_io_failed`，回報中不標示 status 寫入失敗（沒有任何 status 寫入失敗），本次結束後不做喚醒。`status.json` 讀取失敗（讀不到，而不是解析失敗）時，必須在動任何 pending 或 `processing/` 檔案之前結束，包括不放回上一個 writer 遺留的 `processing/` 檔案。
 
 **合併 outcome**：一次執行可能包含 full-sync 與 marker 兩個階段，每個階段的狀態為「已執行」（帶有上方的結果分類）、`skipped_backoff`（仍在退避期限內）、`skipped_unavailable`（因 DB 狀態而不能執行，原因為 `no_index`、`schema_mismatch` 或 `schema_newer`），或 `not_needed`（沒有工作）。「主要階段」：手動 `reconcile`／`rebuild` 為 full-sync 階段，手動 `index --paths` 為 marker 階段，detached worker 沒有主要階段。對外 outcome 依序套用第一條成立的規則：
 
@@ -786,7 +793,7 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關�
 | 1 | 任一階段 `failed` | `failed` | 該階段的 reason；兩段都 failed 取 full-sync 階段 |
 | 2 | 任一階段 `partial` | `partial` | 同上 |
 | 3 | 任一階段為取得 lock 後的 `deferred` | `deferred` | 該階段的 reason |
-| 4 | 主要階段 `skipped_unavailable` | `deferred` | 該階段的 reason |
+| 4 | 主要階段 `skipped_unavailable`（手動 `reconcile`／`rebuild` 遇到 fatal DB 除外，見表後） | `deferred` | 該階段的 reason |
 | 5 | 主要階段 `skipped_backoff` | `deferred` | `backoff` |
 | 6 | 任一階段 `completed_with_errors` | `completed_with_errors` | 無 |
 | 7 | 任一階段 `succeeded` | `succeeded` | 無 |
@@ -794,13 +801,15 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關�
 | 9 | 所有需要執行的階段都 `skipped_backoff` | `deferred` | `backoff` |
 | 10 | 兩段都 `not_needed` | `succeeded` | 無 |
 
-`backoff` 與 `state_write_failed` 是這張表新增的 `reason_code`，只用於對外回報，不寫入 DB。回報的 `next_retry_after` 是執行後仍在退避期限內的 track 中最早的期限，沒有則為空。`deferred` 一律以 exit 0 結束。
+`backoff`、`state_write_failed` 與 `state_io_failed` 是這張表新增的 `reason_code`，只用於對外回報，不寫入 DB。回報的 `next_retry_after` 是執行後仍在退避期限內的 track 中最早的期限，沒有則為空。`deferred` 一律以 exit 0 結束。
+
+手動 `reconcile`／`rebuild` 遇到 fatal DB（6.3）時不套用第 4、5 列：不論這次是否記帳、是否仍在退避期限內，對外一律是 `failed`，`reason_code` 為 `schema_newer` 或 `schema_mismatch`，exit 1。detached worker 與手動 `index --paths` 維持上表的 `deferred`。
 
 **DB 無法使用時的記帳**：writer 取得 lock 後判定 DB 為 fatal（6.3）時，不認領任何 marker 與 request（request 留在 `requests/pending/`），也不執行任何同步核心：
 
 - 同一階段內，backoff 優先於 unavailable：有 full-sync request（手動 `reconcile`／`rebuild` 自己剛建立的，或 pending 中的），且 `full_sync` 仍在退避期限內、又沒有手動 `--ignore-backoff` 時，該階段為 `skipped_backoff`，不再增加失敗次數。
 - 有 full-sync request，且 `full_sync` 已到期或帶有 `--ignore-backoff` 時，`full_sync` 記一次 `failed`（`reason_code` 為 `schema_newer` 或 `schema_mismatch`）、`consecutive_failures` 加 1、設定 `next_retry_after`，該階段為 `skipped_unavailable`；status 照常先寫 `running`，再寫最後的 idle。
-- 只有一般 marker、沒有 full-sync request（在途的 detached worker）時，不記帳也不寫 status；full-sync 階段為 `not_needed`，marker 階段為 `skipped_unavailable`，outcome 依上表第 8 列回報 `deferred`。
+- 只有一般 marker、沒有 full-sync request（在途的 detached worker）時，不記帳也不寫 status；full-sync 階段為 `not_needed`，marker 階段為 `skipped_unavailable`，outcome 依上表第 8 列回報 `deferred`。pending 裡只有損壞的 marker，或只有檔名無法辨識的 `processing/` 檔案時（它們不是 request），同樣不記帳也不寫 status，但它們是無法進行的工作，所以 full-sync 階段是 `skipped_unavailable` 而不是 `not_needed`，outcome 同樣依上表第 8 列回報 `deferred`（手動 `reconcile`／`rebuild` 見上）。
 - 一律不做 6.4 的喚醒。
 
 ### 6.7 Status file 與 observed state
@@ -1233,6 +1242,7 @@ eval/
   - 8.3：補 writer 被終止的三個時間點（認領後、DB commit 後、最後的 status 寫入後）。
   - 一致性校正：6.2 第 2 步改為只做輕量前置過濾、第 5 步釐清 `UserPromptSubmit`；6.4 與 4.1 的敘述改為 launcher 不取得 writer lock；8.2 第一個 PostToolUse 的測試改為 hook 不輸出任何內容（`deferred` 只屬於手動 `index --paths`）。
   - Plan 2b Part A 審查後的補充（codex-reviewer）：6.3 明定 `dirty/`、`requests/pending/`、`processing/` 中以點開頭的項目（如 `.DS_Store`）不是協定檔案，不算 pending work；到期判定新增「`running` 且 heartbeat 未逾時時沒有任何 track 到期」；6.3 DB 狀態分類與 6.7 唯讀探測契約釐清：通過主檔身分檢查的檔案即使之後因 `meta` 版面不完整歸為 `unrecognized`，SQLite 仍可能建立 `-wal`、`-shm`，主檔內容與 mtime 不變。
+  - Plan 2b Part B 審查後的補充（codex-reviewer）：6.1 `reconcile --source` 先以目前設定驗證 id、不存在時 `failed`／`config_error`（exit 2）且不留下 request，request 內已不存在的 source id 在 discovery 完整、無錯誤時略過並隨 request 刪除、寫入 log（6.3），不論 DB 狀態與執行者都不再放回重試；discovery 不完整時不略過、request 保留，手動指令在檢查之後才發現時仍回報 `failed`／`config_error`；手動 `reconcile`／`rebuild` 遇到 fatal DB 為 `failed`（exit 1），worker 與 `index --paths` 維持 `deferred`。6.6 新增 `state_io_failed`（其他狀態目錄 I/O 失敗；`state_write_failed` 只用於 status 寫入失敗），`status.json` 讀取失敗時先於放回遺留檔案結束；只有損壞 marker 或無法辨識的 `processing/` 檔案時，fatal DB 的 full-sync 階段是 `skipped_unavailable`。
 
 - v3.6（2026-10-08）：依真實資料量測結果修正（使用者決定）。
   - 3.7：ownership resolver 指紋的拓撲部分，從「整個 slug index」縮小為「該文件自己的 `claude_slug` 對應的 slug」。每列納入 canonical 目錄字串；pre-read slug 與 `parse()` 的 hint 共用同一個 adapter 方法，每個 adapter 都要明確實作（codex-reviewer msg 993）。v3.5 的做法在真實資料上，每次執行都要對約 20,000 個目錄執行 git（約 505 秒）；這只涉及被引用的 slug，正確性不變。

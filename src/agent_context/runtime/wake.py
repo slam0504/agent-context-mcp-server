@@ -14,7 +14,7 @@ import json
 import os
 import secrets
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -87,7 +87,11 @@ def _is_live(token: WakeToken, now: datetime, stale_seconds: int) -> bool:
     return abs(now - token.created_at) <= timedelta(seconds=stale_seconds)
 
 
-def try_launch(layout: StateLayout, wake: WakeSettings, spawner: Spawner, *, clock: Clock) -> LaunchOutcome:
+def try_launch(
+    layout: StateLayout, wake: WakeSettings, spawner: Spawner, *, clock: Clock, log: Callable[[str], None] | None = None,
+) -> LaunchOutcome:
+    """`log`, when given, receives one line for a failed spawn and one for a failed token
+    cleanup; neither changes the returned outcome."""
     now = clock.now()
     try:
         with _guard(layout, wait_seconds=wake.guard_wait_ms / 1000):
@@ -104,13 +108,16 @@ def try_launch(layout: StateLayout, wake: WakeSettings, spawner: Spawner, *, clo
     # Outside the guard on purpose: starting a process must never hold up other launchers.
     try:
         spawner(token.token_id)
-    except Exception:
+    except Exception as exc:
+        if log is not None:
+            log(f"spawning the worker for token {token.token_id} failed: {exc!r}")
         # A failing cleanup must not replace the outcome: the spawner failed, and the
         # leftover token (if any) expires on its own after stale_seconds.
         try:
             _release_launcher_token(layout, token.token_id, wait_seconds=wake.guard_wait_ms / 1000)
-        except OSError:
-            pass
+        except OSError as cleanup_exc:
+            if log is not None:
+                log(f"removing token {token.token_id} after the failed spawn failed: {cleanup_exc!r}")
         return "spawn_failed"
     return "spawned"
 

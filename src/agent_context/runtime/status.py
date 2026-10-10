@@ -74,6 +74,12 @@ class StatusCorruptError(ValueError):
     """status.json exists but cannot be trusted (spec 6.7: observed as failed/status_corrupt)."""
 
 
+class StatusUnreadableError(StatusCorruptError):
+    """status.json could not be read at all (EACCES, EIO, ...): its content is unknown, not
+    known to be damaged. A writer must not replace it with the initial state, which would
+    forget every backoff; only a file that was read and failed to parse is rebuilt."""
+
+
 def backoff_delay(consecutive_failures: int) -> timedelta:
     if consecutive_failures <= 0:
         return timedelta(0)
@@ -202,7 +208,7 @@ def read_status(layout: StateLayout) -> StatusFile | None:
     except FileNotFoundError:
         return None
     except OSError as exc:
-        raise StatusCorruptError(f"cannot read {layout.status}: {exc}") from exc
+        raise StatusUnreadableError(f"cannot read {layout.status}: {exc}") from exc
     try:
         return _status_from_dict(json.loads(raw))
     except (ValueError, KeyError, RecursionError) as exc:
@@ -211,3 +217,13 @@ def read_status(layout: StateLayout) -> StatusFile | None:
 
 def write_status(layout: StateLayout, status: StatusFile) -> None:
     atomic_write_json(layout.status, _status_to_dict(status))
+
+
+def read_status_lenient(layout: StateLayout) -> StatusFile | None:
+    """For callers that only decide whether to wake a worker (launchers, the re-check after a
+    run): an absent, damaged or unreadable status.json all mean "no usable backoff", so both
+    tracks count as due (spec 6.3)."""
+    try:
+        return read_status(layout)
+    except StatusCorruptError:
+        return None

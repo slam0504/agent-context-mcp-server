@@ -14,6 +14,8 @@ LAYERED_MODULES = [
     "agent_context.runtime.pending",
     "agent_context.runtime.observe",
     "agent_context.runtime.wake",
+    "agent_context.runtime.worklog",
+    "agent_context.runtime.trigger",
 ]
 
 _PROBE = """

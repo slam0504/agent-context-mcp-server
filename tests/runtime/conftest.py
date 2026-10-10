@@ -7,15 +7,20 @@ import os
 import sqlite3
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+import yaml
 
+from agent_context.config.loader import load_config
 from agent_context.config.models import AppConfig, LocalConfig, Overrides, WakeSettings
 from agent_context.runtime import statefiles
+from agent_context.runtime.pending import new_marker, write_marker
 from agent_context.runtime.statefiles import StateLayout
 from agent_context.store import schema
+from agent_context.store.sync import RunResult
 
 T0 = datetime(2026, 10, 8, 0, 0, 0, tzinfo=timezone.utc)
 
@@ -140,3 +145,111 @@ def make_db() -> Callable[..., Path]:
         return path
 
     return build
+
+
+@dataclass(frozen=True)
+class Project:
+    """A real on-disk configuration (YAML, as the CLI loads it) with one approved_memory
+    root. Subprocess tests load the very same files, so parent and child see one config."""
+
+    root: Path
+    config_dir: Path
+    local_config: Path
+    approved: Path
+    state_dir: Path
+    db_path: Path
+
+    def load(self) -> AppConfig:
+        return load_config(self.config_dir, self.local_config)
+
+    @property
+    def layout(self) -> StateLayout:
+        return StateLayout(self.state_dir)
+
+    def write_doc(self, name: str, body: str = "Body.\n") -> Path:
+        path = self.approved / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"---\nname: {Path(name).stem}\n---\n{body}", encoding="utf-8")
+        return path
+
+    def canonical(self, name: str) -> Path:
+        from agent_context.ownership.slug import canonical_path
+
+        return canonical_path(self.approved / name, strict=False)
+
+
+def build_project(tmp_path: Path, wake: dict | None = None) -> Project:
+    config_dir = tmp_path / "config"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    policies = {
+        "approved_memory": {
+            "authority_ceiling": "approved", "default_authority": "approved", "default_scope": "global",
+            "default_policy": "auto-body", "include_globs": ["*.md"], "exclude_globs": [],
+            "status_map": {}, "max_file_bytes": 1048576, "chunked": False,
+        },
+    }
+    overrides = {"documents": {}, "project_aliases": {"claude_project_slug": {}}}
+    (config_dir / "source-policies.yaml").write_text(yaml.safe_dump(policies), encoding="utf-8")
+    (config_dir / "metadata-overrides.yaml").write_text(yaml.safe_dump(overrides), encoding="utf-8")
+    approved = tmp_path / "approved"
+    approved.mkdir(exist_ok=True)
+    local = {
+        "roots": [{"source_root_id": "approved-memory", "kind": "approved_memory", "path": str(approved), "canonical": True, "required": True}],
+        "scan_roots": [], "discovered_sources": [], "wake": wake or {},
+        "state_dir": str(tmp_path / "state"), "db_path": str(tmp_path / "state" / "index.db"),
+    }
+    local_config = tmp_path / "sources.local.yaml"
+    local_config.write_text(yaml.safe_dump(local), encoding="utf-8")
+    return Project(tmp_path, config_dir, local_config, approved, tmp_path / "state", tmp_path / "state" / "index.db")
+
+
+@pytest.fixture
+def make_project(tmp_path: Path) -> Callable[..., Project]:
+    return lambda **kwargs: build_project(tmp_path, **kwargs)
+
+
+@pytest.fixture
+def project(make_project: Callable[..., Project]) -> Project:
+    return make_project()
+
+
+class RecordingSpawner:
+    """Stands in for the detached-worker spawner: records every token id it is asked to start
+    and never starts anything. Set `error` to make the next calls fail."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.error: Exception | None = None
+
+    def __call__(self, token_id: str) -> None:
+        self.calls.append(token_id)
+        if self.error is not None:
+            raise self.error
+
+
+@pytest.fixture
+def spawner() -> RecordingSpawner:
+    return RecordingSpawner()
+
+
+@pytest.fixture
+def run_result() -> Callable[..., RunResult]:
+    def build(
+        outcome: str = "succeeded", reason_code: str | None = None, *, written: int = 0, deleted: int = 0,
+        errors: int = 0, failed_sources: tuple[str, ...] = (), clean: bool = True, generation: int | None = 1,
+        message: str | None = None, processed: tuple[tuple[str, str], ...] = (),
+    ) -> RunResult:
+        return RunResult(
+            outcome, reason_code, written, deleted, errors, failed_sources, clean, generation, message, processed,
+        )
+
+    return build
+
+
+@pytest.fixture
+def put_marker(clock: "FakeClock") -> Callable[[StateLayout, Path], None]:
+    def put(state: StateLayout, path: Path) -> None:
+        write_marker(state, new_marker(path, reason="test", tool=None, clock=clock))
+
+    return put
+
