@@ -122,7 +122,7 @@
 
 **C9 request 發布。** 暫存檔 → `fsync` → `os.link(tmp, final)`（不覆蓋）→ 刪暫存檔 → `fsync` 目錄。
 
-**C10 手動執行與退避。** 手動 `reconcile`／`rebuild` 一律先建立 request（spec 6.3），沒帶 `--ignore-backoff` 且 `full_sync` 在退避期限內 → `deferred`／`backoff`（runtime 的 `CoordinatorReason`，不擴充 `store.sync.ReasonCode`；見 C16），exit 0，JSON 帶 `next_retry_after` 與提示；帶旗標 → 同一個 lease 內兩條 track 都略過退避。手動 `index --paths` 在 `incremental` 退避期限內 → 只留 marker，回 `deferred`／`backoff`。手動 `reconcile --source <id>` 在建立 request 之前先以目前設定驗證每個 id：有不存在的 id → `failed`／`config_error`（exit 2），不建立 request，DB 存在與否都一樣；驗證之後、執行之前 id 才消失（discovery 改變）時，核心照 C23 略過它並處理其餘的 id，request 被刪除，這個指令回報 `failed`／`config_error`（exit 2），`full_sync` 記一次失敗。
+**C10 手動執行與退避。** 手動 `reconcile`／`rebuild` 一律先建立 request（spec 6.3），沒帶 `--ignore-backoff` 且 `full_sync` 在退避期限內 → `deferred`／`backoff`（runtime 的 `CoordinatorReason`，不擴充 `store.sync.ReasonCode`；見 C16），exit 0，JSON 帶 `next_retry_after` 與提示；帶旗標 → 同一個 lease 內兩條 track 都略過退避。手動 `index --paths` 在 `incremental` 退避期限內 → 只留 marker，回 `deferred`／`backoff`。手動 `reconcile --source <id>` 在建立 request 之前先以目前設定驗證每個 id：有不存在的 id → `failed`／`config_error`（exit 2），不建立 request，DB 存在與否都一樣；驗證之後、執行之前 id 才消失（discovery 改變）時，依 C23：discovery 與 ownership 都完整時，核心略過它並處理其餘的 id，request 被刪除，這個指令回報 `failed`／`config_error`（exit 2），`full_sync` 記一次失敗；discovery 或 ownership 不完整時無法證明 id 已消失，不略過，結果為 `partial`，request 放回 pending，`full_sync` 記一次失敗。
 
 **C11 launcher 不同步執行同步核心**（取代 r1 Task 7 的「取得 lock 就在同一程序執行」，該寫法也會因 nested lock 回 busy 而無法運作）。spec 6.2 v3.7：PostToolUse launcher 寫 marker → 依 C5 的 `classify_db`：`missing` 建立 `reconcile`／`all`／`no_index` request、`older` 建立 `rebuild`／`all`／`schema_mismatch` request、`ok` 不建 request、fatal 不建 request 也不喚醒 → 非 fatal 時依對應 track 的退避做 wake election → 立刻返回；不嘗試取得 writer lock。手動 `agent-context index --paths` 寫 marker 後同步呼叫 coordinator。
 
@@ -183,12 +183,12 @@
 - 有記帳時照 C15 寫 `running` → final status；沒有記帳時不寫 status。release 後一律不喚醒。
 - 對外 `CoordinatorResult` 依 C16：主要階段 `skipped_unavailable` → `deferred`／對應 reason；`skipped_backoff` → `deferred`／`backoff`。例外（C16 R4）：手動 `reconcile`／`rebuild` 遇到 fatal DB 時，不論記帳與否、是否仍在退避，對外一律 `failed`／`schema_newer` 或 `schema_mismatch`（exit 1）；退避只影響要不要再 +1，不影響對外的 outcome。
 
-**C23 source 範圍 request 的過期 id（codex-reviewer 第二輪審查；補充 C8、C15、C22）。** 部分範圍（`scope: sources`）的 request 可能比它的 source 活得久：來源被移除、discovery 的結果改變，或 request 因 DB 為 `missing`／`older`／fatal、lock 忙碌而等了很久才輪到某個程序。要求：request 內已不在規劃中的 id 永遠不能讓它被放回 pending 重試，結果不取決於 DB 狀態，也不取決於由誰執行。機制：
+**C23 source 範圍 request 的過期 id（codex-reviewer 第二輪審查；補充 C8、C15、C22）。** 部分範圍（`scope: sources`）的 request 可能比它的 source 活得久：來源被移除、discovery 的結果改變，或 request 因 DB 為 `missing`／`older`／fatal、lock 忙碌而等了很久才輪到某個程序。要求：只有在 discovery 與 ownership 都完整、沒有錯誤時，才能證明 request 內不在規劃中的 id 已經消失；這樣的 id 永遠不能讓 request 被放回 pending 重試。discovery 或 ownership 不完整時，這些 id 視為未解決：結果為 `partial`，request 保留並重試。兩種情況的結果都不取決於 DB 狀態，也不取決於由誰執行。機制：
 - Plan 2a 的 `reconcile_locked` 新增選用的關鍵字 `skip_unknown_sources: bool = False`，預設仍是原本的 `config_error`（Plan 2a 的測試與語意不變）；為真且 discovery 與 ownership 都完整（與移除消失 source 的 `can_remove_vanished`／`clean` 邏輯同一個判斷：`_run_incomplete(run)` 為假，即 spec 3.3 的 fail-closed 規則）時，不在目前規劃中的 id 被略過、不算錯誤，其餘的 id 照常 reconcile；略過的 id 以排序、去重後記在新的 `RunResult.skipped_sources: tuple[str, ...] = ()`（只增不改）。所有 id 都不存在時什麼都不 reconcile，outcome 為 `succeeded`、`clean` 為 `False`、`index_generation` 不動。discovery 或 ownership 不完整時，「不在規劃中」無法與「scan root 暫時讀不到」區分，所以**不略過任何 id**：不存在的 id 列入 `failed_sources`、不進 `skipped_sources`，已知的 id 照常 reconcile，outcome 為 `partial`（全部未知時什麼都不 reconcile，同樣 `partial`、`index_generation` 不動），request 因此放回 pending、`full_sync` 依 C6／C7 記一次失敗。
 - 完整範圍的核心（`rebuild_locked`、`reconcile_locked(sources=None)`）新增選用的 `requested_sources`（預設不變）：coordinator 把本次認領的 source 範圍 request 的 id 傳入，核心在**成功的乾淨 run**（rebuild 成功必然是 discovery 與 ownership 完整；reconcile 要 `clean`）之後，把其中不在規劃中的 id 記在 `skipped_sources`。因此 DB 為 `missing`／`older` 的首次建置與升級也會回報並 log 過期的 id，結果不取決於 DB 狀態。run 沒成功時不回報任何東西，request 本來就會放回。
 - coordinator 對 source 範圍的合併工作一律以 `skip_unknown_sources=True` 呼叫（worker 與手動一樣，不多做任何一次 `plan_run`）；有略過的 id 就寫一行 worker log 列出它們。request 的處置走一般的 `decide`／`apply_dispositions`：已知 source 全部成功即視為完成而刪除（過期的 id 隨之被終止，不放回）；已知 source 真的失敗時才放回，下一次仍會略過過期的 id。一筆過期的 request 與有效的 request 合併時，不拖累有效的 request。
 - DB 為 `missing`／`older` 時部分範圍的手動執行是 `skipped_unavailable`，request 留在 pending，由下一個 worker 的首次建置／升級（完整範圍）認領並刪除；fatal DB 修復後與 lock 忙碌後交接給 worker 的情況，同樣由那個 worker 以略過的方式處理。
-- 手動 `reconcile --source`：維持 C10 的「建立 request 之前先驗證」；驗證之後 id 才消失時，核心略過它，request 被刪除，但因為指令指名要它，coordinator 把這一階段的結果改為 `failed`／`config_error`（exit 2）、`full_sync` 記一次失敗（核心本身的 outcome 仍用來決定 request 的處置，所以 request 不會放回）。這個清理不再依賴「這個 run 自己建立的 request」。
+- 手動 `reconcile --source`：維持 C10 的「建立 request 之前先驗證」；驗證之後 id 才消失、且 discovery 與 ownership 都完整時，核心略過它，request 被刪除，但因為指令指名要它，coordinator 把這一階段的結果改為 `failed`／`config_error`（exit 2）、`full_sync` 記一次失敗（核心本身的 outcome 仍用來決定 request 的處置，所以 request 不會放回）。這個清理不再依賴「這個 run 自己建立的 request」。驗證之後 id 才消失、但 discovery 或 ownership 不完整時，依第一點不略過：結果為 `partial`，request 放回 pending，不做 `config_error` 改寫。
 
 **C18 crash matrix 的注入方式（r2 審查第 5 項）。** `src/` 下的正式程式碼不得讀取環境變數來終止自己，也不得含任何測試用 kill hook。kill point 由 `tests/runtime/` 的子程序 helper 在子程序內 monkeypatch durable boundary（`write_marker`、`create_request`、`try_launch`／spawner、`reconcile_locked`／`rebuild_locked` 回傳點、處置套用函式、`write_status`）：被包住的函式完成後，由 helper 對自己送 `SIGKILL`。環境變數只用來告訴測試 helper 要 patch 哪個 boundary。
 
@@ -4834,9 +4834,9 @@ git commit -m "Add wake token and guard lock" -m "try_launch elects at most one 
 **未驗證項目與剩餘風險（明列）**
 - 骨架「驗證策略」的真實來源驗證（以隔離的 `state_dir`／`db_path` 對真實來源跑 `launch_session_start` → worker → `doctor`，觀察 heartbeat 在兩段 `plan_run` 期間持續更新）**未執行**：需要使用者當次授權讀取真實來源，且 `doctor` 屬 Part C。heartbeat 只以注入 clock 與假核心驗證。
 - 真實 Claude Code hook 環境的 detached 行為、stdout 汙染、睡眠與喚醒（8.4 第 2、10 項）不在本機驗證範圍（C13）；`test_worker_detached.py` 只證明一般 POSIX 行為。
-- `reconcile --source` 的 id 驗證要先跑一次 `plan_run`（含 discovery；真實來源約 25–35 秒），核心執行時會再跑一次；兩次之間的差異由「刪除自己的 request」處理，但手動 `--source` 因此約多一倍等待。
+- `reconcile --source` 的 id 驗證要先跑一次 `plan_run`（含 discovery；真實來源約 25–35 秒），核心執行時會再跑一次；兩次之間 id 才消失時依 C23 處理（discovery 與 ownership 完整才略過並刪除 request，不完整則保留重試），手動 `--source` 因此約多一倍等待。
 - launcher 在 token 寫入後、spawn 前被終止，pending work 要等 token 過期（`wake.stale_seconds`，預設 60 秒）後的下一次觸發才會有人處理；這是 spec 6.4 規則的直接結果，`test_crash_matrix.py` 以注入 clock 固定其上限。
-- 驗證通過但執行時 id 才消失（TOCTOU）的手動 `--source` 仍會對 `full_sync` 記一次失敗與退避（審查已接受這個記帳）；request 不會留下。worker 略過過期 id 不記失敗（部分範圍成功不動 `full_sync`）。
+- 驗證通過但執行時 id 才消失（TOCTOU）的手動 `--source` 仍會對 `full_sync` 記一次失敗與退避（審查已接受這個記帳）；discovery 與 ownership 完整時 request 不會留下，不完整時 request 保留，等 scan root 恢復後重試。worker 略過過期 id 不記失敗（部分範圍成功不動 `full_sync`）。
 
 ### Task 5：sync 層的路徑 marker 分類 API 與過期 source 的略過
 
@@ -5613,17 +5613,19 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
  from contextlib import contextmanager
  from dataclasses import dataclass, replace
  from pathlib import Path
-@@ -63,6 +63,9 @@ class RunResult:
+@@ -63,6 +63,11 @@ class RunResult:
      # runs fill it; a failed run leaves it empty because every claimed marker goes back
      # (re-running is safe).
      processed: tuple[tuple[str, str], ...] = ()
-+    # Requested source ids that the current plan does not contain, sorted and unique. Only a
-+    # reconcile run with skip_unknown_sources=True fills it; they were dropped, not failed.
++    # Requested source ids that the current plan does not contain, sorted and unique. Filled
++    # by reconcile_locked(skip_unknown_sources=True) and by a successful clean full-scope run
++    # given requested_sources, and only after a complete error-free discovery and ownership;
++    # they were dropped, not failed.
 +    skipped_sources: tuple[str, ...] = ()
  
  
  def _now_iso() -> str:
-@@ -283,7 +286,11 @@ def _rebuild_first_build(config: AppConfig, gathered: _GatheredRun) -> RunResult
+@@ -283,7 +288,11 @@ def _rebuild_first_build(config: AppConfig, gathered: _GatheredRun) -> RunResult
      )
  
  
@@ -5636,7 +5638,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
      lease.ensure_active(_writer_lock_path(config))
  
      try:
-@@ -298,8 +305,13 @@ def rebuild_locked(config: AppConfig, lease: WriterLease) -> RunResult:
+@@ -298,8 +307,13 @@ def rebuild_locked(config: AppConfig, lease: WriterLease) -> RunResult:
          return replace(result, failed_sources=_failed_sources(gathered.enum_results))
  
      if config.local.db_path.exists():
@@ -5652,7 +5654,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
  
  
  def rebuild(config: AppConfig, *, wait_seconds: float = 0.0) -> RunResult:
-@@ -459,7 +471,25 @@ def _record_observed_manifest(
+@@ -459,7 +473,25 @@ def _record_observed_manifest(
              writer.upsert_source_root(conn, plan.source_root_id, plan.kind, status, now)
  
  
@@ -5679,7 +5681,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
      lease.ensure_active(_writer_lock_path(config))
  
      db_path = config.local.db_path
-@@ -488,12 +518,33 @@ def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence
+@@ -488,12 +520,33 @@ def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence
              return _failed_result("identity_collision", str(exc))
  
          known_ids = {plan.source_root_id for plan in run.sources}
@@ -5714,7 +5716,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
          else:
              selected = list(run.sources)
  
-@@ -501,7 +552,7 @@ def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence
+@@ -501,7 +554,7 @@ def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence
  
          enum_results = {plan.source_root_id: enumerate_source(plan) for plan in selected}
          failed_source_ids = [sid for sid, result in enum_results.items() if result.error is not None]
@@ -5723,7 +5725,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
          _record_observed_manifest(conn, run, selected, enum_results)
  
          for plan in selected:
-@@ -528,6 +579,8 @@ def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence
+@@ -528,6 +581,8 @@ def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence
  
          incomplete = bool(failed_source_ids) or _run_incomplete(run)
          clean = sources is None and not incomplete
@@ -5732,7 +5734,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
          # A source absent from this run's plan is only provably gone when every other
          # source was enumerated, so any listing failure must keep removals off.
          can_remove_vanished = clean
-@@ -575,7 +628,7 @@ def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence
+@@ -575,7 +630,7 @@ def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence
      return RunResult(
          outcome=outcome, reason_code=None, documents_written=documents_written, documents_deleted=documents_deleted,
          ingest_errors=ingest_errors_count, failed_sources=failed_sources, clean=clean,
@@ -5741,7 +5743,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
      )
  
  
-@@ -695,7 +748,22 @@ def _exists_on_disk(path: Path | None) -> bool:
+@@ -695,7 +750,22 @@ def _exists_on_disk(path: Path | None) -> bool:
      return True
  
  
@@ -5764,7 +5766,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
      """The processing core behind index_paths_locked and index_identities_locked (spec 6.6).
      The outcome depends only on the claim: `succeeded` when every claimed identity was
      processed (written, deleted, unchanged, or recorded in ingest_errors), `partial` when
-@@ -709,9 +777,9 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
+@@ -709,9 +779,9 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
      try:
          conn = schema.open_writer(db_path)
      except FileNotFoundError:
@@ -5776,7 +5778,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
  
      documents_written = 0
      documents_deleted = 0
-@@ -721,7 +789,7 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
+@@ -721,7 +791,7 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
              run = plan_run(config)
          except (DuplicateSourceRootIdError, RepoIdentityCollisionError) as exc:
              conn.close()
@@ -5785,7 +5787,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
  
          normalizer = path_normalizer(run, config)
          claim = claim_for(run)
-@@ -782,7 +850,7 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
+@@ -782,7 +852,7 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
              ingest_errors=ingest_errors_count, index_generation=_current_generation(conn),
          )
          conn.close()
@@ -5794,7 +5796,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
      except Exception:
          conn.close()
          raise
-@@ -792,13 +860,14 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
+@@ -792,13 +862,14 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
      conn.close()
  
      unprocessed = claim.claimed - processed - not_a_document
@@ -5810,7 +5812,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
  
  
  def index_paths_locked(config: AppConfig, lease: WriterLease, paths: Sequence[Path], *, cwd: Path) -> RunResult:
-@@ -814,6 +883,70 @@ def index_identities_locked(config: AppConfig, lease: WriterLease, identities: S
+@@ -814,6 +885,70 @@ def index_identities_locked(config: AppConfig, lease: WriterLease, identities: S
      return _index_claim_locked(config, lease, lambda run: _claim_identities(run, identities))
  
  
@@ -9732,7 +9734,7 @@ diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.m
  
  手動 `reconcile`／`rebuild` 一律先依 6.3 建立自己的 request，再取得 writer lock 執行。`full_sync` 仍在退避期限內（6.8）且未帶 `--ignore-backoff` 時不執行：request 留在 `requests/pending/`，以 `outcome: deferred`、`reason_code: backoff` 回報，exit 0，輸出的 JSON 帶有 `next_retry_after` 與提示。帶 `--ignore-backoff` 時，同一次持有 writer lock 的期間內，`full_sync` 與後續 marker 階段的 `incremental` 兩條 track 都略過退避。`index --paths` 沒有這個旗標。
  
-+手動 `reconcile --source <id>...` 在建立自己的 request 之前，先以目前的設定（static root，以及目前 discovery 找到的 source）檢查每個 `source_root_id`；有不存在的 id 時以 `outcome: failed`、`reason_code: config_error`（exit 2）回報，不建立 request，DB 是否存在都一樣。若 id 在檢查之後、執行之前才消失（discovery 的結果改變），這次執行照 6.3 略過不存在的 id、處理其餘的 id，request 被刪除，但這個指令回報 `outcome: failed`、`reason_code: config_error`（exit 2），並對 `full_sync` 記一次失敗。
++手動 `reconcile --source <id>...` 在建立自己的 request 之前，先以目前的設定（static root，以及目前 discovery 找到的 source）檢查每個 `source_root_id`；有不存在的 id 時以 `outcome: failed`、`reason_code: config_error`（exit 2）回報，不建立 request，DB 是否存在都一樣。若 id 在檢查之後、執行之前才消失（discovery 的結果改變），而且 discovery 與 ownership 都完整、沒有錯誤，這次執行照 6.3 略過不存在的 id、處理其餘的 id，request 被刪除，但這個指令回報 `outcome: failed`、`reason_code: config_error`（exit 2），並對 `full_sync` 記一次失敗；discovery 或 ownership 不完整時，依 6.3 不略過，結果為 `partial`，request 放回 pending。
 +
 +DB 為 fatal（6.3）時，手動 `reconcile`／`rebuild` 不執行，以 `outcome: failed`、`reason_code: schema_newer` 或 `schema_mismatch` 回報，exit 1，輸出的 JSON 帶有人工處理指示。這個指令沒有完成使用者要求的事，而且需要人工處理，所以不能以 exit 0 回報。
 +
@@ -9743,7 +9745,7 @@ diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.m
     - `reasons` 取聯集。
     - DB 不存在時，不論合併結果是 `reconcile` 或 `rebuild`，一律執行 5.5 的首次建置流程。
  3. 只處理部分 source 的執行（例如 `reconcile --source X`），只認領 `operation: reconcile` 且 scope 完全被涵蓋的 request；`scope: all` 的 request 只能由完整範圍的執行認領；`operation: rebuild` 的 request 只能由 rebuild 認領。
-+   - request 內的 `source_root_id` 在執行當時已不在規劃中（來源被移除，或 discovery 的結果改變）時，這些 id 被略過並寫入 log（DB 不存在或 schema 較舊時由首次建置、升級的完整範圍執行處理，同樣寫入 log），其餘的 id 照常處理。已存在的 source 全部成功後（包含所有 id 都不存在、沒有任何 source 可處理的情況），這筆 request 照一般成功的規則刪除；過期的 id 不會讓 request 被放回 pending，所以不會永遠重試。這個結果不取決於 DB 狀態，也不取決於由誰來執行（手動指令、detached worker、lock 忙碌後交接給 worker、fatal DB 修復之後）。DB 不存在或 schema 較舊時，部分範圍的 request 不能執行，要等首次建置或升級的完整範圍執行認領並刪除。
++   - 在 discovery 與 ownership 都完整、沒有錯誤的前提下（見下一點），request 內的 `source_root_id` 在執行當時已不在規劃中（來源被移除，或 discovery 的結果改變）時，這些 id 被略過並寫入 log（DB 不存在或 schema 較舊時由首次建置、升級的完整範圍執行處理，同樣寫入 log），其餘的 id 照常處理。已存在的 source 全部成功後（包含所有 id 都不存在、沒有任何 source 可處理的情況），這筆 request 照一般成功的規則刪除；過期的 id 不會讓 request 被放回 pending，所以不會永遠重試。這個結果不取決於 DB 狀態，也不取決於由誰來執行（手動指令、detached worker、lock 忙碌後交接給 worker、fatal DB 修復之後）。DB 不存在或 schema 較舊時，部分範圍的 request 不能執行，要等首次建置或升級的完整範圍執行認領並刪除。
 +   - 「不在規劃中」只有在 discovery 與 ownership 都完整、沒有錯誤時才代表來源已經消失（3.3：舊 source 只能在完整、無錯誤的 discovery 之後移除）。scan root 暫時讀不到時，該 id 與「真的消失」無法區分，所以不略過也不刪除：已知的 id 照常處理，結果是 `partial`，不存在的 id 列入失敗的 source，這筆 request 放回 pending、`full_sync` 記一次失敗，等 scan root 恢復後再處理。
  4. 一次執行包含兩個階段：full-sync 階段（reconcile 或 rebuild）與 marker 階段（6.6 的 `incremental`）。哪些階段會執行，取決於各 track 的退避期限與 DB 狀態（見下方「Pending work 的 track 歸屬與認領資格」）；沒有執行的階段，其認領的檔案一律放回或留在原處。
  5. Writer 先在記憶體中算出每個認領檔案的處置（刪除、放回、留在 `processing/`），停止 heartbeat 並成功寫入最後的 idle status（6.7）之後，才實際套用處置：
