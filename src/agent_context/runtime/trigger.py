@@ -22,7 +22,8 @@ def wake_if_due(
     config: AppConfig, layout: StateLayout, spawner: Spawner, *, clock: Clock, log: Callable[[str], None] | None = None,
 ) -> LaunchOutcome | None:
     """None when nothing is due. An unreadable state directory is reported to `log` and also
-    means "nothing to do now": the next trigger looks again."""
+    means "nothing to do now", and so does a wake lock or token that cannot be used: the next
+    trigger looks again, and a caller that has already finished a run keeps that run's outcome."""
     try:
         summary = pending_summary(layout)
         due = due_tracks(summary, read_status_lenient(layout), classify_db(config.local.db_path), now=clock.now())
@@ -32,7 +33,12 @@ def wake_if_due(
         return None
     if not due:
         return None
-    return try_launch(layout, config.local.wake, spawner, clock=clock, log=log)
+    try:
+        return try_launch(layout, config.local.wake, spawner, clock=clock, log=log)
+    except OSError as exc:
+        if log is not None:
+            log(f"cannot launch a worker: {exc!r}")
+        return None
 
 
 def ensure_full_sync_request(layout: StateLayout, db_state: DbState, clock: Clock) -> None:

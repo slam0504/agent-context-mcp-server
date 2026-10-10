@@ -578,3 +578,37 @@ def test_a_worker_with_both_tracks_backed_off_defers_and_reports_the_earlier_dea
     assert result.next_retry_after == clock.now() + timedelta(seconds=45)
     assert cores.calls == [] and spawner.calls == []
     assert {name: len(files) for name, files in _pending_names(project).items()} == {"dirty": 1, "requests": 1, "processing": 0}
+
+
+# --- a wake launch that cannot run never turns a finished run into an exception (R2) --------------
+
+def _break_wake_lock(project):
+    project.layout.ensure_dirs()
+    project.layout.wake_lock.unlink(missing_ok=True)
+    project.layout.wake_lock.mkdir()
+
+
+def test_a_committed_run_reports_its_outcome_when_the_recheck_cannot_launch(project, spawner, clock):
+    _build(project)
+    _request(project, clock, operation="rebuild")
+    _break_wake_lock(project)
+
+    result = _run(project, spawner, clock, "manual_reconcile")
+
+    assert (result.outcome, result.reason_code) == ("succeeded", None)
+    assert result.launch is None and spawner.calls == []
+    status = read_status(project.layout)
+    assert status.state == "idle" and status.full_sync.last_result == "succeeded"
+    assert "cannot launch a worker" in (project.layout.logs_dir / "worker.log").read_text(encoding="utf-8")
+
+
+def test_a_busy_lock_defers_even_when_the_hand_over_cannot_launch(project, spawner, clock):
+    _build(project)
+    _break_wake_lock(project)
+
+    with WriterLock(project.layout.writer_lock):
+        result = _run(project, spawner, clock, "manual_reconcile")
+
+    assert (result.outcome, result.reason_code) == ("deferred", "lock_busy")
+    assert result.launch is None and spawner.calls == []
+    assert "cannot launch a worker" in (project.layout.logs_dir / "worker.log").read_text(encoding="utf-8")

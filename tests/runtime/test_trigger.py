@@ -106,3 +106,31 @@ def test_an_unreadable_pending_directory_is_reported_and_means_nothing_to_do(con
         project.layout.dirty_dir.chmod(0o700)
     assert len(lines) == 1 and "cannot inspect pending work" in lines[0]
     assert spawner.calls == []
+
+
+def test_a_launch_that_cannot_touch_the_wake_lock_is_logged_and_means_no_launch(config, project, spawner, clock):
+    _build_index(project)
+    project.layout.ensure_dirs()
+    _request(project.layout, clock)
+    project.layout.wake_lock.unlink(missing_ok=True)
+    project.layout.wake_lock.mkdir()
+    lines: list[str] = []
+
+    assert wake_if_due(config, project.layout, spawner, clock=clock, log=lines.append) is None
+    assert len(lines) == 1 and "cannot launch a worker" in lines[0]
+    assert spawner.calls == []
+
+
+def test_only_oserror_from_the_launch_is_absorbed(config, project, spawner, clock, monkeypatch):
+    from agent_context.runtime import trigger
+
+    _build_index(project)
+    project.layout.ensure_dirs()
+    _request(project.layout, clock)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("a bug, not an I/O problem")
+
+    monkeypatch.setattr(trigger, "try_launch", boom)
+    with pytest.raises(RuntimeError):
+        wake_if_due(config, project.layout, spawner, clock=clock)
