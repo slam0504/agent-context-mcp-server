@@ -99,8 +99,9 @@ def _work(
             layout, clock,
             f"the outcome could not be recorded (reason={result.reason_code} "
             f"status_write_failed={result.status_write_failed} disposition_failed={result.disposition_failed}), "
-            f"starting a wake cooldown of {config.local.wake.stale_seconds}s",
+            f"attempting a wake cooldown of {config.local.wake.stale_seconds}s",
         )
-        install_cooldown(
+        if install_cooldown(
             layout, config.local.wake, clock=clock, own_token_id=token_id, log=partial(log_event, layout, clock),
-        )
+        ):
+            log_event(layout, clock, f"wake cooldown of {config.local.wake.stale_seconds}s installed")

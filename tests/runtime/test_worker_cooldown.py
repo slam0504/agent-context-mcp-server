@@ -116,7 +116,8 @@ def test_consecutive_hooks_within_the_cooldown_do_not_spawn_and_the_cooldown_exp
 
     cooldown = read_token(project.layout)
     assert cooldown is not None and cooldown.cooldown is True and cooldown.token_id != original
-    assert "starting a wake cooldown of 60s" in _log(project)
+    log = _log(project)
+    assert "attempting a wake cooldown of 60s" in log and "wake cooldown of 60s installed" in log
     config = project.load()
     for _ in range(3):
         assert wake_if_pending(config, spawner=spawner, clock=clock) == "cooldown"
@@ -170,7 +171,8 @@ def test_a_cooldown_does_not_overwrite_a_valid_token_another_hook_installed_mean
 
     token = read_token(project.layout)
     assert token.token_id == others[0] and token.cooldown is False
-    assert "is still live" in _log(project)
+    log = _log(project)
+    assert "is still live" in log and "attempting a wake cooldown" in log and "installed" not in log
 
 
 def test_a_cooldown_changes_no_track(project, spawner, clock, monkeypatch):
@@ -194,7 +196,8 @@ def test_a_cooldown_that_cannot_be_written_is_only_logged(project, spawner, cloc
 
     assert _work(project, "no-such-token", spawner, clock) == 0
 
-    assert "cannot install a cooldown" in _log(project)
+    log = _log(project)
+    assert "attempting a wake cooldown" in log and "cannot install a cooldown" in log and "installed" not in log
     assert spawner.calls == [] and project.layout.wake_token.is_dir()
 
 

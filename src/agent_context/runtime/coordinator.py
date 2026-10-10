@@ -412,10 +412,10 @@ def _run_locked(
     except (StatusUnreadableError, OSError) as exc:
         log(f"cannot read the state directory, nothing was run: {exc!r}")
         return _Locked(_io_failure(str(exc)), recheck=False)
-    if status is None:
+    if isinstance(status, StatusCorruptError):
         # Read, but not parseable: repair it before anything else, so that the damage is gone
         # whatever the rest of this run does, and without charging either track.
-        log("status.json is corrupt, attempting to rebuild it from the initial state")
+        log(f"status.json is corrupt, attempting to rebuild it from the initial state: {status}")
         status = StatusFile.rebuilt(clock.now())
         try:
             write_status(layout, status)
@@ -442,16 +442,16 @@ def _run_locked(
     return _branch_c(config, layout, lease, request, run_id, recovery.unknown, status, db_state, summary, now, clock, log)
 
 
-def _load_status(layout: StateLayout) -> StatusFile | None:
-    """None means "read, but could not be parsed": the caller repairs it. A file that was never
+def _load_status(layout: StateLayout) -> StatusFile | StatusCorruptError:
+    """The error means "read, but could not be parsed": the caller repairs it. A file that was never
     written is the initial state. A read error (StatusUnreadableError) propagates: replacing a
     status we merely failed to read would erase every backoff."""
     try:
         status = read_status(layout)
     except StatusUnreadableError:
         raise
-    except StatusCorruptError:
-        return None
+    except StatusCorruptError as exc:
+        return exc
     return status if status is not None else StatusFile.initial()
 
 

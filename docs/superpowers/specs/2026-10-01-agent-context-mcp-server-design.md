@@ -692,11 +692,11 @@ track 歸屬：可解析的 request、損壞的 request、損壞的 marker、檔
 2. 釋放後重新列出 `dirty/`、`requests/pending/` 與遺留的 `processing/*`。
 3. 依 6.3 的到期判定：DB 不是 fatal，且有對應 track 已過退避期限（6.8）的 pending work，或 `status.json` 無法解析（6.7）時，依下方的 wake token 規則啟動 detached worker。最後的 status 寫入失敗或套用處置失敗（6.6）時，本次不做這項喚醒，等下一次外部觸發。
 
-任何在步驟 2 之前出現的 marker 或 request 會被這次檢查看到；在步驟 2 之後出現的，其 launcher 在寫完檔案後才做喚醒判斷，此時 writer 已釋放 lock，launcher 依下方的 wake token 規則自行啟動 worker，或發現已有未過期的 token，由該 worker 負責：該 worker 取得 lock 後會處理它，等待逾時時會重新列出 pending work（見下方「Worker」）。退避期限內的工作除外，留待期限過後的下一次觸發（6.8）。因此 pending work 不會在沒有任何程序負責的情況下留下。
+任何在步驟 2 之前出現的 marker 或 request 會被這次檢查看到；在步驟 2 之後出現的，其 launcher 在寫完檔案後才做喚醒判斷，此時 writer 已釋放 lock，launcher 依下方的 wake token 規則自行啟動 worker，或發現已有未過期的 token，由該 worker 負責：該 worker 取得 lock 後會處理它，等待逾時時會重新列出 pending work（見下方「Worker」）。退避期限內的工作除外，留待期限過後的下一次觸發（6.8）；喚醒冷卻（見下方）期間內也一樣，沒有 worker 在處理，pending work 刻意留到冷卻期滿後的下一次觸發。除這兩種有明確期限的等待之外，pending work 不會在沒有任何程序負責的情況下留下。
 
 **Wake token 避免重複啟動**
 
-`state/wake.token` 表示「已有 worker 負責處理 pending work」。為了避免舊 worker 刪到新 worker 的 token，token 具有所有權，所有建立、過期取代與刪除動作都必須在 guard lock 內完成：
+`state/wake.token` 表示「已有 worker 負責處理 pending work」；冷卻 token（見下方）例外，它表示沒有 worker 在處理，只是在冷卻期間內暫不啟動新的 worker。為了避免舊 worker 刪到新 worker 的 token，token 具有所有權，所有建立、過期取代與刪除動作都必須在 guard lock 內完成：
 
 - Token 內容：`token_id`（隨機值）、`owner_pid`、`created_at`；冷卻 token（見下方）另帶 `cooldown: true`，欄位不存在或為 false 就是一般的 worker token。
 - Token 寫入在 guard lock 內以「寫入暫存檔再 rename 成 `wake.token`」完成，確保讀者只會看到完整內容。若程序中途結束留下無法解析、欄位不完整，或 `created_at` 沒有 UTC offset 的 token，下一個 launcher 在 guard lock 內視其為失效並直接取代。
@@ -1264,7 +1264,7 @@ eval/
   - Plan 2b 最終審查後的補充：6.6 新增 `internal_error`（同步核心丟出未預期的例外）：該階段記一次 `failed` 並設定退避、認領的工作放回、status 回到 `idle`、錯誤堆疊寫入 log，指令以 `failed`（exit 1）結束；status 寫入發生任何錯誤（不只 I/O 錯誤）都依 `state_write_failed` 處理。
   - Plan 2b Part B 程式碼審查後的補充（codex-reviewer）：6.9 第 1 步由「建立 request」改為「確保有一筆 pending request 涵蓋這次需求」，已有涵蓋的 pending request 時不重複建立，`processing/` 內的 request 不算涵蓋，使 fatal DB 或持續部分失敗時連續的 SessionStart 不會讓 request 無限累積。
   - Plan 2b Part B 文件同步後的補充：6.7 規定寫入 `status.json` 的每個自由文字欄位，其中的 lone surrogate code point 在序列化時一律替換為 U+FFFD，其他 Unicode 原樣保留；原本只在 `internal_error` 的訊息上處理，現在涵蓋所有自由文字欄位。
-  - Plan 2b Part C 審查後的補充（codex-reviewer）：6.7 規定無法解析的 `status.json` 由下一次取得 writer lock 的執行在做任何其他事之前修復，不論有沒有工作；兩條 track 回到初始狀態且不算失敗，重建後的 `status_generation` 以 UTC Unix epoch 微秒數作為 seed 而不是從 1 重新開始；讀不到內容不是損壞，不得重建，也不會單獨喚醒 worker；無法解析且 DB 不是 fatal 時，沒有 pending work 也會啟動一個 worker 修復。6.4、6.6、6.8 新增喚醒冷卻：detached worker 的執行因狀態目錄 I/O 失敗、status 寫入失敗或處置套用失敗而無法持久記錄結果時，留下帶 `cooldown` 標記的 token，期間內 launcher 不啟動 worker，不改變任何 track。
+  - Plan 2b Part C 審查後的補充（codex-reviewer）：6.7 規定無法解析的 `status.json` 由下一次取得 writer lock 的執行在做任何其他事之前修復，不論有沒有工作；兩條 track 回到初始狀態且不算失敗，重建後的 `status_generation` 以 UTC Unix epoch 微秒數作為 seed 而不是從 1 重新開始；讀不到內容不是損壞，不得重建，也不會單獨喚醒 worker；無法解析且 DB 不是 fatal 時，沒有 pending work 也會啟動一個 worker 修復。6.4、6.6、6.8 新增喚醒冷卻：detached worker 的執行因狀態目錄 I/O 失敗、status 寫入失敗或處置套用失敗而無法持久記錄結果時，留下帶 `cooldown` 標記的 token，期間內 launcher 不啟動 worker，不改變任何 track；冷卻期間沒有 worker 在處理 pending work，6.4 因此把冷卻與退避並列為 pending work 可以有期限地等待的兩種情況。
 
 - v3.6（2026-10-08）：依真實資料量測結果修正（使用者決定）。
   - 3.7：ownership resolver 指紋的拓撲部分，從「整個 slug index」縮小為「該文件自己的 `claude_slug` 對應的 slug」。每列納入 canonical 目錄字串；pre-read slug 與 `parse()` 的 hint 共用同一個 adapter 方法，每個 adapter 都要明確實作（codex-reviewer msg 993）。v3.5 的做法在真實資料上，每次執行都要對約 20,000 個目錄執行 git（約 505 秒）；這只涉及被引用的 slug，正確性不變。

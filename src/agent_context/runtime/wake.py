@@ -4,9 +4,10 @@ per burst of pending work, and a worker only ever removes its own token.
 Every create / replace / delete of wake.token happens inside the guard lock (wake.lock),
 which is held for microseconds. A token may also be a cooldown (spec 6.4): written by a worker
 that could not record its outcome durably, it keeps launchers from spawning another worker
-until it ages out like any token, and nobody owns it, so no worker ever deletes it. A launcher gives up after guard_wait_ms and leaves the
-work pending, and its spawn-failure cleanup is bounded the same way; a worker cleaning up
-its own token must not give up (release_own_token).
+until it ages out like any token, and nobody owns it, so no worker ever deletes it.
+A launcher gives up after guard_wait_ms and leaves the work pending, and its spawn-failure
+cleanup is bounded the same way; a worker cleaning up its own token must not give up
+(release_own_token).
 """
 from __future__ import annotations
 

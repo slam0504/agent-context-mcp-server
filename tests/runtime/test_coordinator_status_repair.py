@@ -65,6 +65,7 @@ def test_a_corrupt_status_is_repaired_even_when_there_is_nothing_to_do(project, 
     assert read_status(project.layout) == StatusFile.rebuilt(clock.now())
     log = _log(project)
     assert "attempting to rebuild" in log
+    assert "cannot parse" in log and "JSONDecodeError" in log
     assert "was rebuilt from the initial state; its previous backoff information could not be kept" in log
 
 
