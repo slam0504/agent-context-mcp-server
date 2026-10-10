@@ -187,16 +187,18 @@ def _run_sync_command(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    from agent_context.config.loader import ConfigError
-    from agent_context.pipeline import DuplicateSourceRootIdError
-    from agent_context.ownership.identity import RepoIdentityCollisionError
-
     arguments = list(sys.argv[1:] if argv is None else argv)
+    # Before the heavy imports below: a module that fails to import must not kill the worker
+    # before worker_main can release its wake token.
     if arguments[:1] == ["worker"]:
         from agent_context.runtime.worker import worker_main
 
         worker_args = _build_worker_parser().parse_args(arguments[1:])
         return worker_main(worker_args.config_dir, worker_args.local_config, worker_args.token_id, worker_args.state_dir)
+
+    from agent_context.config.loader import ConfigError
+    from agent_context.pipeline import DuplicateSourceRootIdError
+    from agent_context.ownership.identity import RepoIdentityCollisionError
 
     parser = build_parser()
     args = parser.parse_args(arguments)

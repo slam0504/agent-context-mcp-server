@@ -1,5 +1,6 @@
 """spawn_detached's command line and worker_main's guarantees: it always returns 0, writes only
 to the log, and releases its token on every path."""
+import json
 import os
 import subprocess
 import sys
@@ -242,3 +243,65 @@ def test_the_worker_command_is_not_advertised_in_the_help():
     text = build_parser().format_help()
     assert "worker" not in text
     assert "reconcile" in text
+
+
+# --- the worker dispatch happens before the heavy imports (final review M4) -------------------------
+
+_HEAVY = ("agent_context.pipeline", "agent_context.ownership.identity", "agent_context.config.loader")
+
+_DISPATCH_PROBE = """
+import json, sys
+
+heavy = json.loads(sys.argv[1])
+import agent_context.cli as cli
+import agent_context.runtime.worker as worker
+
+seen = {}
+
+def fake_worker_main(*args, **kwargs):
+    seen["loaded"] = sorted(name for name in heavy if name in sys.modules)
+    return 0
+
+worker.worker_main = fake_worker_main
+code = cli.main(["worker", "--token-id", "t", "--state-dir", sys.argv[2]])
+print(json.dumps({"code": code, **seen}))
+"""
+
+_BROKEN_IMPORT_PROBE = """
+import sys
+
+for name in ("agent_context.pipeline", "agent_context.ownership.identity"):
+    sys.modules[name] = None  # importing it now raises ImportError
+
+import agent_context.cli as cli
+
+sys.exit(cli.main([
+    "worker", "--token-id", sys.argv[1], "--state-dir", sys.argv[2],
+    "--config-dir", sys.argv[3], "--local-config", sys.argv[4],
+]))
+"""
+
+
+def test_the_worker_command_reaches_worker_main_before_any_heavy_module_is_imported(project, child_env):
+    completed = subprocess.run(
+        [sys.executable, "-c", _DISPATCH_PROBE, json.dumps(_HEAVY), str(project.state_dir)],
+        env=child_env, capture_output=True, text=True, check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert report == {"code": 0, "loaded": []}
+
+
+def test_an_import_failure_in_a_heavy_module_cannot_stop_the_worker_from_releasing_its_token(project, spawner, clock, child_env):
+    token_id = _start(project, spawner, clock)
+    assert read_token(project.layout) is not None
+
+    completed = subprocess.run(
+        [sys.executable, "-c", _BROKEN_IMPORT_PROBE, token_id, str(project.state_dir), str(project.config_dir), str(project.local_config)],
+        env=child_env, capture_output=True, text=True, check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert read_token(project.layout) is None
+    assert "worker failed" in _log(project)
