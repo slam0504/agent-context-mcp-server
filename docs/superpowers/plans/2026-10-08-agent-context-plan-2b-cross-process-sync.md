@@ -62,6 +62,7 @@
 - completed：該路徑對應到的每個 identity 都是 `processed` 或已確認 `not_a_document`；或路徑可證明不屬於任何來源（零 identity，且不位於任何 discovery 失敗的 scan root 之下、也不位於 `PlannedRun.blocked_repo_paths` 的任何路徑之下）。
 - unresolved：任一對應 identity 被 blocked（`planned_error`、`root_path is None`、不在 plan）或所屬 source 無法列舉；或零 identity 但路徑位於 discovery 失敗的 scan root、或 `blocked_repo_paths` 中某個路徑之下。unresolved 讓 incremental 結果為 `partial`。
 - `blocked_repo_paths`（r2 審查第 1 項）：`RepoRecord` 在 `ambiguous`／`git_error` 時 `main_checkout` 為 `None`，`plan_run` 也沒有保留 `RepoEvidence`，核心無法判斷路徑是否位於壞 repo 之下。`plan_run` 新增 `PlannedRun.blocked_repo_paths: tuple[Path, ...]`：ambiguous repo 的每個 observed checkout toplevel、git_error repo 的 observed repo path，皆為 canonical 路徑、排序去重。同一個 scan root 內與壞 repo 無關的路徑不受影響，不得把整個 scan root 判成 unresolved。
+- 判定所用的分類（每個路徑的 identity 集合與解析結果、無法證明路徑不屬於任何來源的根）在核心執行當下取得一次；核心結束後只使用這份紀錄，不再對路徑重新解析或重新認領，所以核心執行期間 symlink root 被改指，不會讓判定和核心實際處理的檔案不一致（Part B 程式碼審查的裁決，commit e278afb）。
 - `claims` 只作診斷。Plan 2a 的 `index_identities*` 保留不刪，Plan 2b 不使用。
 
 **C3 heartbeat。** `HEARTBEAT_INTERVAL_SECONDS = 5`、`HEARTBEAT_STALE_SECONDS = 60`，常數不開放設定。coordinator 在寫入 `running` 後啟動 heartbeat 執行緒（daemon 只作程序退出的保險），涵蓋 full-sync 與 marker 兩段 `plan_run`；status 寫入以程序內 `threading.Lock` 序列化；正常結束必須 set stop event → join → 再寫 idle。
@@ -1842,6 +1843,8 @@ FAILED tests/runtime/test_runtime_import_layering.py::test_module_does_not_load_
 
 - [ ] **Step 5：實作 `status.py`**
 
+> **此清單是 Part A 合併時的形態，Part B 之後不要照抄序列化的部分。** Part B 在 Task 6 Step 3 的 patch 對 `status.py` 再補兩件事：`StatusUnreadableError`／`read_status_lenient`，以及寫入前的 `_clean`（新增 `import re` 與 `_SURROGATES`；`run_id`、`operation`，以及兩條 track 的 `last_reason_code`、`last_message`、`failed_sources` 每個項目，在 `_track_to_dict`／`_status_to_dict` 內先把 lone surrogate 換成 U+FFFD，commit 5550ec9；spec 6.7）。下面的 `_track_to_dict`／`_status_to_dict` 直接序列化這些欄位，沒有 `_clean`：一個單獨的 surrogate 會使 `atomic_write_json` 的 UTF-8 編碼失敗，final status 寫不進去，status 停在 `running`。最終形態見 Task 6 Step 3 的 `status.py` patch。
+
 `src/agent_context/runtime/status.py`：
 
 ```python
@@ -3041,6 +3044,8 @@ ERROR tests/runtime/test_pending_multiprocess.py
 
 - [ ] **Step 3：實作 `pending.py`**
 
+> Part B 之後 `_parse_request` 不再呼叫 `yaml.safe_load`，改用 `yaml.load(raw, Loader=_YAML_LOADER)`：有 libyaml 時是 C loader，否則退回純 Python 的 `SafeLoader`（3df11e5、8dff4ca；Task 6 Step 3 的 `pending.py` patch）。
+
 `src/agent_context/runtime/pending.py`：
 
 ```python
@@ -4071,6 +4076,8 @@ ERROR tests/runtime/test_observe.py
 
 - [ ] **Step 3：實作 `observe.py`**
 
+> Part B 之後，`due_tracks` 內「`running` 且 heartbeat 未逾時」的判斷抽成公開的 `writer_is_running(status, now)`，`trigger.wake_if_due` 用它在 pending census 之前就回答「不用喚醒」（3df11e5；Task 6 Step 3 的 `observe.py` patch）。行為不變。
+
 `src/agent_context/runtime/observe.py`：
 
 ```python
@@ -4777,7 +4784,7 @@ git commit -m "Add wake token and guard lock" -m "try_launch elects at most one 
 
 ### 展開說明（相對骨架補上的實作細節與偏離）
 
-本節以下的 Task 5–9 已展開成逐步的 TDD 計畫，並在隔離的 git worktree（detached 於 `dd245a0`，即 PR #7 合併後的 main）依步驟順序重放過：每個 Task 先套用測試、確認失敗（輸出見各 Task 的 Step 2），再套用實作、確認轉綠，最後在 Python 3.14（repo 的 `.venv`）與 3.13（`~/.cache/agent-context-py313-venv`）各跑過全套 `pytest -q -W error`。計畫中的程式碼區塊與重放用的檔案逐字相同（從本文件抽出區塊重建 worktree，再與開發時的 worktree 以 `diff -r` 比對）。Task 9 沒有新的實作，只有整合測試，所以它的 Step 2 預期直接通過，並以變異檢查取代「先紅」。
+本節以下的 Task 5–9 已展開成逐步的 TDD 計畫，並在隔離的 git worktree（detached 於 `dd245a0`，即 PR #7 合併後的 main）依步驟順序重放過：每個 Task 先套用測試、確認失敗（輸出見各 Task 的 Step 2），再套用實作、確認轉綠，最後在 Python 3.14（repo 的 `.venv`）與 3.13（`~/.cache/agent-context-py313-venv`）各跑過全套 `pytest -q -W error`。計畫中的程式碼區塊與重放用的檔案逐字相同（從本文件抽出區塊重建 worktree，再與開發時的 worktree 以 `diff -r` 比對）。Part B 之後又經過 codex-reviewer 的程式碼審查，修了數處（見下方「Part B 程式碼審查後的修正與文件同步」表）；這些修正已併回各 Task 的區塊，所以現在從本文件抽出所有區塊、以 `dd245a0` 為底重放，得到的 `src/` 與 `tests/` 和 commit `b9c3be3` 逐位元組相同（下方各 Task 的測試數與步驟輸出已依此重新執行）。Task 9 沒有新的實作，只有整合測試，所以它的 Step 2 預期直接通過，並以變異檢查取代「先紅」。
 
 **閱讀方式**
 - 新檔案以完整內容給出（「建立 `path`：」）；既有檔案以 unified diff 給出，底稿是「前一個 Task 結束時的檔案」。套用方式：把區塊存成 `change.patch`，在 repo 根目錄執行 `git apply change.patch`（patch 沒有 `index` 行，`git apply` 不需要）。
@@ -4789,18 +4796,18 @@ git commit -m "Add wake token and guard lock" -m "try_launch elects at most one 
 
 | Task | 新增測試 | 其中 | 全套（Part A 結束時為 1131 個） |
 |---|---|---|---|
-| 5 | 27 | `test_sync_marker_paths` 11、`test_sync_skip_unknown_sources` 13、`test_pipeline` +3 | 1158 |
-| 6 | 187 | `test_status_read` 9、`test_worklog` 10、`test_wake_logging` 4、`test_trigger` 8、`test_coordinator_matrix` 52、`test_coordinator` 31、`test_coordinator_damaged` 14、`test_coordinator_state_failures` 7、`test_coordinator_unavailable` 27、`test_coordinator_sources` 16、`test_coordinator_discovery` 4、`test_heartbeat` 3、分層 +2 | 1345 |
-| 7 | 16 | `test_worker` 14、`test_worker_detached` 2 | 1361 |
-| 8 | 107 | `test_launch` 78、`test_launch_import_weight` 1、`test_cli_runtime` 24、`test_cli_sync` +2 | 1468 |
-| 9 | 35 | `test_concurrency` 13、`test_crash_matrix` 10、fault oracle +12 | 1503 |
+| 5 | 28 | `test_sync_marker_paths` 12、`test_sync_skip_unknown_sources` 13、`test_pipeline` +3 | 1159 |
+| 6 | 233 | `test_status_read` 9、`test_worklog` 10、`test_wake_logging` 4、`test_trigger` 13、`test_coordinator_matrix` 52、`test_coordinator` 34、`test_coordinator_damaged` 14、`test_coordinator_state_failures` 7、`test_coordinator_unavailable` 27、`test_coordinator_sources` 16、`test_coordinator_discovery` 4、`test_coordinator_internal_error` 13、`test_heartbeat` 3、分層 +2、Part A 測試檔：`test_status` +3、`test_pending` +22 | 1392 |
+| 7 | 18 | `test_worker` 16、`test_worker_detached` 2 | 1410 |
+| 8 | 117 | `test_launch` 87、`test_launch_import_weight` 1、`test_cli_runtime` 25、`test_cli_sync` +4 | 1527 |
+| 9 | 35 | `test_concurrency` 13、`test_crash_matrix` 10、fault oracle +12 | 1562 |
 
 另以變異檢查確認關鍵斷言有效：對 51 處核心邏輯各植入一個錯誤（例如 heartbeat 停止時不 join、fatal DB 在退避期內仍記帳、手動 `reconcile` 可認領 `rebuild` request、outcome 表漏掉一列、source 範圍的執行把損壞 marker 併入工作、status 讀不到時改用初始狀態、marker 判定忽略 `blocked_repo_paths`、`full_scope` 取自認領能力、錯誤情況下仍做釋放後喚醒、launcher 讓 `ValueError` 逃出、略過 `recover_orphans`、worker 不釋放 token、detached 不開新 session、先套用處置再寫 final status、incremental 成功清除 `full_sync`、逾時 worker 不重新檢查、marker 一律視為完成、`--ignore-backoff` 只作用於 `full_sync`、先復原遺留檔案再讀 status、不略過過期的 source id（核心預設行為被用在 request 上）、略過過期 id 後仍把 request 放回、手動 `--source` 略過 id 卻不回報、略過 `--source` 的 id 驗證、discovery 不完整時仍略過 id、rebuild 不回報過期 id、不完整的 reconcile 也回報過期 id、完整範圍的 run 不傳 `requested_sources`、手動完整 reconcile 也套用 `--source` 的錯誤改寫、手動 full sync 遇到 fatal DB 回 `deferred`、fatal 時把損壞 marker 當成 `not_needed`、把 `state_io_failed` 標成 `state_write_failed`），全部被測試抓到。過程中有一處發現測試太弱並修正：heartbeat 競爭測試最初讓 heartbeat 卡在 mutex 之內，但此時光靠 mutex 就能擋住晚到的覆寫，拿掉 `join` 也不會失敗；改成讓 heartbeat 停在**取 mutex 之前**才能區分兩者。
 
 **相對骨架補上的細節（不改變任何契約）**
 - `runtime/worklog.py`（新）：capped log（`LOG_MAX_BYTES`、`open_capped_log`、`log_event`）。骨架把 `LOG_MAX_BYTES`／`open_capped_log` 放在 Task 7 的 `worker.py`，但 Task 6 的 coordinator 與 Task 8 的 launcher 都要寫 log（結轉項目 4），所以提前到 Task 6 並獨立成模組；`log_event` 吞掉所有例外（寫 log 不能成為 hook 或 worker 失敗的原因）。
-- `runtime/trigger.py`（新）：`wake_if_due`（launcher、釋放後重新檢查、`UserPromptSubmit`、逾時交接共用的「有沒有到期工作 → 做 wake election」）與 `ensure_full_sync_request`（`missing`／`older` 該有的 request，並以 `pending_request_covers` 去重）。coordinator 與 launcher 共用同一份，且不 import `store.sync`。
-- `status.py`：新增 `StatusUnreadableError`（`StatusCorruptError` 的子類，`read_status` 遇到 `OSError` 時拋出）與 `read_status_lenient`（結轉項目 2、5）。`wake.py`：`try_launch` 新增選用的 `log` 參數（結轉項目 4）。`pending.py`：新增 `pending_request_covers`。三者都只是加法，Part A 的測試與行為不變。
+- `runtime/trigger.py`（新）：`wake_if_due`（launcher、釋放後重新檢查、`UserPromptSubmit`、逾時交接共用的「有沒有到期工作 → 做 wake election」；fatal DB 或 fresh running 時在 pending census 之前就回 `None`，啟動失敗的 `OSError` 記 log 後回 `None`）與 `ensure_full_sync_request`（`missing`／`older` 該有的 request，並以 `pending_request_covers` 去重）。coordinator 與 launcher 共用同一份，且不 import `store.sync`。
+- `status.py`：新增 `StatusUnreadableError`（`StatusCorruptError` 的子類，`read_status` 遇到 `OSError` 時拋出）與 `read_status_lenient`（結轉項目 2、5）；寫入前的 `_clean` 把自由文字欄位中的 lone surrogate 換成 U+FFFD（spec 6.7，commit 5550ec9）。`wake.py`：`try_launch` 新增選用的 `log` 參數（結轉項目 4）。`pending.py`：新增 `pending_request_covers`，請求檔解析優先用 libyaml 的 C loader（3df11e5、8dff4ca）。`observe.py`：新增 `writer_is_running`（3df11e5）。除 `_clean` 與 libyaml 之外都只是加法，Part A 的測試與行為不變。`_clean` 只影響原本會寫入失敗的輸入（無法編碼的字元）。libyaml 存在時請求檔採 C loader 的語意：它接受冒號後的 raw tab 這類純 Python loader 會拒絕的輸入；寫入端產生的請求（`yaml.safe_dump`）兩者讀出相同，只有手動編輯或損壞的檔案可能在一個環境算損壞、在另一個環境有效，這個取捨寫在 `pending.py` 的註解，並由測試固定。
 - `CoordinatorResult` 多一個 `message: str | None = None`：fatal DB 的人工處理指示（含檔案路徑與「確認後移除、再 rebuild」）要能傳到 CLI 的 JSON。`RunRequest` 在建構時驗證（`ignore_backoff` 只能用於手動 `reconcile`／`rebuild`、`sources` 只能用於手動 `reconcile` 且不得為空、`token_id` 只屬於 worker、`wait_seconds` 有限且非負）。
 - `Eligibility`、`ClaimArgs`、`Stage`、`combine`、`eligibility`、`to_track_outcome` 都是 `coordinator.py` 的公開純函式／資料型別，C21 的認領矩陣與 C16 的 outcome 表各自可以逐列單元測試。`Eligibility.incremental` 已經把「沒有可用 index 時 marker 階段只能接在 full sync 之後」算進去。
 - status 的 `operation` 欄位（spec 只說有這個欄位）：寫入 `reconcile`／`rebuild`／`index` 或以 `+` 串接（例如 `reconcile+index`）；fatal DB 記帳時為 `unavailable`。`idle` 狀態的 `heartbeat_at` 為 `null`。heartbeat 只改 `heartbeat_at`，重寫的是 `running` 當下的快照（track 狀態到 final status 才一起落盤）。
@@ -4837,6 +4844,22 @@ git commit -m "Add wake token and guard lock" -m "try_launch elects at most one 
 | P1 | 資料遺失：「不在規劃中」被當成「已消失」，scan root 暫時讀不到時 request 會被刪掉 | `reconcile_locked` 只在 discovery 與 ownership 完整（`not _run_incomplete(run)`，與 `can_remove_vanished`／`clean` 同一判斷，spec 3.3）時略過不存在的 id；否則不略過：id 列入 `failed_sources`、已知的 id 照常處理、outcome `partial`、request 放回、`full_sync` 依 C6／C7 記一次失敗。C23、spec 6.3 同步 | `test_sync_skip_unknown_sources.py`：`..._not_dropped_while_discovery_is_incomplete`、`..._mixed_request_runs_its_known_part_but_stays_unresolved_...`、`..._really_left_a_complete_discovery_is_skipped`、`test_the_default_still_fails_with_config_error_even_when_discovery_is_incomplete`；`test_coordinator_discovery.py`（真的 git repo 與暫時改名的 scan root）：(a) 單一 id、(b) 混合、(c) 完整 discovery 下真的刪除的 repo、手動 `--source` 對隱藏的 repo 被拒絕 |
 | P2 | DB `missing`／`older` 走 `rebuild_locked`，過期的 id 沒有被回報也沒有 log | `rebuild_locked(requested_sources=)` 與 `reconcile_locked(requested_sources=)`（預設不變）：成功的乾淨 run 之後回報不在規劃中的 id；coordinator 從 `claimed.requests` 蒐集 id 傳入（`merged.sources` 在 scope all 時已清空），沿用同一行 log；手動 `--source` 的錯誤改寫只套用在 `--source` 的指令，手動完整 `reconcile` 順便處理別人的過期 request 不算錯誤 | `test_sync_skip_unknown_sources.py`：首次建置、升級 rebuild、預設與失敗時不回報、乾淨 vs 不完整的完整 reconcile；`test_coordinator_sources.py`：`..._consumed_by_the_first_build`／`..._upgrade_rebuild`（現在斷言 `skipped_sources` 與 log）、`test_a_full_scope_reconcile_that_satisfies_a_stale_request_reports_and_logs_the_ids`、`test_a_manual_full_reconcile_that_satisfies_someone_elses_stale_request_is_not_an_error` |
 
+**Part B 程式碼審查（codex-reviewer）後的修正與文件同步**
+
+這一輪的修正都已併回上面各 Task 的區塊（測試與實作），不另開 Task；以下各列是「改了什麼」，commit 是程式碼最終形態的來源。
+
+| # | 裁決或 commit | 計畫的改動 | 新增或改寫的測試 |
+|---|---|---|---|
+| 1 | `3658ad9`：釋放後的喚醒失敗不得讓已完成的 run 丟出例外 | Task 6 `trigger.py`：`wake_if_due` 吸收 `try_launch` 的 `OSError`（wake.lock 或 token 不可用），記 log、回 `None`；`run_writer` 以真實 outcome 回傳，`launch` 為 `None` | `test_trigger.py` 2 個；`test_coordinator.py`：`test_a_committed_run_reports_its_outcome_when_the_recheck_cannot_launch`、`test_a_busy_lock_defers_even_when_the_hand_over_cannot_launch` |
+| 2 | `d5bca3f`：核心丟出例外不得讓 status 停在 `running`（C16 R5，spec 6.6 `internal_error`） | Task 6 `coordinator.py`：兩個核心呼叫各自 `try`，例外記成 `failed`／`internal_error`（`_internal_error`），記帳、放回工作、final idle 照常寫入；`write_status` 的 `except` 攔 `Exception`；原本「例外原樣往外拋、狀態留給下一個 writer 復原」的說明與測試改寫 | 新增 `test_coordinator_internal_error.py`；`test_coordinator.py` 改寫 `test_an_unexpected_exception_in_the_core_is_a_charged_failure_and_the_next_writer_recovers`；`test_cli_runtime.py` +1 |
+| 3 | `3df11e5`：fatal DB 與 fresh running 時不做 pending census；請求檔用 libyaml | `observe.writer_is_running`；`wake_if_due` 先判這兩個答案；`pending.py` 以 `CSafeLoader`（有的話）解析請求檔；寫入端產生的請求兩種 loader 讀出相同，語意差異見列 8 | `test_trigger.py` +3；`test_pending.py` +3 |
+| 4 | `df966b5`：worker 派送在重型 import 之前 | Task 7 `cli.py` patch：`main()` 先處理 `worker`，之後才 import `config.loader`、`pipeline`、`ownership.identity` | `test_worker.py` +2 |
+| 5 | `e278afb`：marker 判定只用核心當下的分類（C2） | Task 5 `sync.py`：核心之後不再呼叫 `_claim_raw_paths`／`_resolve_target_path`；`_claim_resolved_path`、`_merge_claims`、`_MarkerClassification` | `test_sync_marker_paths.py` +1、`test_coordinator.py` +1（symlink root 在列舉期間被改指） |
+| 6 | `5550ec9`：status.json 的自由文字把 lone surrogate 換成 U+FFFD（spec 6.7） | Task 6 `status.py` patch：`_clean` 套在每個自由文字欄位；一般 Unicode 原樣保留 | `test_status.py` +3；`test_coordinator_internal_error.py` 內 2 個 |
+| 7 | `d57c34d`：`launch_session_start` 不無條件建立 request（spec 6.9 第 1 步） | Task 8 `launch.py`：以 `pending_request_covers` 檢查（已於 `b9c3be3` 併入計畫與 spec Step 21a） | `test_launch.py`、`test_concurrency.py` |
+| 8 | `8dff4ca`：記錄並固定 libyaml 的請求解析語意 | `pending.py` 註解：C loader 接受冒號後的 raw tab 等純 Python loader 會拒絕的輸入，所以手動編輯或損壞的請求檔在不同環境可能一個算損壞、一個有效；不改行為 | `test_pending.py` +1 |
+| 9 | 文件同步（本次，codex-reviewer 的 P2 文件一致性裁決） | 上列 1–8 中仍留在計畫裡的舊版片段、測試與敘述全部換成最終形態：Task 1 Step 5／Task 2 Step 3／Task 3 Step 3 加註、Task 5 的 `sync.py` patch 與設計要點、Task 6 的 `status.py`／`pending.py`／`observe.py` patch、`trigger.py`、`coordinator.py`、各測試檔、Task 6 的 spec patch（補 `internal_error` 與 lone surrogate）、Task 7 的 `cli.py` patch、`test_cli_runtime.py`；各 Task 的測試數與步驟輸出依重放結果更新 | 以本文件抽出的區塊在 `dd245a0` 上重放，`src/` 與 `tests/` 與 `b9c3be3` 逐位元組相同；每個 Task 的 Step 2／4／5 在 Python 3.14 與 3.13 重跑 |
+
 **結轉項目（Part A 審查紀錄的 Carry to Part B）的處理**
 
 | # | 項目 | 處理 | 位置 |
@@ -4865,7 +4888,7 @@ git commit -m "Add wake token and guard lock" -m "try_launch elects at most one 
 - Modify: `tests/test_pipeline.py`（加 3 個 `blocked_repo_paths` 測試）、`tests/test_cli_sync.py`（Plan 2a 的 CLI 直接印出 `asdict(RunResult)`，新欄位 `skipped_sources` 讓欄位集合多一個）
 
 **Interfaces:**
-- Consumes: Plan 2a 的 `_resolve_target_path`、`_claim_raw_paths`、`_index_claim_locked` 內部分類（`processed`、`not_a_document`、blocked／unlistable）、`PlannedRun.scan_root_errors`、`PlannedRun.scan_root_paths`。
+- Consumes: Plan 2a 的 `_resolve_target_path`、`_claim_raw_paths`（本 Task 把「單一路徑對應到哪些 identity」拆成 `_claim_resolved_path`，`_claim_raw_paths` 的行為不變）、`_index_claim_locked` 內部分類（`processed`、`not_a_document`、blocked／unlistable）、`PlannedRun.scan_root_errors`、`PlannedRun.scan_root_paths`。
 - Produces:
   - `discovery.blocked_repo_paths(evidence: Iterable[RepoEvidence], records: Iterable[RepoRecord]) -> tuple[Path, ...]`
   - `PlannedRun.blocked_repo_paths: tuple[Path, ...]`（C2：ambiguous repo 的每個 observed checkout toplevel、git_error repo 的 observed repo path；canonical、排序去重）。`inventory` 與既有 `canonical_dump()` 輸出不變。
@@ -4878,8 +4901,8 @@ git commit -m "Add wake token and guard lock" -m "try_launch elects at most one 
 **設計要點：**
 - `RepoRecord` 在 `ambiguous`／`git_error` 時沒有可用的路徑，`plan_run` 也沒有保留 evidence，所以 `blocked_repo_paths` 由同一份 evidence 與 `classify_repo_evidence` 的結果推導（不重做分類）：ambiguous 取每個 observed checkout 的 toplevel，git_error 取 `common_dir`（就是被 git 拒絕的目錄本身）。同一個 scan root 內與壞 repo 無關的路徑不受影響。
 - `_index_claim_locked` 原本只回 `RunResult`。拆成 `_run_index_claim(...) -> _IndexRun`（`RunResult` 加上只有在跑到處理階段才有的 `run`、`processed`、`not_a_document`），`_index_claim_locked` 變成取 `.result` 的薄包裝，`index_paths_locked`／`index_identities_locked` 的行為不變（既有測試全綠為證）。
-- 每個 marker 路徑的判定用同一份分類：對該路徑單獨呼叫 `_claim_raw_paths(run, [path], cwd)` 取得它的 identity 集合。有 identity：全部落在 `processed ∪ not_a_document` 才 completed。沒有 identity：位於「discovery 失敗的 scan root」（`run.scan_root_errors`；路徑取 `run.scan_root_paths`，canonical 失敗的才由設定重新正規化）或 `run.blocked_repo_paths` 之下才 unresolved，其餘 completed（路徑可證明不屬於任何來源）。
-- marker 路徑已是 canonical 絕對路徑，`cwd` 對 `_claim_raw_paths` 沒有意義，傳 `Path("/")`。
+- 每個 marker 路徑的判定只用核心執行當下的那份分類（C2；codex-reviewer 程式碼審查的裁決，commit e278afb）：`index_marker_paths_locked` 交給 `_run_index_claim` 的認領函式，在核心拿到 `PlannedRun` 的當下，對每個路徑各解析一次（`_resolve_target_path`）、以 `_claim_resolved_path` 取得它的 identity 集合，並同時記下解析結果與「無法證明路徑不屬於任何來源」的根（discovery 失敗的 scan root、`run.blocked_repo_paths`），收成 `_MarkerClassification`。核心結束後的判定只使用這份紀錄，**不再**對路徑重新解析或重新認領，所以核心執行期間 symlink root 被改指，也不會讓判定和核心實際處理的檔案不一致。有 identity：全部落在 `processed ∪ not_a_document` 才 completed。沒有 identity：位於「discovery 失敗的 scan root」（`run.scan_root_errors`；路徑取 `run.scan_root_paths`，canonical 失敗的才由設定重新正規化）或 `run.blocked_repo_paths` 之下才 unresolved，其餘 completed（路徑可證明不屬於任何來源）；「位於其下」用的是上面記下的解析結果。
+- marker 路徑已是 canonical 絕對路徑，`cwd` 對 `_resolve_target_path` 沒有意義，傳 `Path("/")`。
 - **「不在規劃中」不等於「已經消失」**：scan root 暫時讀不到時，一個 discovered repo 的 id 也會不在規劃中。只有 discovery 與 ownership 都完整才能略過並刪除；否則 request 必須保留（否則是資料遺失：scan root 恢復後沒有 request 了）。測試用真的 git repo 與真的暫時改名的 scan root 驗證。
 - `skip_unknown_sources` 是 coordinator 處理「存了很久的 source 範圍 request」用的（C23）：request 比它的 source 活得久時，過期的 id 不能讓整筆 request 被永遠放回重試。它是 Plan 2a 核心上的選用關鍵字與只增不改的結果欄位，不是新的核心路徑，所以不多一次 `plan_run`。
 
@@ -4892,6 +4915,7 @@ git commit -m "Add wake token and guard lock" -m "try_launch elects at most one 
 - 兩個重疊 root 一成一敗 → `test_two_overlapping_roots_one_of_which_cannot_be_listed_leave_the_marker_unresolved`。
 - root／scan root 之外 → `test_a_path_outside_every_root_is_completed_with_no_identity`。
 - 交易失敗 → `test_a_failed_transaction_completes_nothing`；另有 DB 不存在、空輸入、相對路徑三個邊界測試。
+- 核心執行期間 symlink root 被改指 → `test_a_symlinked_root_re_pointed_during_enumeration_leaves_the_original_identity_unresolved`（判定沿用核心當下的分類；coordinator 層的對照見 Task 6 的 `test_a_marker_survives_a_symlinked_root_that_moves_during_enumeration`）。
 - 略過過期 source（C23）→ `tests/store/test_sync_skip_unknown_sources.py`：預設仍 `config_error`（Plan 2a 語意不變，discovery 不完整時也是）、已知的照常處理且 `skipped_sources` 排序去重、全部未知時不寫入也不動 generation、全部已知時 `skipped_sources` 為空、完整範圍不受影響；真實 discovered repo：`test_an_unknown_id_is_not_dropped_while_discovery_is_incomplete`、`test_a_mixed_request_runs_its_known_part_but_stays_unresolved_while_discovery_is_incomplete`、`test_a_repo_that_really_left_a_complete_discovery_is_skipped`；`requested_sources`：首次建置、升級 rebuild、預設與失敗時不回報、乾淨的完整 reconcile 回報而不完整的不回報。
 
 - [ ] **Step 1：寫測試**
@@ -5167,6 +5191,42 @@ def test_a_relative_path_is_refused(tmp_path):
     with WriterLock(config.local.state_dir / "writer.lock") as lease:
         with pytest.raises(ValueError, match="absolute"):
             sync.index_marker_paths_locked(config, lease, [Path("approved/a.md")])
+
+
+def _repoint(link: Path, target: Path) -> None:
+    link.unlink()
+    link.symlink_to(target, target_is_directory=True)
+
+
+def test_a_symlinked_root_re_pointed_during_enumeration_leaves_the_original_identity_unresolved(tmp_path, monkeypatch):
+    """The verdict must come from the classification the core ran with: re-classifying after
+    the core would see the root at its new place, find the marker under no source and call it
+    a settled non-document."""
+    first, second = tmp_path / "first", tmp_path / "second"
+    _write(first / "docs" / "a.md")
+    _write(second / "docs" / "other.md")
+    link = tmp_path / "link"
+    link.symlink_to(first, target_is_directory=True)  # an ancestor of the root: the adapter refuses a symlinked root itself
+    config = _config(tmp_path, roots=[SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=link / "docs", canonical=True, required=True)])
+    assert sync.rebuild(config).outcome == "succeeded"
+    before = _dump(config)
+    path = _canonical(first / "docs" / "a.md")
+    real_enumerate = sync.enumerate_source
+
+    def repoint_then_fail(plan):
+        _repoint(link, second)
+        return replace(real_enumerate(plan), files=(), error="simulated enumeration failure")
+
+    monkeypatch.setattr(sync, "enumerate_source", repoint_then_fail)
+
+    result = _run(config, [path])
+
+    assert result.result.outcome == "partial"
+    assert result.result.failed_sources == ("approved-memory",)
+    assert result.claims[path] == frozenset({("approved-memory", "a.md")})
+    assert result.unresolved_paths == frozenset({path})
+    assert result.completed_paths == frozenset()
+    assert _dump(config) == before
 ```
 
 在 `tests/test_pipeline.py` 加入三個測試：
@@ -5533,6 +5593,7 @@ FAILED tests/store/test_sync_marker_paths.py::test_a_failed_transaction_complete
 FAILED tests/store/test_sync_marker_paths.py::test_without_an_index_nothing_is_completed
 FAILED tests/store/test_sync_marker_paths.py::test_an_empty_input_succeeds_with_nothing_to_report
 FAILED tests/store/test_sync_marker_paths.py::test_a_relative_path_is_refused
+FAILED tests/store/test_sync_marker_paths.py::test_a_symlinked_root_re_pointed_during_enumeration_leaves_the_original_identity_unresolved
 FAILED tests/store/test_sync_skip_unknown_sources.py::test_the_default_still_fails_with_config_error_for_an_unknown_source
 FAILED tests/store/test_sync_skip_unknown_sources.py::test_unknown_sources_are_skipped_and_reported_while_the_known_ones_run
 FAILED tests/store/test_sync_skip_unknown_sources.py::test_when_no_requested_source_is_known_nothing_is_reconciled_and_the_generation_does_not_move
@@ -5544,12 +5605,12 @@ FAILED tests/store/test_sync_skip_unknown_sources.py::test_a_mixed_request_runs_
 FAILED tests/test_pipeline.py::test_plan_run_blocked_repo_paths_is_empty_for_healthy_repos
 FAILED tests/test_pipeline.py::test_plan_run_blocked_repo_paths_names_every_observed_checkout_of_an_ambiguous_repo
 FAILED tests/test_pipeline.py::test_plan_run_blocked_repo_paths_names_the_observed_directory_of_a_git_error_repo
-26 failed, 19 passed
+27 failed, 19 passed
 ```
 
 - [ ] **Step 3：實作**
 
-`discovery.py`：新增 `blocked_repo_paths`（放在 `discover_repos` 之前）。`pipeline.py`：`PlannedRun` 新欄位，`plan_run` 把 evidence 先收成 list 再餵給兩個函式。`sync.py`：拆出 `_run_index_claim`，新增 `MarkerPathsResult` 與 `index_marker_paths_locked`；`RunResult.skipped_sources` 與 `reconcile_locked(skip_unknown_sources=)`。
+`discovery.py`：新增 `blocked_repo_paths`（放在 `discover_repos` 之前）。`pipeline.py`：`PlannedRun` 新欄位，`plan_run` 把 evidence 先收成 list 再餵給兩個函式。`sync.py`：拆出 `_run_index_claim`、`_claim_resolved_path`、`_merge_claims`，新增 `MarkerPathsResult`、`_MarkerClassification` 與 `index_marker_paths_locked`；`RunResult.skipped_sources` 與 `reconcile_locked(skip_unknown_sources=)`。
 
 ```diff
 diff --git a/src/agent_context/adapters/discovery.py b/src/agent_context/adapters/discovery.py
@@ -5626,7 +5687,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
  import datetime
  import sqlite3
 -from collections.abc import Callable, Iterator, Sequence
-+from collections.abc import Callable, Iterator, Mapping, Sequence
++from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
  from contextlib import contextmanager
  from dataclasses import dataclass, replace
  from pathlib import Path
@@ -5760,7 +5821,84 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
      )
  
  
-@@ -695,7 +750,22 @@ def _exists_on_disk(path: Path | None) -> bool:
+@@ -635,37 +690,53 @@ class _Claim:
+     found_at: dict[Identity, Path]
+ 
+ 
+-def _claim_raw_paths(run: PlannedRun, paths: Sequence[Path], cwd: Path) -> _Claim:
+-    """Raw path layer (spec 6.2 point 2): a path that cannot be resolved, or that lies
+-    outside every root of this plan, claims nothing. One path can map to several sources
+-    (equal or nested roots); every identity is claimed once, however many spellings
+-    (repeats, symlinks) name the same file."""
++def _claim_resolved_path(run: PlannedRun, resolved: Path) -> _Claim:
++    """The identities one already-resolved canonical path maps to under `run`'s plan."""
+     claimed: set[Identity] = set()
+     targets: dict[Identity, SourcePlan] = {}
+     blocked: set[str] = set()
+     found_at: dict[Identity, Path] = {}
+-    for raw_path in paths:
+-        resolved = _resolve_target_path(Path(raw_path), cwd)
+-        if resolved is None:
++    for plan in run.sources:
++        if plan.root_path is None:
+             continue
+-        for plan in run.sources:
+-            if plan.root_path is None:
+-                continue
+-            canonical_root = canonical_path(plan.root_path, strict=False)
+-            try:
+-                relative = resolved.relative_to(canonical_root).as_posix()
+-            except ValueError:
+-                continue  # this path is not under this plan's root at all
+-            identity = (plan.source_root_id, relative)
+-            claimed.add(identity)
+-            found_at[identity] = resolved
+-            if plan.planned_error is not None:
+-                blocked.add(plan.source_root_id)  # fail closed for THIS plan only
+-            else:
+-                targets.setdefault(identity, plan)
++        canonical_root = canonical_path(plan.root_path, strict=False)
++        try:
++            relative = resolved.relative_to(canonical_root).as_posix()
++        except ValueError:
++            continue  # this path is not under this plan's root at all
++        identity = (plan.source_root_id, relative)
++        claimed.add(identity)
++        found_at[identity] = resolved
++        if plan.planned_error is not None:
++            blocked.add(plan.source_root_id)  # fail closed for THIS plan only
++        else:
++            targets.setdefault(identity, plan)
++    return _Claim(frozenset(claimed), targets, frozenset(blocked), found_at)
++
++
++def _merge_claims(claims: Iterable[_Claim]) -> _Claim:
++    claimed: set[Identity] = set()
++    targets: dict[Identity, SourcePlan] = {}
++    blocked: set[str] = set()
++    found_at: dict[Identity, Path] = {}
++    for claim in claims:
++        claimed |= claim.claimed
++        for identity, plan in claim.targets.items():
++            targets.setdefault(identity, plan)
++        blocked |= claim.blocked_sources
++        found_at.update(claim.found_at)
+     return _Claim(frozenset(claimed), targets, frozenset(blocked), found_at)
+ 
+ 
++def _claim_raw_paths(run: PlannedRun, paths: Sequence[Path], cwd: Path) -> _Claim:
++    """Raw path layer (spec 6.2 point 2): a path that cannot be resolved, or that lies
++    outside every root of this plan, claims nothing. One path can map to several sources
++    (equal or nested roots); every identity is claimed once, however many spellings
++    (repeats, symlinks) name the same file."""
++    resolved_paths = (_resolve_target_path(Path(raw_path), cwd) for raw_path in paths)
++    return _merge_claims(_claim_resolved_path(run, resolved) for resolved in resolved_paths if resolved is not None)
++
++
+ def _claim_identities(run: PlannedRun, identities: Sequence[Identity]) -> _Claim:
+     """Identity layer (spec 6.6): every identity the caller hands over is a claim. One whose
+     source is gone, has a planned_error or has no root_path stays unprocessed even when
+@@ -695,7 +766,22 @@ def _exists_on_disk(path: Path | None) -> bool:
      return True
  
  
@@ -5783,7 +5921,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
      """The processing core behind index_paths_locked and index_identities_locked (spec 6.6).
      The outcome depends only on the claim: `succeeded` when every claimed identity was
      processed (written, deleted, unchanged, or recorded in ingest_errors), `partial` when
-@@ -709,9 +779,9 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
+@@ -709,9 +795,9 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
      try:
          conn = schema.open_writer(db_path)
      except FileNotFoundError:
@@ -5795,7 +5933,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
  
      documents_written = 0
      documents_deleted = 0
-@@ -721,7 +791,7 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
+@@ -721,7 +807,7 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
              run = plan_run(config)
          except (DuplicateSourceRootIdError, RepoIdentityCollisionError) as exc:
              conn.close()
@@ -5804,7 +5942,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
  
          normalizer = path_normalizer(run, config)
          claim = claim_for(run)
-@@ -782,7 +852,7 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
+@@ -782,7 +868,7 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
              ingest_errors=ingest_errors_count, index_generation=_current_generation(conn),
          )
          conn.close()
@@ -5813,7 +5951,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
      except Exception:
          conn.close()
          raise
-@@ -792,13 +862,14 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
+@@ -792,13 +878,14 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
      conn.close()
  
      unprocessed = claim.claimed - processed - not_a_document
@@ -5829,7 +5967,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
  
  
  def index_paths_locked(config: AppConfig, lease: WriterLease, paths: Sequence[Path], *, cwd: Path) -> RunResult:
-@@ -814,6 +885,70 @@ def index_identities_locked(config: AppConfig, lease: WriterLease, identities: S
+@@ -814,6 +901,94 @@ def index_identities_locked(config: AppConfig, lease: WriterLease, identities: S
      return _index_claim_locked(config, lease, lambda run: _claim_identities(run, identities))
  
  
@@ -5861,40 +5999,64 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
 +    return paths
 +
 +
++@dataclass(frozen=True)
++class _MarkerClassification:
++    """What the marker verdict is derived from, captured once from the plan the core runs
++    with: each path's identities, where it resolved to, and the roots whose failure leaves a
++    path-without-identity unproven. Nothing is re-resolved after the core, so a symlink that
++    moves meanwhile cannot change the answer."""
++
++    claims: Mapping[Path, frozenset[Identity]]
++    resolved: Mapping[Path, Path | None]
++    unproven_roots: tuple[Path, ...]
++
++
 +def index_marker_paths_locked(config: AppConfig, lease: WriterLease, paths: Sequence[Path]) -> MarkerPathsResult:
 +    """index_paths_locked over marker paths (canonical, absolute), with the per-path verdict
-+    of C2 computed from the SAME plan and the SAME classification, never inferred by the
-+    caller. A path with identities is completed iff every identity is processed or a confirmed
-+    non-document. A path with no identity is completed unless it lies under a scan root whose
-+    discovery failed or under an ambiguous / git_error repo: then nothing proves it belongs to
-+    no source. Any unresolved path makes a would-be `succeeded` run `partial`."""
++    of C2 computed from the SAME plan and the SAME classification the core ran with (taken once,
++    before it), never inferred by the caller. A path with identities is completed iff every
++    identity is processed or a confirmed non-document. A path with no identity is completed
++    unless it lies under a scan root whose discovery failed or under an ambiguous / git_error
++    repo: then nothing proves it belongs to no source. Any unresolved path makes a would-be
++    `succeeded` run `partial`."""
 +    ordered = sorted(set(paths))
 +    for path in ordered:
 +        if not path.is_absolute():
 +            raise ValueError(f"marker path must be absolute, got {path!r}")
 +    inputs = frozenset(ordered)
 +    cwd = Path("/")
-+    outcome = _run_index_claim(config, lease, lambda run: _claim_raw_paths(run, ordered, cwd))
++    captured: list[_MarkerClassification] = []
++
++    def claim_for(run: PlannedRun) -> _Claim:
++        resolved = {path: _resolve_target_path(path, cwd) for path in ordered}
++        per_path = {path: _claim_resolved_path(run, where) if where is not None else _merge_claims(()) for path, where in resolved.items()}
++        captured.append(_MarkerClassification(
++            {path: claim.claimed for path, claim in per_path.items()}, resolved,
++            (*_failed_scan_root_paths(config, run), *run.blocked_repo_paths),
++        ))
++        return _merge_claims(per_path.values())
++
++    outcome = _run_index_claim(config, lease, claim_for)
 +    if outcome.run is None:
 +        return MarkerPathsResult(outcome.result, frozenset(), inputs, {})
 +
-+    claims = {path: _claim_raw_paths(outcome.run, [path], cwd).claimed for path in ordered}
++    classification = captured[0]
 +    finished = outcome.processed | outcome.not_a_document
-+    unproven_roots = [*_failed_scan_root_paths(config, outcome.run), *outcome.run.blocked_repo_paths]
 +    unresolved: set[Path] = set()
 +    for path in ordered:
-+        if claims[path]:
-+            settled = claims[path] <= finished
++        identities = classification.claims[path]
++        if identities:
++            settled = identities <= finished
 +        else:
-+            where = _resolve_target_path(path, cwd) or path
-+            settled = not any(_is_under(where, root) for root in unproven_roots)
++            where = classification.resolved[path] or path
++            settled = not any(_is_under(where, root) for root in classification.unproven_roots)
 +        if not settled:
 +            unresolved.add(path)
 +
 +    result = outcome.result
 +    if unresolved and result.outcome == "succeeded":
 +        result = replace(result, outcome="partial", message=f"{len(unresolved)} marker path(s) could not be resolved")
-+    return MarkerPathsResult(result, inputs - unresolved, frozenset(unresolved), claims)
++    return MarkerPathsResult(result, inputs - unresolved, frozenset(unresolved), classification.claims)
 +
 +
  def _preflight_existing_index(config: AppConfig) -> RunResult | None:
@@ -5908,7 +6070,7 @@ diff --git a/src/agent_context/store/sync.py b/src/agent_context/store/sync.py
 PYTHONPATH=src .venv/bin/pytest tests/store tests/test_pipeline.py tests/adapters -q -W error
 ```
 
-預期：`418 passed`（含 Plan 2a 既有的 store、pipeline、adapters 測試；本 Task 新增 `test_sync_marker_paths.py` 11 個、`test_sync_skip_unknown_sources.py` 13 個與 `test_pipeline.py` 3 個）。
+預期：`419 passed`（含 Plan 2a 既有的 store、pipeline、adapters 測試；本 Task 新增 `test_sync_marker_paths.py` 12 個、`test_sync_skip_unknown_sources.py` 13 個與 `test_pipeline.py` 3 個）。
 
 - [ ] **Step 5：全套測試**
 
@@ -5917,7 +6079,7 @@ PYTHONPATH=src .venv/bin/pytest -q -W error
 PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
 ```
 
-預期：兩個環境都是 `1158 passed`（Part A 結束時的 1131 個加上本 Task 新增的 27 個），沒有 failed、error 或 warning。
+預期：兩個環境都是 `1159 passed`（Part A 結束時的 1131 個加上本 Task 新增的 28 個），沒有 failed、error 或 warning。
 
 - [ ] **Step 6：commit**
 
@@ -5932,10 +6094,11 @@ git commit -m "Add per-path marker verdicts to the sync core" -m "index_marker_p
 
 **Files:**
 - Create: `src/agent_context/runtime/coordinator.py`、`src/agent_context/runtime/worklog.py`、`src/agent_context/runtime/trigger.py`
-- Modify: `src/agent_context/runtime/status.py`（`StatusUnreadableError`、`read_status_lenient`）、`src/agent_context/runtime/wake.py`（`try_launch(log=)`）、`src/agent_context/runtime/pending.py`（`pending_request_covers`）
-- Modify: `docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md`（Step 6：spec v3.7 的 6.1、6.3、6.6 與修訂紀錄）
+- Modify: `src/agent_context/runtime/status.py`（`StatusUnreadableError`、`read_status_lenient`、寫入前的 `_clean`）、`src/agent_context/runtime/wake.py`（`try_launch(log=)`）、`src/agent_context/runtime/pending.py`（`pending_request_covers`、請求檔優先用 libyaml 的 C loader）、`src/agent_context/runtime/observe.py`（`writer_is_running`）
+- Modify: `docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md`（Step 6：spec v3.7 的 6.1、6.3、6.6、6.7 與修訂紀錄）
 - Modify: `tests/runtime/conftest.py`（`Project`／`project`／`make_project`、`spawner`、`run_result`、`put_marker`）、`tests/runtime/test_runtime_import_layering.py`（加入 `worklog`、`trigger`）
-- Create: `tests/runtime/test_status_read.py`、`test_worklog.py`、`test_wake_logging.py`、`test_trigger.py`、`test_coordinator_matrix.py`、`test_coordinator.py`、`test_coordinator_damaged.py`、`test_coordinator_state_failures.py`、`test_coordinator_unavailable.py`、`test_coordinator_sources.py`、`test_coordinator_discovery.py`、`test_heartbeat.py`（皆在 `tests/runtime/`）
+- Create: `tests/runtime/test_status_read.py`、`test_worklog.py`、`test_wake_logging.py`、`test_trigger.py`、`test_coordinator_matrix.py`、`test_coordinator.py`、`test_coordinator_damaged.py`、`test_coordinator_state_failures.py`、`test_coordinator_unavailable.py`、`test_coordinator_sources.py`、`test_coordinator_discovery.py`、`test_coordinator_internal_error.py`、`test_heartbeat.py`（皆在 `tests/runtime/`）
+- Modify: `tests/runtime/test_status.py`（lone surrogate 的 3 個測試）、`tests/runtime/test_pending.py`（請求檔解析在有無 libyaml 下的語意，4 個測試函式）
 
 **Interfaces:**
 - Consumes: Task 1–5；Plan 2a 的 `WriterLock`／`WriterLease`／`WriterLockBusy`、`rebuild_locked`、`reconcile_locked`、`RunResult`。以 Part A 的**現行程式碼**為準（`create_request` 驗證輸入、pending 忽略 `.` 開頭項目、`PendingSummary.requests`、`due_tracks` 在 heartbeat 未逾時的 `running` 下回空集合、`classify_db` 不拋例外），不是 Part A 計畫文字中的舊版片段。
@@ -5947,7 +6110,7 @@ git commit -m "Add per-path marker verdicts to the sync core" -m "index_marker_p
   - `Stage(state, result, reason)`、`combine(kind, full, marker) -> (outcome, reason)`：C16 outcome 表的唯一實作。
   - `to_track_outcome(result, *, merged) -> TrackOutcome`：`RunResult` 到 runtime 快照的唯一轉換點（lease 內 `deferred` 依 C6 轉 `failed`；`full_scope = merged is not None and merged.scope == "all"`）。
   - `run_writer(config, request, *, spawner, clock=SYSTEM_CLOCK) -> CoordinatorResult`。
-- Produces（其他）: `worklog.log_event(layout, clock, message)`（不拋例外）、`LOG_MAX_BYTES`、`open_capped_log(layout) -> int`；`trigger.wake_if_due(config, layout, spawner, *, clock, log=None)`、`trigger.ensure_full_sync_request(layout, db_state, clock)`；`status.StatusUnreadableError`、`status.read_status_lenient(layout)`；`wake.try_launch(..., log=None)`；`pending.pending_request_covers(layout, operation)`。
+- Produces（其他）: `worklog.log_event(layout, clock, message)`（不拋例外）、`LOG_MAX_BYTES`、`open_capped_log(layout) -> int`；`trigger.wake_if_due(config, layout, spawner, *, clock, log=None)`（先看 fatal DB 與「heartbeat 未逾時的 `running`」，這兩個答案不需要 pending census，所以在 census 之前就回 `None`；`try_launch` 丟出 `OSError`［wake.lock 或 token 不可用］時記 log 並回 `None`，已經 commit 的 run 保有自己的 outcome，只吸收 `OSError`）、`trigger.ensure_full_sync_request(layout, db_state, clock)`；`observe.writer_is_running(status, now)`；`status.StatusUnreadableError`、`status.read_status_lenient(layout)`；`wake.try_launch(..., log=None)`；`pending.pending_request_covers(layout, operation)`。
 
 **流程（spec 5.5、6.3、6.4、6.6–6.8 的唯一實作位置）：**
 1. 手動 `reconcile --source` 先驗證 id（`_known_source_ids`＝目前設定的 `plan_run`；不存在 → `failed`／`config_error`，什麼都不寫）；手動 `reconcile`／`rebuild` 再 `create_request`（reasons 為 `manual`）；手動 `index` 的 marker 由呼叫端事先寫好。state dir 準備或開啟 lock 失敗 → `failed`／`state_io_failed`。
@@ -5957,13 +6120,14 @@ git commit -m "Add per-path marker verdicts to the sync core" -m "index_marker_p
 3. lease 內共同前置：**先讀 status**（只有「讀得到但無法解析」才以 `StatusFile.initial()` 重建並寫 log；讀取失敗整個 run 以 `state_io_failed` 結束，此時還沒動任何檔案）→ `recover_orphans` → `classify_db` → `pending_summary`。接著**互斥**的三個分支：
    - **A：`manual_index` 且 DB 不是 `ok`**（C20）：`ensure_full_sync_request`（`missing`／`older`，已有涵蓋的 request 就不再建），不寫 status、不認領、不跑核心；marker 階段為 `skipped_unavailable`，釋放後做 `wake_if_due`（fatal 時它自然回 `None`）。
    - **B：DB 為 fatal**（C22；`worker`／`manual_reconcile`／`manual_rebuild`）：不呼叫 `claim`／`merge_claimed`／`decide`／`apply_dispositions`／同步核心，也不啟動 heartbeat。有 full-sync request（`summary.requests > 0`）且已到期或 `--ignore-backoff` → 寫 `running`、在記憶體對 `full_sync` 記一次 `failed`（`schema_newer`／`schema_mismatch`）、寫 final idle；仍在退避 → `skipped_backoff`；有工作但不是 request（損壞 marker、無法辨識的 processing 檔）→ 不記帳、不寫 status，full-sync 階段為 `skipped_unavailable`；完全沒有工作 → `not_needed`（只有一般 marker 時 marker 階段為 `skipped_unavailable`）。對外 outcome：手動 `reconcile`／`rebuild` 一律 `failed`／該 reason（C16 R4，exit 1），其餘依 `combine`。不做釋放後喚醒。
-   - **C：其餘**（`ok`／`missing`／`older`）：`eligibility` → `claim`（`missing`／`older` 時 `merge_claimed` 帶入 `synthesize_full_sync`，即使只有 marker 也會有 full-sync 工作）→ 沒有任何階段會執行就直接放回、不寫 status → 否則寫 `running`（`status_generation += 1`；失敗即 R1）→ 啟動 heartbeat → full-sync 階段（`rebuild_locked`，或 `reconcile_locked(sources=...)`；DB 不存在一律 `rebuild_locked` 走首次建置）→ marker 階段（`index_marker_paths_locked`，只在 DB 為 `ok` 或本次 full sync 成功之後）→ `decide`（只在記憶體）→ **停止並 join heartbeat** → 寫 final status（`idle`、`status_generation += 1`、兩條 track）→ 成功才 `apply_dispositions`。final status 失敗：不套用處置（R2）；套用處置失敗：已套用的不回滾（R2）。兩者都不做釋放後喚醒。
-4. 釋放 lock 後（R1／R2／分支 B 以外）：`wake_if_due` 一次。
+   - **C：其餘**（`ok`／`missing`／`older`）：`eligibility` → `claim`（`missing`／`older` 時 `merge_claimed` 帶入 `synthesize_full_sync`，即使只有 marker 也會有 full-sync 工作）→ 沒有任何階段會執行就直接放回、不寫 status → 否則寫 `running`（`status_generation += 1`；失敗即 R1）→ 啟動 heartbeat → full-sync 階段（`rebuild_locked`，或 `reconcile_locked(sources=...)`；DB 不存在一律 `rebuild_locked` 走首次建置）→ marker 階段（`index_marker_paths_locked`，只在 DB 為 `ok` 或本次 full sync 成功之後）；兩個核心呼叫各自包在 `try`，丟出 `Exception` 的階段記成 `failed`／`internal_error`（`_internal_error`，C16 R5）而不往外拋 → `decide`（只在記憶體）→ **停止並 join heartbeat** → 寫 final status（`idle`、`status_generation += 1`、兩條 track）→ 成功才 `apply_dispositions`。final status 失敗：不套用處置（R2）；套用處置失敗：已套用的不回滾（R2）。兩者都不做釋放後喚醒。
+4. 釋放 lock 後（R1／R2／分支 B 以外）：`wake_if_due` 一次；它自己吸收啟動失敗的 `OSError`，所以 run 的 outcome 不受影響，`launch` 為 `None`。
 5. outcome 依 `combine`（C16）；`next_retry_after` 是執行後仍在退避期限內的 track 中最早的期限。
 
 **設計要點：**
-- heartbeat 是 daemon 執行緒（只作程序退出的保險），在 `running` 寫入之後啟動、涵蓋兩個階段；`stop()` 先 set 再 join。所有 status 寫入經同一個 `threading.Lock`（`_StatusWriter`）。mutex 只能擋住「已經在寫的 heartbeat」；join 才能擋住「剛醒來、還沒寫」的 heartbeat，所以 Task 6 的競爭測試讓 heartbeat 停在**取 mutex 之前**。核心拋出未預期的例外時 `finally` 仍會停止 heartbeat，例外原樣往外拋，狀態留給下一個 writer 復原（與 `SIGKILL` 相同）。
+- heartbeat 是 daemon 執行緒（只作程序退出的保險），在 `running` 寫入之後啟動、涵蓋兩個階段；`stop()` 先 set 再 join。所有 status 寫入經同一個 `threading.Lock`（`_StatusWriter`）。mutex 只能擋住「已經在寫的 heartbeat」；join 才能擋住「剛醒來、還沒寫」的 heartbeat，所以 Task 6 的競爭測試讓 heartbeat 停在**取 mutex 之前**。核心丟出未預期的 `Exception` 時（C16 R5），coordinator 在兩個核心呼叫處各自攔下，該階段記成 `failed`／`internal_error`，照一般失敗記帳與退避，認領的工作由 `decide` 放回；heartbeat 照常停止並 join，final idle status 寫入之後才套用處置，run 以 `failed`／`internal_error` 結束（CLI 印 JSON、exit 1，不印堆疊，堆疊寫進 worker log），不會停在 `running`，也不會每次觸發都重跑一遍。只有 `BaseException`（`KeyboardInterrupt`、`SystemExit`）不攔：這時 `finally` 仍會停止 heartbeat，例外往外拋，狀態留給下一個 writer 復原（與 `SIGKILL` 相同）。
 - `Eligibility` 與 `claim` 的參數分開（C21）：`claim` 一次認領全部 marker，哪些階段會執行由 `Eligibility` 決定；沒有執行的階段，認領的檔案由 `decide` 一律放回（unknown 為 `keep`）。source 範圍的執行（`full_scope=False`）不能完成損壞 marker 所欠的完整範圍 full sync，所以把損壞 marker 從併入工作的 `Claimed` 中剔除（仍認領、仍由 `decide` 放回）。
+- 寫進 `status.json` 的自由文字一律先在序列化邊界把 lone surrogate 換成 U+FFFD（`status._clean`，spec 6.7；一般 Unicode 與 emoji 原樣保留，`ensure_ascii` 仍關閉）。核心訊息可能帶有無法編碼的字元（例如來自無法解碼位元組的檔名）；不處理的話 final status 寫入失敗，status 停在 `running`。所有 `write_status` 的 `except` 攔 `Exception`，不只 `OSError`，非 I/O 的錯誤同樣依 R1／R2 處理。
 - 損壞或不可讀的 `status.json` 是兩件事（結轉項目 2）：解析失敗 → 重建並記 log；讀取失敗 → 保留檔案、結束本次 run，而且發生在 `recover_orphans` 之前，不動 pending。
 - 過期的 source id（C23）：coordinator 對 source 範圍的合併工作一律以 `skip_unknown_sources=True` 呼叫核心，不論是 worker 還是手動；完整範圍的 run（首次建置、升級、reconcile 全部）改傳 `requested_sources`（本次認領的 source 範圍 request 的 id，合併時 `merged.sources` 已被清空，所以由 `claimed.requests` 重新蒐集），所以結果不取決於 DB 之前處於什麼狀態；有略過就寫 log。discovery 不完整時核心不略過（C23），request 因 `partial` 放回。request 走一般的 `decide`：已知 source 成功就刪除，過期的 id 隨之終止；已知 source 真的失敗才放回。手動 `reconcile --source` 因為指名要那個 id，核心略過它時這一階段被改寫成 `failed`／`config_error`（`full_sync` 記一次失敗），但 request 的處置仍依核心本身的結果，所以刪除而不放回。不再需要「辨認自己建立的 request」，`_create_manual_request` 也不再回傳它。
 
@@ -5982,6 +6146,12 @@ git commit -m "Add per-path marker verdicts to the sync core" -m "index_marker_p
 - C21 認領矩陣每一列 → `test_coordinator_matrix.py`；必測 (1)(2)(3) 與 `manual_index` 不認領損壞 request／unknown → `test_coordinator_damaged.py`。
 - C16 outcome 表每一列 → `test_coordinator_matrix.py` 的 `test_row_N_*`；整合案例 → `test_coordinator.py` 末段四個（full `succeeded`＋incremental `partial`、full `partial`＋incremental `succeeded`、`completed_with_errors`＋`succeeded`、兩條都退避取較早的 `next_retry_after`）與 `test_manual_reconcile_with_a_backed_off_full_sync_but_a_runnable_marker_still_defers`。
 - C12 逾時交接 → `test_a_worker_that_cannot_get_the_lock_clears_its_token_and_hands_over_pending_work`、`..._does_not_wake_anyone_when_the_index_is_fatal`、`..._while_a_fresh_writer_is_running`。
+- C16 R5（核心丟出例外）→ `test_coordinator_internal_error.py`：`test_a_core_that_raises_is_a_charged_failure_not_a_stuck_running_status`、`test_the_failed_track_is_in_backoff_so_no_trigger_wakes_a_worker_for_it`、`test_a_second_failure_doubles_the_backoff`、`test_the_real_missing_parent_directory_reproduction_is_charged_and_backs_off`、`test_an_incremental_core_that_raises_charges_the_incremental_track`、`test_a_full_sync_that_raises_does_not_stop_the_marker_stage_on_a_usable_index`；`test_coordinator.py::test_an_unexpected_exception_in_the_core_is_a_charged_failure_and_the_next_writer_recovers`；CLI：`test_cli_runtime.py::test_a_sync_core_that_raises_is_a_failed_json_with_exit_1_not_a_traceback`。
+- `write_status` 丟出非 `OSError` → `test_a_status_write_that_raises_something_other_than_oserror_is_a_failed_initial_write`、`test_a_final_status_write_that_raises_something_other_than_oserror_keeps_the_core_result`、`test_a_fatal_index_charge_survives_a_status_write_that_raises_something_other_than_oserror`。
+- lone surrogate → `test_status.py` 的 `test_ordinary_non_ascii_text_is_written_and_read_back_unchanged`、`test_lone_surrogates_in_any_free_form_field_become_replacement_characters`、`test_a_failure_outcome_with_a_surrogate_message_is_recorded_and_writable`；coordinator 層：`test_an_exception_message_that_cannot_be_encoded_still_lets_the_final_status_be_written`、`test_a_failed_result_with_a_surrogate_in_its_message_still_ends_idle_and_charged`、`test_an_incremental_failure_with_a_surrogate_message_is_charged_to_the_incremental_track`。
+- `wake_if_due` 吸收啟動失敗 → `test_trigger.py::test_a_launch_that_cannot_touch_the_wake_lock_is_logged_and_means_no_launch`、`test_only_oserror_from_the_launch_is_absorbed`；`test_coordinator.py::test_a_committed_run_reports_its_outcome_when_the_recheck_cannot_launch`、`test_a_busy_lock_defers_even_when_the_hand_over_cannot_launch`。
+- `wake_if_due` 先判斷再做 census → `test_a_fatal_database_is_decided_before_the_pending_census`、`test_a_fresh_running_heartbeat_is_decided_before_the_pending_census`、`test_a_usable_index_with_no_running_writer_still_takes_the_census`。
+- libyaml（有 C loader 時請求檔採它的語意；寫入端產生的請求兩者讀出相同）→ `test_pending.py` 的 `test_the_c_and_pure_python_loaders_read_a_request_identically`、`test_the_request_loader_is_the_c_loader_when_libyaml_is_available`、`test_the_request_loader_falls_back_to_the_pure_python_loader_without_libyaml`、`test_request_parsing_uses_the_c_loader_semantics_for_a_raw_tab`。
 
 - [ ] **Step 1：寫測試**
 
@@ -6470,6 +6640,82 @@ def test_an_unreadable_pending_directory_is_reported_and_means_nothing_to_do(con
         project.layout.dirty_dir.chmod(0o700)
     assert len(lines) == 1 and "cannot inspect pending work" in lines[0]
     assert spawner.calls == []
+
+
+def test_a_launch_that_cannot_touch_the_wake_lock_is_logged_and_means_no_launch(config, project, spawner, clock):
+    _build_index(project)
+    project.layout.ensure_dirs()
+    _request(project.layout, clock)
+    project.layout.wake_lock.unlink(missing_ok=True)
+    project.layout.wake_lock.mkdir()
+    lines: list[str] = []
+
+    assert wake_if_due(config, project.layout, spawner, clock=clock, log=lines.append) is None
+    assert len(lines) == 1 and "cannot launch a worker" in lines[0]
+    assert spawner.calls == []
+
+
+def test_only_oserror_from_the_launch_is_absorbed(config, project, spawner, clock, monkeypatch):
+    from agent_context.runtime import trigger
+
+    _build_index(project)
+    project.layout.ensure_dirs()
+    _request(project.layout, clock)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("a bug, not an I/O problem")
+
+    monkeypatch.setattr(trigger, "try_launch", boom)
+    with pytest.raises(RuntimeError):
+        wake_if_due(config, project.layout, spawner, clock=clock)
+
+
+@pytest.fixture
+def census_calls(monkeypatch):
+    """Counts the pending censuses (a YAML parse per request) wake_if_due takes."""
+    from agent_context.runtime import trigger
+
+    calls: list[object] = []
+    real = trigger.pending_summary
+
+    def counting(layout):
+        calls.append(layout)
+        return real(layout)
+
+    monkeypatch.setattr(trigger, "pending_summary", counting)
+    return calls
+
+
+def test_a_fatal_database_is_decided_before_the_pending_census(config, project, spawner, clock, make_db, census_calls):
+    make_db(project.db_path, schema_version=999)
+    project.layout.ensure_dirs()
+    _request(project.layout, clock)
+
+    assert wake_if_due(config, project.layout, spawner, clock=clock) is None
+    assert census_calls == []
+
+
+def test_a_fresh_running_heartbeat_is_decided_before_the_pending_census(config, project, spawner, clock, census_calls):
+    _build_index(project)
+    project.layout.ensure_dirs()
+    _request(project.layout, clock)
+    running = replace(StatusFile.initial(), state="running", heartbeat_at=clock.now(), started_at=clock.now(), run_id="r")
+    write_status(project.layout, running)
+
+    assert wake_if_due(config, project.layout, spawner, clock=clock) is None
+    assert census_calls == []
+
+    clock.advance(61)
+    assert wake_if_due(config, project.layout, spawner, clock=clock) == "spawned"
+    assert len(census_calls) == 1
+
+
+def test_a_usable_index_with_no_running_writer_still_takes_the_census(config, project, spawner, clock, census_calls):
+    _build_index(project)
+    project.layout.ensure_dirs()
+
+    assert wake_if_due(config, project.layout, spawner, clock=clock) is None
+    assert len(census_calls) == 1
 ```
 
 建立 `tests/runtime/test_coordinator_matrix.py`：
@@ -7151,7 +7397,7 @@ def test_nothing_left_after_a_run_means_no_wake(project, spawner, clock):
     assert spawner.calls == []
 
 
-def test_an_unexpected_exception_in_the_core_leaves_the_state_for_the_next_writer(project, spawner, clock, monkeypatch, put_marker):
+def test_an_unexpected_exception_in_the_core_is_a_charged_failure_and_the_next_writer_recovers(project, spawner, clock, monkeypatch):
     import threading
 
     _build(project)
@@ -7161,20 +7407,23 @@ def test_an_unexpected_exception_in_the_core_leaves_the_state_for_the_next_write
         raise RuntimeError("bug in the core")
 
     monkeypatch.setattr(coordinator, "reconcile_locked", explode)
-    with pytest.raises(RuntimeError, match="bug in the core"):
-        _run(project, spawner, clock)
+    result = _run(project, spawner, clock)
 
+    assert (result.outcome, result.reason_code) == ("failed", "internal_error")
     assert not [thread for thread in threading.enumerate() if thread.name == coordinator.HEARTBEAT_THREAD_NAME]
-    assert read_status(project.layout).state == "running"
-    assert len(_pending_names(project)["processing"]) == 1
+    assert read_status(project.layout).state == "idle"
+    assert read_status(project.layout).full_sync.consecutive_failures == 1
+    assert len(_pending_names(project)["requests"]) == 1 and _pending_names(project)["processing"] == []
     with WriterLock(project.layout.writer_lock):
         pass
 
     monkeypatch.undo()
+    clock.advance(31)
     recovered = _run(project, spawner, clock)
     assert recovered.outcome == "succeeded"
     assert _pending_names(project) == {"dirty": [], "requests": [], "processing": []}
     assert read_status(project.layout).state == "idle"
+    assert read_status(project.layout).full_sync.consecutive_failures == 0
 
 
 # --- C7: what a track keeps --------------------------------------------------------------------
@@ -7325,6 +7574,74 @@ def test_a_worker_with_both_tracks_backed_off_defers_and_reports_the_earlier_dea
     assert result.next_retry_after == clock.now() + timedelta(seconds=45)
     assert cores.calls == [] and spawner.calls == []
     assert {name: len(files) for name, files in _pending_names(project).items()} == {"dirty": 1, "requests": 1, "processing": 0}
+
+
+# --- a wake launch that cannot run never turns a finished run into an exception (R2) --------------
+
+def _break_wake_lock(project):
+    project.layout.ensure_dirs()
+    project.layout.wake_lock.unlink(missing_ok=True)
+    project.layout.wake_lock.mkdir()
+
+
+def test_a_committed_run_reports_its_outcome_when_the_recheck_cannot_launch(project, spawner, clock):
+    _build(project)
+    _request(project, clock, operation="rebuild")
+    _break_wake_lock(project)
+
+    result = _run(project, spawner, clock, "manual_reconcile")
+
+    assert (result.outcome, result.reason_code) == ("succeeded", None)
+    assert result.launch is None and spawner.calls == []
+    status = read_status(project.layout)
+    assert status.state == "idle" and status.full_sync.last_result == "succeeded"
+    assert "cannot launch a worker" in (project.layout.logs_dir / "worker.log").read_text(encoding="utf-8")
+
+
+def test_a_busy_lock_defers_even_when_the_hand_over_cannot_launch(project, spawner, clock):
+    _build(project)
+    _break_wake_lock(project)
+
+    with WriterLock(project.layout.writer_lock):
+        result = _run(project, spawner, clock, "manual_reconcile")
+
+    assert (result.outcome, result.reason_code) == ("deferred", "lock_busy")
+    assert result.launch is None and spawner.calls == []
+    assert "cannot launch a worker" in (project.layout.logs_dir / "worker.log").read_text(encoding="utf-8")
+
+
+def test_a_marker_survives_a_symlinked_root_that_moves_during_enumeration(project, spawner, clock, put_marker, monkeypatch):
+    """The marker's verdict comes from the classification the core ran with; a root that is
+    re-pointed while the run is in flight must not turn the marker into a deletable one."""
+    import yaml
+
+    from agent_context.ownership.slug import canonical_path
+
+    first, second, link = project.root / "first", project.root / "second", project.root / "link"
+    for base, name in ((first, "a.md"), (second, "other.md")):
+        (base / "docs").mkdir(parents=True)
+        (base / "docs" / name).write_text(f"---\nname: {name}\n---\nBody.\n", encoding="utf-8")
+    link.symlink_to(first, target_is_directory=True)
+    local = yaml.safe_load(project.local_config.read_text(encoding="utf-8"))
+    local["roots"][0]["path"] = str(link / "docs")
+    project.local_config.write_text(yaml.safe_dump(local), encoding="utf-8")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+    put_marker(project.layout, canonical_path(first / "docs" / "a.md", strict=False))
+    real_enumerate = sync.enumerate_source
+
+    def repoint_then_fail(plan):
+        link.unlink()
+        link.symlink_to(second, target_is_directory=True)
+        return replace(real_enumerate(plan), files=(), error="simulated enumeration failure")
+
+    monkeypatch.setattr(sync, "enumerate_source", repoint_then_fail)
+
+    result = _run(project, spawner, clock, "manual_index")
+
+    assert result.outcome == "partial"
+    assert len(_pending_names(project)["dirty"]) == 1 and _pending_names(project)["processing"] == []
+    assert read_status(project.layout).incremental.last_result == "partial"
 ```
 
 建立 `tests/runtime/test_coordinator_damaged.py`：
@@ -8785,6 +9102,433 @@ def test_a_failing_heartbeat_write_is_logged_and_does_not_fail_the_run(project, 
     assert read_status(project.layout).state == "idle"
 ```
 
+建立 `tests/runtime/test_coordinator_internal_error.py`（核心拋出例外時的契約：C16 R5，以及寫進 status.json 的字串一律先換掉 lone surrogate）：
+
+```python
+"""An exception the sync core did not turn into a result (final review I1): the run is
+charged like any failed stage, the status goes back to idle with a reason, the claims are
+restored, the traceback reaches the worker log and the caller still gets a result."""
+import threading
+from dataclasses import replace
+from datetime import timedelta
+
+import pytest
+
+from agent_context.runtime import coordinator
+from agent_context.runtime.coordinator import RunRequest, run_writer
+from agent_context.runtime.observe import due_tracks
+from agent_context.runtime.pending import create_request, pending_summary
+from agent_context.runtime.status import TrackState, read_status
+from agent_context.runtime.worklog import LOG_NAME
+from agent_context.store import sync
+
+
+def _run(project, spawner, clock, kind="worker", **kwargs):
+    return run_writer(project.load(), RunRequest(kind, **kwargs), spawner=spawner, clock=clock)
+
+
+def _build(project):
+    project.write_doc("a.md")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+
+
+def _request(project, clock):
+    project.layout.ensure_dirs()
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("session_start",), clock=clock)
+
+
+def _names(directory):
+    return sorted(path.name for path in directory.iterdir())
+
+
+def _log(project):
+    return (project.layout.logs_dir / LOG_NAME).read_text(encoding="utf-8")
+
+
+def _raising(message="boom"):
+    def raiser(*args, **kwargs):
+        raise RuntimeError(message)
+
+    return raiser
+
+
+def _assert_charged_once(project, clock, track):
+    status = read_status(project.layout)
+    assert status.state == "idle" and status.heartbeat_at is None
+    state = getattr(status, track)
+    assert state.consecutive_failures == 1
+    assert state.last_result == "failed" and state.last_reason_code == "internal_error"
+    assert state.next_retry_after == clock.now() + timedelta(seconds=30)
+    return status
+
+
+def test_a_core_that_raises_is_a_charged_failure_not_a_stuck_running_status(project, spawner, clock, monkeypatch):
+    _build(project)
+    _request(project, clock)
+    monkeypatch.setattr(coordinator, "reconcile_locked", _raising("boom"))
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code) == ("failed", "internal_error")
+    assert result.status_write_failed is None and result.disposition_failed is False
+    assert "RuntimeError" in result.message and "boom" in result.message
+    status = _assert_charged_once(project, clock, "full_sync")
+    assert status.incremental == TrackState.initial()
+    assert result.next_retry_after == clock.now() + timedelta(seconds=30)
+    assert len(_names(project.layout.requests_pending_dir)) == 1
+    assert _names(project.layout.processing_dir) == []
+    log = _log(project)
+    assert "Traceback" in log and "RuntimeError: boom" in log
+    assert result.launch is None and spawner.calls == []
+    assert [t for t in threading.enumerate() if t.name == coordinator.HEARTBEAT_THREAD_NAME] == []
+
+
+def test_the_failed_track_is_in_backoff_so_no_trigger_wakes_a_worker_for_it(project, spawner, clock, monkeypatch):
+    _build(project)
+    _request(project, clock)
+    monkeypatch.setattr(coordinator, "reconcile_locked", _raising())
+    _run(project, spawner, clock)
+
+    summary = pending_summary(project.layout)
+    clock.advance(10)
+    assert due_tracks(summary, read_status(project.layout), "ok", now=clock.now()) == set()
+    clock.advance(61)
+    assert due_tracks(summary, read_status(project.layout), "ok", now=clock.now()) == {"full_sync"}
+
+
+def test_a_second_failure_doubles_the_backoff(project, spawner, clock, monkeypatch):
+    _build(project)
+    _request(project, clock)
+    monkeypatch.setattr(coordinator, "reconcile_locked", _raising())
+    _run(project, spawner, clock)
+    clock.advance(31)
+
+    _run(project, spawner, clock)
+
+    full = read_status(project.layout).full_sync
+    assert full.consecutive_failures == 2 and full.next_retry_after == clock.now() + timedelta(seconds=60)
+
+
+def test_the_real_missing_parent_directory_reproduction_is_charged_and_backs_off(project, spawner, clock):
+    project.write_doc("a.md")
+    config = project.load()
+    broken = replace(config, local=replace(config.local, db_path=project.root / "no-such-dir" / "index.db"))
+    project.layout.ensure_dirs()
+    _request(project, clock)
+
+    result = run_writer(broken, RunRequest("worker"), spawner=spawner, clock=clock)
+
+    assert (result.outcome, result.reason_code) == ("failed", "internal_error")
+    _assert_charged_once(project, clock, "full_sync")
+    assert len(_names(project.layout.requests_pending_dir)) == 1
+    assert _names(project.layout.processing_dir) == []
+    assert spawner.calls == []
+    assert "Traceback" in _log(project)
+
+    clock.advance(10)
+    inside_backoff = run_writer(broken, RunRequest("worker"), spawner=spawner, clock=clock)
+    assert inside_backoff.outcome == "deferred" and inside_backoff.reason_code == "backoff"
+    assert read_status(project.layout).full_sync.consecutive_failures == 1
+
+
+def test_an_incremental_core_that_raises_charges_the_incremental_track(project, spawner, clock, put_marker, monkeypatch):
+    _build(project)
+    put_marker(project.layout, project.canonical("a.md"))
+    monkeypatch.setattr(coordinator, "index_marker_paths_locked", _raising("marker boom"))
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code) == ("failed", "internal_error")
+    status = _assert_charged_once(project, clock, "incremental")
+    assert status.full_sync == TrackState.initial()
+    assert len(_names(project.layout.dirty_dir)) == 1
+    assert _names(project.layout.processing_dir) == []
+    assert "RuntimeError: marker boom" in _log(project)
+    assert spawner.calls == []
+
+
+def test_a_full_sync_that_raises_does_not_stop_the_marker_stage_on_a_usable_index(project, spawner, clock, put_marker, monkeypatch):
+    _build(project)
+    _request(project, clock)
+    put_marker(project.layout, project.canonical("a.md"))
+    monkeypatch.setattr(coordinator, "reconcile_locked", _raising())
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code) == ("failed", "internal_error")
+    status = read_status(project.layout)
+    assert status.full_sync.consecutive_failures == 1 and status.full_sync.last_reason_code == "internal_error"
+    assert status.incremental.last_result == "succeeded"
+    assert len(_names(project.layout.requests_pending_dir)) == 1
+    assert _names(project.layout.dirty_dir) == []
+
+
+def test_an_exception_message_that_cannot_be_encoded_still_lets_the_final_status_be_written(project, spawner, clock, monkeypatch):
+    _build(project)
+    _request(project, clock)
+    monkeypatch.setattr(coordinator, "reconcile_locked", _raising("bad path /tmp/\udcff"))
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code, result.status_write_failed) == ("failed", "internal_error", None)
+    _assert_charged_once(project, clock, "full_sync")
+
+
+class RaisingWrites:
+    """Makes write_status raise `error` for the chosen kind of write (never in the heartbeat)."""
+
+    def __init__(self, monkeypatch, error, *, when):
+        self.real = coordinator.write_status
+        self.error, self.when, self.failed = error, when, 0
+        monkeypatch.setattr(coordinator, "write_status", self._write)
+
+    def _write(self, layout, status):
+        if threading.current_thread().name != coordinator.HEARTBEAT_THREAD_NAME and self.when(status):
+            self.failed += 1
+            raise self.error
+        self.real(layout, status)
+
+
+@pytest.mark.parametrize(
+    "error", [UnicodeEncodeError("utf-8", "\udcff", 0, 1, "surrogates not allowed"), ValueError("not an OSError")],
+)
+def test_a_status_write_that_raises_something_other_than_oserror_is_a_failed_initial_write(project, spawner, clock, monkeypatch, error):
+    _build(project)
+    _request(project, clock)
+    failing = RaisingWrites(monkeypatch, error, when=lambda status: status.state == "running")
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code, result.status_write_failed) == ("failed", "state_write_failed", "initial")
+    assert failing.failed == 1 and spawner.calls == []
+    assert len(_names(project.layout.processing_dir)) == 1
+
+
+def test_a_final_status_write_that_raises_something_other_than_oserror_keeps_the_core_result(project, spawner, clock, monkeypatch):
+    _build(project)
+    project.write_doc("b.md")
+    _request(project, clock)
+    failing = RaisingWrites(monkeypatch, ValueError("not an OSError"), when=lambda status: status.state == "idle")
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.status_write_failed) == ("succeeded", "final")
+    assert failing.failed == 1 and result.launch is None and spawner.calls == []
+    assert len(_names(project.layout.processing_dir)) == 1
+
+
+def test_a_fatal_index_charge_survives_a_status_write_that_raises_something_other_than_oserror(project, spawner, clock, monkeypatch, make_db):
+    make_db(project.db_path, schema_version=999)
+    project.layout.ensure_dirs()
+    _request(project, clock)
+    RaisingWrites(monkeypatch, ValueError("not an OSError"), when=lambda status: status.state == "running")
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code, result.status_write_failed) == ("failed", "state_write_failed", "initial")
+    assert spawner.calls == []
+
+
+# --- a failed result whose text cannot be encoded (code review P1-2) -----------------------
+
+_LONE_SURROGATE_MESSAGE = "bad \ud800 text \u4e2d\u6587 \U0001f600"
+
+
+def test_a_failed_result_with_a_surrogate_in_its_message_still_ends_idle_and_charged(project, spawner, clock, monkeypatch, run_result):
+    _build(project)
+    _request(project, clock)
+    failed = run_result(
+        "failed", "transaction_failed", clean=False, message=_LONE_SURROGATE_MESSAGE, failed_sources=("approved-memory\udc80",),
+    )
+    monkeypatch.setattr(coordinator, "reconcile_locked", lambda *args, **kwargs: failed)
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code) == ("failed", "transaction_failed")
+    assert result.status_write_failed is None and result.disposition_failed is False
+    status = read_status(project.layout)
+    assert status.state == "idle" and status.heartbeat_at is None
+    assert status.full_sync.consecutive_failures == 1 and status.full_sync.last_result == "failed"
+    assert status.full_sync.next_retry_after == clock.now() + timedelta(seconds=30)
+    assert result.next_retry_after == clock.now() + timedelta(seconds=30)
+    assert status.full_sync.last_message == "bad \ufffd text \u4e2d\u6587 \U0001f600"
+    assert status.full_sync.failed_sources == ("approved-memory\ufffd",)
+    assert status.incremental == TrackState.initial()
+    assert len(_names(project.layout.requests_pending_dir)) == 1
+    assert _names(project.layout.processing_dir) == []
+
+
+def test_an_incremental_failure_with_a_surrogate_message_is_charged_to_the_incremental_track(project, spawner, clock, put_marker, monkeypatch, run_result):
+    from agent_context.store.sync import MarkerPathsResult
+
+    _build(project)
+    put_marker(project.layout, project.canonical("a.md"))
+    failed = run_result("failed", "transaction_failed", clean=False, message=_LONE_SURROGATE_MESSAGE)
+    monkeypatch.setattr(
+        coordinator, "index_marker_paths_locked",
+        lambda config, lease, paths: MarkerPathsResult(failed, frozenset(), frozenset(paths), {}),
+    )
+
+    result = _run(project, spawner, clock)
+
+    assert result.outcome == "failed" and result.status_write_failed is None
+    status = read_status(project.layout)
+    assert status.state == "idle"
+    assert status.incremental.consecutive_failures == 1
+    assert status.incremental.next_retry_after == clock.now() + timedelta(seconds=30)
+    assert status.incremental.last_message == "bad \ufffd text \u4e2d\u6587 \U0001f600"
+    assert len(_names(project.layout.dirty_dir)) == 1 and _names(project.layout.processing_dir) == []
+```
+
+Part A 的兩個測試檔各加幾個測試（`status.json` 的 lone surrogate 處理；請求檔解析在有無 libyaml 下的語意）：
+
+```diff
+diff --git a/tests/runtime/test_status.py b/tests/runtime/test_status.py
+--- a/tests/runtime/test_status.py
++++ b/tests/runtime/test_status.py
+@@ -162,6 +162,41 @@ def test_status_round_trips_through_the_file(layout):
+     assert [p.name for p in layout.root.iterdir() if p.is_file()] == ["status.json"]
+ 
+ 
++def test_ordinary_non_ascii_text_is_written_and_read_back_unchanged(layout):
++    text = "壞掉了 \u00e9 \U0001f600 \u2028"
++    track = TrackState("failed", 1, NOW, text, text, (text,))
++    status = StatusFile("r1", "idle", "reconcile", None, None, 3, track, TrackState.initial())
++
++    write_status(layout, status)
++
++    assert read_status(layout) == status
++    assert "壞掉了".encode("utf-8") in layout.status.read_bytes()  # ensure_ascii stays off
++
++
++def test_lone_surrogates_in_any_free_form_field_become_replacement_characters(layout):
++    bad = "x\ud800y\udfffz 中文"
++    clean = "x\ufffdy\ufffdz 中文"
++    track = TrackState("failed", 1, NOW, bad, bad, (bad, "ok"))
++    status = StatusFile(bad, "running", bad, NOW, NOW, 3, track, track)
++
++    write_status(layout, status)
++
++    back = read_status(layout)
++    expected_track = TrackState("failed", 1, NOW, clean, clean, (clean, "ok"))
++    assert back == StatusFile(clean, "running", clean, NOW, NOW, 3, expected_track, expected_track)
++
++
++def test_a_failure_outcome_with_a_surrogate_message_is_recorded_and_writable(layout):
++    outcome = _outcome("failed", reason="weird\ud800", message="bad \udc80 text", sources=("s\ud800",))
++
++    track = record_track_outcome(TrackState.initial(), "full_sync", outcome, now=NOW)
++    write_status(layout, StatusFile(None, "idle", None, None, None, 1, track, TrackState.initial()))
++
++    back = read_status(layout).full_sync
++    assert (back.last_reason_code, back.last_message, back.failed_sources) == ("weird\ufffd", "bad \ufffd text", ("s\ufffd",))
++    assert back.consecutive_failures == 1
++
++
+ def test_read_status_returns_none_when_the_file_does_not_exist(tmp_path):
+     layout = StateLayout(tmp_path / "state")
+     assert read_status(layout) is None
+diff --git a/tests/runtime/test_pending.py b/tests/runtime/test_pending.py
+--- a/tests/runtime/test_pending.py
++++ b/tests/runtime/test_pending.py
+@@ -285,6 +285,25 @@ def test_a_request_missing_a_field_or_not_a_mapping_is_a_corrupt_request(layout,
+     assert [c.corrupt for c in claimed.requests] == [True, True, True]
+ 
+ 
++@pytest.mark.skipif(not hasattr(yaml, "CSafeLoader"), reason="libyaml is not available")
++def test_request_parsing_uses_the_c_loader_semantics_for_a_raw_tab(layout, clock):
++    """A raw tab after a colon is a scan error for the pure-Python loader but valid for libyaml;
++    requests deliberately follow libyaml when it is present (see _YAML_LOADER)."""
++    content = (
++        "operation:\treconcile\nscope: all\nsources: []\nreasons: [session_start]\n"
++        "created_at: '2026-10-08T00:00:00Z'\n"
++    ).encode("utf-8")
++    with pytest.raises(yaml.YAMLError):
++        yaml.load(content, Loader=yaml.SafeLoader)
++    path = _raw_request(layout, clock, content)
++
++    claimed = _claim(layout, clock, full_scope=True)
++
++    [item] = claimed.requests
++    assert item.corrupt is False and item.request.request_id == path.stem
++    assert (item.request.operation, item.request.scope, item.request.reasons) == ("reconcile", "all", ("session_start",))
++
++
+ def test_a_marker_whose_payload_names_a_different_path_is_corrupt(layout, clock):
+     other = _marker(layout, clock, "other.md")
+     key = marker_key(Path("/work/victim.md"))
+@@ -908,3 +927,68 @@ def test_an_orphaned_marker_whose_path_cannot_be_encoded_is_recovered_and_claime
+     assert report.restored_markers == (layout.dirty_dir / f"{key}.json",)
+     claimed = _claim(layout, clock)
+     assert [(m.key, m.marker) for m in claimed.markers] == [(key, None)]
++
++
++# --- the request loader: libyaml when there is one, the same answers either way ---------------------
++
++_VALID = (
++    b"operation: reconcile\nscope: all\nsources: []\nreasons:\n- session_start\ncreated_at: '2026-10-08T00:00:00Z'\n"
++)
++_REQUEST_CONTENTS = {
++    "valid": _VALID,
++    "valid_sources": (
++        b"operation: reconcile\nscope: sources\nsources:\n- approved-memory\nreasons:\n- manual\n"
++        b"created_at: '2026-10-08T00:00:00.123456+00:00'\n"
++    ),
++    "unquoted_timestamp": b"operation: reconcile\nscope: all\nsources: []\nreasons: [x]\ncreated_at: 2026-10-08T00:00:00Z\n",
++    "empty": b"",
++    "not_a_mapping": b"- a\n- b\n",
++    "scalar": b"just text\n",
++    "missing_key": b"operation: reconcile\nscope: all\nsources: []\nreasons: [x]\n",
++    "bad_operation": _VALID.replace(b"reconcile", b"explode"),
++    "rebuild_with_sources": b"operation: rebuild\nscope: sources\nsources: [a]\nreasons: [x]\ncreated_at: '2026-10-08T00:00:00Z'\n",
++    "non_string_reason": b"operation: reconcile\nscope: all\nsources: []\nreasons: [1]\ncreated_at: '2026-10-08T00:00:00Z'\n",
++    "bad_timestamp": _VALID.replace(b"2026-10-08T00:00:00Z", b"yesterday"),
++    "broken_syntax": b"operation: [reconcile\nscope: {\n",
++    "tab_indent": b"operation: reconcile\n\tscope: all\n",
++    "python_tag": b"operation: !!python/object/apply:os.system ['true']\n",
++    "invalid_utf8": b"operation: reconcile\nscope: \xff\xfe\n",
++    "nul_byte": b"operation: reconcile\x00\nscope: all\n",
++    "utf16": _VALID.decode().encode("utf-16"),
++    "alias_loop": b"a: &x [*x]\n",
++    "deeply_nested": b"[" * 5000 + b"]" * 5000,
++}
++
++
++@pytest.mark.parametrize("name", sorted(_REQUEST_CONTENTS))
++def test_the_c_and_pure_python_loaders_read_a_request_identically(name, monkeypatch):
++    if not hasattr(yaml, "CSafeLoader"):
++        pytest.skip("libyaml is not available, so there is no C loader to compare")
++    raw = _REQUEST_CONTENTS[name]
++    outcomes = []
++    for loader in (yaml.SafeLoader, yaml.CSafeLoader):
++        monkeypatch.setattr(pending_module, "_YAML_LOADER", loader)
++        outcomes.append(pending_module._parse_request(raw, "id"))
++    assert outcomes[0] == outcomes[1]
++    assert (outcomes[0] is not None) == (name in ("valid", "valid_sources", "utf16"))
++
++
++def test_the_request_loader_is_the_c_loader_when_libyaml_is_available():
++    expected = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
++    assert pending_module._YAML_LOADER is expected
++
++
++def test_the_request_loader_falls_back_to_the_pure_python_loader_without_libyaml(child_env):
++    import subprocess
++    import sys
++
++    script = (
++        "import yaml\n"
++        "if hasattr(yaml, 'CSafeLoader'):\n"
++        "    del yaml.CSafeLoader\n"
++        "from agent_context.runtime import pending\n"
++        "assert pending._YAML_LOADER is yaml.SafeLoader\n"
++        "assert pending._parse_request(" + repr(_VALID) + ", 'id') is not None\n"
++    )
++    completed = subprocess.run([sys.executable, "-c", script], env=child_env, capture_output=True, text=True, check=False)
++    assert completed.returncode == 0, completed.stderr
+```
+
 - [ ] **Step 2：執行並確認失敗**
 
 ```bash
@@ -8798,6 +9542,7 @@ PYTHONPATH=src .venv/bin/pytest tests/runtime -q -W error
 ERROR tests/runtime/test_coordinator.py
 ERROR tests/runtime/test_coordinator_damaged.py
 ERROR tests/runtime/test_coordinator_discovery.py
+ERROR tests/runtime/test_coordinator_internal_error.py
 ERROR tests/runtime/test_coordinator_matrix.py
 ERROR tests/runtime/test_coordinator_sources.py
 ERROR tests/runtime/test_coordinator_state_failures.py
@@ -8806,19 +9551,68 @@ ERROR tests/runtime/test_heartbeat.py
 ERROR tests/runtime/test_status_read.py
 ERROR tests/runtime/test_trigger.py
 ERROR tests/runtime/test_worklog.py
-!!!!!!!!!!!!!!!!!!! Interrupted: 11 errors during collection !!!!!!!!!!!!!!!!!!!
-11 errors
+!!!!!!!!!!!!!!!!!!! Interrupted: 12 errors during collection !!!!!!!!!!!!!!!!!!!
+12 errors
 ```
 
 - [ ] **Step 3：實作**
 
-先是既有模組的加法（`StatusUnreadableError`／`read_status_lenient`、`try_launch(log=)`、`pending_request_covers`）：
+先是既有模組的加法（`StatusUnreadableError`／`read_status_lenient` 與寫入前的 `_clean`、`try_launch(log=)`、`pending_request_covers` 與 libyaml 的 C loader、`writer_is_running`）：
 
 ```diff
+diff --git a/src/agent_context/runtime/observe.py b/src/agent_context/runtime/observe.py
+--- a/src/agent_context/runtime/observe.py
++++ b/src/agent_context/runtime/observe.py
+@@ -110,7 +110,7 @@ def due_tracks(
+         return frozenset()
+     # The running writer's own processing files are pending work to a census, but a worker
+     # started for them could only time out on the lock. Only a stale heartbeat (recovery) lifts this.
+-    if status is not None and status.state == "running" and not _heartbeat_is_stale(status, now):
++    if writer_is_running(status, now):
+         return frozenset()
+     full_sync = status.full_sync if status is not None else TrackState.initial()
+     incremental = status.incremental if status is not None else TrackState.initial()
+@@ -124,6 +124,12 @@ def due_tracks(
+     return frozenset(due)
+ 
+ 
++def writer_is_running(status: StatusFile | None, now: datetime) -> bool:
++    """A writer that says it is running and has a fresh heartbeat. A stale heartbeat means the
++    writer is gone and its leftovers are due for recovery."""
++    return status is not None and status.state == "running" and not _heartbeat_is_stale(status, now)
++
++
+ def _heartbeat_is_stale(status: StatusFile, now: datetime) -> bool:
+     assert status.heartbeat_at is not None
+     # Compared as an absolute distance so a heartbeat stamped in the future (clock moved
 diff --git a/src/agent_context/runtime/pending.py b/src/agent_context/runtime/pending.py
 --- a/src/agent_context/runtime/pending.py
 +++ b/src/agent_context/runtime/pending.py
-@@ -391,6 +391,26 @@ def apply_dispositions(layout: StateLayout, dispositions: Mapping[Path, Disposit
+@@ -53,6 +53,14 @@ _PROCESSING_FILE = re.compile(
+     rf"(?P<run_id>{_ID})--(?:dirty--(?P<key>[0-9a-f]{{64}})\.json|request--(?P<request_id>{_ID})\.yaml)"
+ )
+ _ID_ATTEMPTS = 8
++# Reading every pending request is the cost of each census; libyaml is about an order of
++# magnitude faster than the pure-Python loader. Deliberately, request parsing takes the C
++# loader's semantics whenever libyaml is present: it accepts some inputs the pure-Python loader
++# rejects (a raw tab after a colon, for one). Requests the writer produced (yaml.safe_dump)
++# read the same either way; only a hand-edited or damaged file can be corrupt on one
++# installation and valid on another, so how corrupt requests are handled may differ by
++# environment. A test pins the C-loader behavior.
++_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+ 
+ 
+ def _new_id(clock: Clock) -> str:
+@@ -192,7 +200,7 @@ def _string_list(value: object) -> tuple[str, ...]:
+ 
+ def _parse_request(raw: bytes, request_id: str) -> Request | None:
+     try:
+-        data = yaml.safe_load(raw)
++        data = yaml.load(raw, Loader=_YAML_LOADER)  # noqa: S506 -- a safe loader
+         operation, scope = data["operation"], data["scope"]
+         sources, reasons = _string_list(data["sources"]), _string_list(data["reasons"])
+         if operation not in ("reconcile", "rebuild") or scope not in ("all", "sources"):
+@@ -391,6 +399,26 @@ def apply_dispositions(layout: StateLayout, dispositions: Mapping[Path, Disposit
                  os.rename(path, layout.requests_pending_dir / f"{match['request_id']}.yaml")
  
  
@@ -8848,7 +9642,15 @@ diff --git a/src/agent_context/runtime/pending.py b/src/agent_context/runtime/pe
 diff --git a/src/agent_context/runtime/status.py b/src/agent_context/runtime/status.py
 --- a/src/agent_context/runtime/status.py
 +++ b/src/agent_context/runtime/status.py
-@@ -74,6 +74,12 @@ class StatusCorruptError(ValueError):
+@@ -6,6 +6,7 @@ the sync core; the coordinator converts a RunResult into one.
+ from __future__ import annotations
+ 
+ import json
++import re
+ from dataclasses import dataclass
+ from datetime import datetime, timedelta
+ from typing import Literal
+@@ -74,6 +75,12 @@ class StatusCorruptError(ValueError):
      """status.json exists but cannot be trusted (spec 6.7: observed as failed/status_corrupt)."""
  
  
@@ -8861,7 +9663,46 @@ diff --git a/src/agent_context/runtime/status.py b/src/agent_context/runtime/sta
  def backoff_delay(consecutive_failures: int) -> timedelta:
      if consecutive_failures <= 0:
          return timedelta(0)
-@@ -202,7 +208,7 @@ def read_status(layout: StateLayout) -> StatusFile | None:
+@@ -116,22 +123,33 @@ def record_track_outcome(track: TrackState, name: TrackName, outcome: TrackOutco
+     )
+ 
+ 
++_SURROGATES = re.compile("[\ud800-\udfff]")
++
++
++def _clean(text: str | None) -> str | None:
++    """status.json is strict UTF-8 (ensure_ascii stays off so Chinese stays readable), and a
++    lone surrogate cannot be encoded: one in a core's message would fail the final status write
++    and leave `running` behind. Every free-form string is cleaned here, at the serialization
++    boundary; everything else, emoji included, passes through byte for byte."""
++    return None if text is None else _SURROGATES.sub("\ufffd", text)
++
++
+ def _track_to_dict(track: TrackState) -> dict[str, object]:
+     return {
+         "last_result": track.last_result,
+         "consecutive_failures": track.consecutive_failures,
+         "next_retry_after": None if track.next_retry_after is None else format_utc(track.next_retry_after),
+-        "last_reason_code": track.last_reason_code,
+-        "last_message": track.last_message,
+-        "failed_sources": list(track.failed_sources),
++        "last_reason_code": _clean(track.last_reason_code),
++        "last_message": _clean(track.last_message),
++        "failed_sources": [_clean(source) for source in track.failed_sources],
+     }
+ 
+ 
+ def _status_to_dict(status: StatusFile) -> dict[str, object]:
+     return {
+-        "run_id": status.run_id,
++        "run_id": _clean(status.run_id),
+         "state": status.state,
+-        "operation": status.operation,
++        "operation": _clean(status.operation),
+         "started_at": None if status.started_at is None else format_utc(status.started_at),
+         "heartbeat_at": None if status.heartbeat_at is None else format_utc(status.heartbeat_at),
+         "status_generation": status.status_generation,
+@@ -202,7 +220,7 @@ def read_status(layout: StateLayout) -> StatusFile | None:
      except FileNotFoundError:
          return None
      except OSError as exc:
@@ -8870,7 +9711,7 @@ diff --git a/src/agent_context/runtime/status.py b/src/agent_context/runtime/sta
      try:
          return _status_from_dict(json.loads(raw))
      except (ValueError, KeyError, RecursionError) as exc:
-@@ -211,3 +217,13 @@ def read_status(layout: StateLayout) -> StatusFile | None:
+@@ -211,3 +229,13 @@ def read_status(layout: StateLayout) -> StatusFile | None:
  
  def write_status(layout: StateLayout, status: StatusFile) -> None:
      atomic_write_json(layout.status, _status_to_dict(status))
@@ -8990,7 +9831,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from agent_context.runtime.observe import DbState, classify_db, due_tracks
+from agent_context.runtime.observe import DbState, classify_db, due_tracks, is_fatal, writer_is_running
 from agent_context.runtime.pending import create_request, pending_request_covers, pending_summary
 from agent_context.runtime.statefiles import Clock, StateLayout
 from agent_context.runtime.status import read_status_lenient
@@ -9004,17 +9845,28 @@ def wake_if_due(
     config: AppConfig, layout: StateLayout, spawner: Spawner, *, clock: Clock, log: Callable[[str], None] | None = None,
 ) -> LaunchOutcome | None:
     """None when nothing is due. An unreadable state directory is reported to `log` and also
-    means "nothing to do now": the next trigger looks again."""
+    means "nothing to do now", and so does a wake lock or token that cannot be used: the next
+    trigger looks again, and a caller that has already finished a run keeps that run's outcome."""
     try:
-        summary = pending_summary(layout)
-        due = due_tracks(summary, read_status_lenient(layout), classify_db(config.local.db_path), now=clock.now())
+        status = read_status_lenient(layout)
+        db_state = classify_db(config.local.db_path)
+        now = clock.now()
+        # The census parses every pending request, so the two answers that need no census come first.
+        if is_fatal(db_state) or writer_is_running(status, now):
+            return None
+        due = due_tracks(pending_summary(layout), status, db_state, now=now)
     except OSError as exc:
         if log is not None:
             log(f"cannot inspect pending work: {exc!r}")
         return None
     if not due:
         return None
-    return try_launch(layout, config.local.wake, spawner, clock=clock, log=log)
+    try:
+        return try_launch(layout, config.local.wake, spawner, clock=clock, log=log)
+    except OSError as exc:
+        if log is not None:
+            log(f"cannot launch a worker: {exc!r}")
+        return None
 
 
 def ensure_full_sync_request(layout: StateLayout, db_state: DbState, clock: Clock) -> None:
@@ -9048,6 +9900,7 @@ from __future__ import annotations
 
 import math
 import threading
+import traceback
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -9517,7 +10370,7 @@ def _branch_b(
         )
         try:
             writer.write(running)
-        except OSError as exc:
+        except Exception as exc:
             log(f"cannot write the initial status: {exc!r}")
             return _Locked(_initial_write_failure(str(exc)), recheck=False)
         charged = record_track_outcome(
@@ -9528,7 +10381,7 @@ def _branch_b(
         )
         try:
             writer.write(final)
-        except OSError as exc:
+        except Exception as exc:
             log(f"cannot write the final status: {exc!r}")
             outcome, outcome_reason = _fatal_outcome(request.kind, full, marker, reason)
             return _Locked(
@@ -9553,6 +10406,17 @@ def _run_full_sync(
     if merged.scope == "sources":
         return reconcile_locked(config, lease, sources=merged.sources, skip_unknown_sources=True)
     return reconcile_locked(config, lease, **extra)
+
+
+def _internal_error(exc: Exception, stage: str, log: Log) -> RunResult:
+    """A sync core is meant to return a RunResult for everything it expects; an exception that
+    still gets out (a bug, an unusable db_path, ...) is recorded as a failed stage with the
+    runtime-only reason internal_error, so it is charged and backs off like any other failure
+    and the traceback reaches the worker log."""
+    log(f"the {stage} stage raised, it is recorded as failed: " + " | ".join(traceback.format_exc().strip().splitlines()))
+    # A message that cannot be encoded would make the final status write fail and leave `running` behind.
+    message = f"{type(exc).__name__}: {exc}".encode("utf-8", errors="replace").decode("utf-8")
+    return RunResult("failed", "internal_error", 0, 0, 0, (), False, None, message)
 
 
 def _branch_c(
@@ -9605,7 +10469,7 @@ def _branch_c(
     )
     try:
         writer.write(running)
-    except OSError as exc:
+    except Exception as exc:
         log(f"cannot write the initial status, nothing was run: {exc!r}")
         return _Locked(_initial_write_failure(str(exc)), recheck=False)
 
@@ -9621,7 +10485,10 @@ def _branch_c(
             requested = tuple(sorted({
                 source for item in claimed.requests if item.request.scope == "sources" for source in item.request.sources
             }))
-            full_result = _run_full_sync(config, lease, merged, db_state, requested)
+            try:
+                full_result = _run_full_sync(config, lease, merged, db_state, requested)
+            except Exception as exc:
+                full_result = _internal_error(exc, "full sync", log)
             core_finished = full_result.outcome in _FINISHED
             if full_result.skipped_sources:
                 # A stored request can outlive its sources. The ids are dropped for good (the
@@ -9639,12 +10506,16 @@ def _branch_c(
             verdict = FullSyncVerdict(merged.operation, merged.scope == "all", core_finished)
         full_finished = full_result is not None and full_result.outcome in _FINISHED
         if plans_markers and (db_state == "ok" or full_finished):
-            marker_run = index_marker_paths_locked(config, lease, [item.marker.path for item in parsable])
-            marker_result = marker_run.result
+            try:
+                marker_run = index_marker_paths_locked(config, lease, [item.marker.path for item in parsable])
+            except Exception as exc:
+                marker_result, completed_paths = _internal_error(exc, "marker", log), frozenset()
+            else:
+                marker_result, completed_paths = marker_run.result, marker_run.completed_paths
             incremental_track = record_track_outcome(
                 incremental_track, "incremental", to_track_outcome(marker_result, merged=None), now=clock.now(),
             )
-            completed_keys = frozenset(item.key for item in parsable if item.marker.path in marker_run.completed_paths)
+            completed_keys = frozenset(item.key for item in parsable if item.marker.path in completed_paths)
         dispositions = decide(claimed, full_sync=verdict, completed_marker_keys=completed_keys)
     finally:
         heartbeat.stop()
@@ -9657,7 +10528,7 @@ def _branch_c(
     disposition_failed = False
     try:
         writer.write(final)
-    except OSError as exc:
+    except Exception as exc:
         status_write_failed = "final"
         log(f"cannot write the final status, claimed files stay in processing/: {exc!r}")
     else:
@@ -9728,7 +10599,7 @@ def _finish_unrun(
 PYTHONPATH=src .venv/bin/pytest tests/runtime tests/store tests/test_pipeline.py -q -W error
 ```
 
-預期：`766 passed`（本 Task 新增 187 個，含分層測試 +2；各檔個數見上方表格）。
+預期：`813 passed`（本 Task 新增 233 個，含分層測試 +2 與 Part A 的 `test_status.py`／`test_pending.py` 共 +25；各檔個數見上方表格）。
 
 - [ ] **Step 5：全套測試**
 
@@ -9737,11 +10608,11 @@ PYTHONPATH=src .venv/bin/pytest -q -W error
 PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
 ```
 
-預期：兩個環境都是 `1345 passed`。
+預期：兩個環境都是 `1392 passed`。
 
-- [ ] **Step 6：更新 spec v3.7（對應 C10、C16 R1／R3／R4、C22）**
+- [ ] **Step 6：更新 spec v3.7（對應 C10、C16 R1／R3／R4／R5、C22）**
 
-審查裁決讓 spec 需要跟著改（行為，不寫實作名稱）：6.1 補 `reconcile --source` 的驗證與 fatal DB 的 exit 1；6.3 補「request 內過期的 source id 被略過、不再重試」；6.6 補 `state_io_failed`、第 4 列的例外與只有損壞檔案時的記帳；修訂紀錄補一行。
+審查裁決讓 spec 需要跟著改（行為，不寫實作名稱）：6.1 補 `reconcile --source` 的驗證與 fatal DB 的 exit 1；6.3 補「request 內過期的 source id 被略過、不再重試」；6.6 補 `state_io_failed`、`internal_error`（核心丟出未預期的例外）、第 4 列的例外與只有損壞檔案時的記帳；6.7 補「寫入 `status.json` 的自由文字一律把 lone surrogate 換成 U+FFFD」；修訂紀錄補兩行。（6.9 第 1 步改為確保有 pending request 涵蓋，見 Task 0 的 Step 21a。）
 
 ```diff
 diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md b/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md
@@ -9767,7 +10638,7 @@ diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.m
  4. 一次執行包含兩個階段：full-sync 階段（reconcile 或 rebuild）與 marker 階段（6.6 的 `incremental`）。哪些階段會執行，取決於各 track 的退避期限與 DB 狀態（見下方「Pending work 的 track 歸屬與認領資格」）；沒有執行的階段，其認領的檔案一律放回或留在原處。
  5. Writer 先在記憶體中算出每個認領檔案的處置（刪除、放回、留在 `processing/`），停止 heartbeat 並成功寫入最後的 idle status（6.7）之後，才實際套用處置：
     - 執行成功：只刪除本次認領、且已涵蓋的 processing 檔案；marker 只有在同步核心明確回報該路徑為 `completed`（6.6）時才刪除。執行期間新出現在 `dirty/` 或 `requests/pending/` 的檔案不受影響。
-@@ -776,8 +782,9 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關
+@@ -776,8 +782,10 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關
  
  **status 寫入失敗**：
  
@@ -9775,10 +10646,11 @@ diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.m
 +- 開始時寫入 `running` status 失敗：不執行任何同步核心，outcome 為 `failed`、`reason_code: state_write_failed`，回報中標明是開始時的 status 寫入失敗，本次結束後不做 6.4 的喚醒。
  - 最後的 status 寫入失敗，或套用處置中途失敗：outcome 仍依下方的合併規則由同步核心的結果決定（不把已 commit 的 DB 變更改報成失敗），但本次結束後不做喚醒，等下一次外部觸發復原；已套用的處置不回退，其餘檔案留在 `processing/`，並寫入 log。
 +- 其他狀態目錄的 I/O 失敗（建立目錄或 request、開啟 lock、讀取 `status.json`、列舉 pending、放回遺留檔案、認領）：不執行任何同步核心，outcome 為 `failed`、`reason_code: state_io_failed`，回報中不標示 status 寫入失敗（沒有任何 status 寫入失敗），本次結束後不做喚醒。`status.json` 讀取失敗（讀不到，而不是解析失敗）時，必須在動任何 pending 或 `processing/` 檔案之前結束，包括不放回上一個 writer 遺留的 `processing/` 檔案。
++- 同步核心丟出它沒有轉成結果的未預期例外（例如 `db_path` 的上層目錄不存在或不可寫）：該階段視為已執行且 `failed`，`reason_code: internal_error`。依 6.8 對該階段所屬的 track 記一次失敗並設定退避，認領的工作放回 pending，status 回到 `idle`（不停在 `running`），完整的錯誤堆疊寫入 log。指令以 `failed`（exit 1）結束並印出 JSON，不輸出錯誤堆疊。結束後的重新檢查照一般規則：該 track 已在退避期限內，不會立刻再喚醒 worker。
  
  **合併 outcome**：一次執行可能包含 full-sync 與 marker 兩個階段，每個階段的狀態為「已執行」（帶有上方的結果分類）、`skipped_backoff`（仍在退避期限內）、`skipped_unavailable`（因 DB 狀態而不能執行，原因為 `no_index`、`schema_mismatch` 或 `schema_newer`），或 `not_needed`（沒有工作）。「主要階段」：手動 `reconcile`／`rebuild` 為 full-sync 階段，手動 `index --paths` 為 marker 階段，detached worker 沒有主要階段。對外 outcome 依序套用第一條成立的規則：
  
-@@ -786,7 +793,7 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關
+@@ -786,7 +794,7 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關
  | 1 | 任一階段 `failed` | `failed` | 該階段的 reason；兩段都 failed 取 full-sync 階段 |
  | 2 | 任一階段 `partial` | `partial` | 同上 |
  | 3 | 任一階段為取得 lock 後的 `deferred` | `deferred` | 該階段的 reason |
@@ -9787,12 +10659,12 @@ diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.m
  | 5 | 主要階段 `skipped_backoff` | `deferred` | `backoff` |
  | 6 | 任一階段 `completed_with_errors` | `completed_with_errors` | 無 |
  | 7 | 任一階段 `succeeded` | `succeeded` | 無 |
-@@ -794,13 +801,15 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關
+@@ -794,13 +802,15 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關
  | 9 | 所有需要執行的階段都 `skipped_backoff` | `deferred` | `backoff` |
  | 10 | 兩段都 `not_needed` | `succeeded` | 無 |
  
 -`backoff` 與 `state_write_failed` 是這張表新增的 `reason_code`，只用於對外回報，不寫入 DB。回報的 `next_retry_after` 是執行後仍在退避期限內的 track 中最早的期限，沒有則為空。`deferred` 一律以 exit 0 結束。
-+`backoff`、`state_write_failed` 與 `state_io_failed` 是這張表新增的 `reason_code`，只用於對外回報，不寫入 DB。回報的 `next_retry_after` 是執行後仍在退避期限內的 track 中最早的期限，沒有則為空。`deferred` 一律以 exit 0 結束。
++`backoff`、`state_write_failed`、`state_io_failed` 與 `internal_error` 是這張表新增的 `reason_code`，只用於對外回報，不寫入 DB。回報的 `next_retry_after` 是執行後仍在退避期限內的 track 中最早的期限，沒有則為空。`deferred` 一律以 exit 0 結束。
 +
 +手動 `reconcile`／`rebuild` 遇到 fatal DB（6.3）時不套用第 4、5 列：不論這次是否記帳、是否仍在退避期限內，對外一律是 `failed`，`reason_code` 為 `schema_newer` 或 `schema_mismatch`，exit 1。detached worker 與手動 `index --paths` 維持上表的 `deferred`。
  
@@ -9805,11 +10677,22 @@ diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.m
  - 一律不做 6.4 的喚醒。
  
  ### 6.7 Status file 與 observed state
-@@ -1233,6 +1242,7 @@ eval/
+@@ -811,6 +821,8 @@ Writer 以原子方式更新 `state/status.json`，內容包含：`run_id`、`st
+ 
+ 兩條 track 的 `last_result` 只由各自的工作更新，規則見 6.6。
+ 
++寫入 `status.json` 的每個自由文字欄位（`run_id`、`operation`，以及兩條 track 的失敗原因、訊息與 `failed_sources` 的每個項目）在序列化時，字串中的 lone surrogate code point（單獨出現、無法以 UTF-8 編碼的 surrogate，例如含有無法解碼位元組的檔名轉成字串後會出現）一律替換為 U+FFFD；其他 Unicode（包含中文與 emoji）維持原樣，檔案仍以 UTF-8 寫出，不改用跳脫字元。若不處理，無法編碼的字元會使最後的 status 寫入失敗，status 就停在 `running`。
++
+ **Heartbeat**：writer 在寫入 `running` 後啟動 heartbeat 執行緒，每 5 秒更新一次 `heartbeat_at`，涵蓋 full-sync 與 marker 兩個階段；逾時門檻為 60 秒。這兩個值是常數，不開放設定。程序內對 status 的寫入以 mutex 序列化。正常結束時必須先通知 heartbeat 執行緒停止並等它結束，才寫入最後的 idle status，避免晚到的 heartbeat 把 `idle` 覆寫回 `running`。
+ 
+ **時間戳**：status、marker、request、wake token 中所有時間戳都必須帶有 UTC offset；出現沒有時區的時間戳視為該檔損壞（status 見下表第 2 列，其餘見 6.3 與 6.4）。寫入這些時間戳的程式遇到沒有時區的 datetime 時直接拒絕，不會把它當成本機時間轉換。未來的時間戳只影響到期判定，本身不增加失敗次數。等號邊界一律是「仍有效」：`heartbeat_at` 與現在相差剛好 60 秒（不論過去或未來）仍視為 `running`，超過才是 `stale_worker`。
+@@ -1233,6 +1245,9 @@ eval/
    - 8.3：補 writer 被終止的三個時間點（認領後、DB commit 後、最後的 status 寫入後）。
    - 一致性校正：6.2 第 2 步改為只做輕量前置過濾、第 5 步釐清 `UserPromptSubmit`；6.4 與 4.1 的敘述改為 launcher 不取得 writer lock；8.2 第一個 PostToolUse 的測試改為 hook 不輸出任何內容（`deferred` 只屬於手動 `index --paths`）。
    - Plan 2b Part A 審查後的補充（codex-reviewer）：6.3 明定 `dirty/`、`requests/pending/`、`processing/` 中以點開頭的項目（如 `.DS_Store`）不是協定檔案，不算 pending work；到期判定新增「`running` 且 heartbeat 未逾時時沒有任何 track 到期」；6.3 DB 狀態分類與 6.7 唯讀探測契約釐清：通過主檔身分檢查的檔案即使之後因 `meta` 版面不完整歸為 `unrecognized`，SQLite 仍可能建立 `-wal`、`-shm`，主檔內容與 mtime 不變。
 +  - Plan 2b Part B 審查後的補充（codex-reviewer）：6.1 `reconcile --source` 先以目前設定驗證 id、不存在時 `failed`／`config_error`（exit 2）且不留下 request，request 內已不存在的 source id 在 discovery 完整、無錯誤時略過並隨 request 刪除、寫入 log（6.3），不論 DB 狀態與執行者都不再放回重試；discovery 不完整時不略過、request 保留，手動指令在檢查之後才發現時仍回報 `failed`／`config_error`；手動 `reconcile`／`rebuild` 遇到 fatal DB 為 `failed`（exit 1），worker 與 `index --paths` 維持 `deferred`。6.6 新增 `state_io_failed`（其他狀態目錄 I/O 失敗；`state_write_failed` 只用於 status 寫入失敗），`status.json` 讀取失敗時先於放回遺留檔案結束；只有損壞 marker 或無法辨識的 `processing/` 檔案時，fatal DB 的 full-sync 階段是 `skipped_unavailable`。
++  - Plan 2b 最終審查後的補充：6.6 新增 `internal_error`（同步核心丟出未預期的例外）：該階段記一次 `failed` 並設定退避、認領的工作放回、status 回到 `idle`、錯誤堆疊寫入 log，指令以 `failed`（exit 1）結束；status 寫入發生任何錯誤（不只 I/O 錯誤）都依 `state_write_failed` 處理。
++  - Plan 2b Part B 文件同步後的補充：6.7 規定寫入 `status.json` 的每個自由文字欄位，其中的 lone surrogate code point 在序列化時一律替換為 U+FFFD，其他 Unicode 原樣保留；原本只在 `internal_error` 的訊息上處理，現在涵蓋所有自由文字欄位。
  
  - v3.6（2026-10-08）：依真實資料量測結果修正（使用者決定）。
    - 3.7：ownership resolver 指紋的拓撲部分，從「整個 slug index」縮小為「該文件自己的 `claude_slug` 對應的 slug」。每列納入 canonical 目錄字串；pre-read slug 與 `parse()` 的 hint 共用同一個 adapter 方法，每個 adapter 都要明確實作（codex-reviewer msg 993）。v3.5 的做法在真實資料上，每次執行都要對約 20,000 個目錄執行 git（約 505 秒）；這只涉及被引用的 slug，正確性不變。
@@ -9847,7 +10730,7 @@ git commit -m "Add the coordinator, the heartbeat and the shared wake decision" 
 
 **設計要點：**
 - `worker.py` 只在 `worker_main` 內才 import `config.loader` 與 `coordinator`：launcher 會 import `spawn_detached`，模組層級不得載入同步核心（Task 8 的 import 重量測試）。
-- hidden 子命令不經過 `build_parser()`：`main()` 先看 `argv[0] == "worker"` 才用獨立的 parser，所以 `agent-context --help` 不出現它，其餘子命令的 parser 不變。
+- hidden 子命令不經過 `build_parser()`：`main()` 先看 `argv[0] == "worker"` 才用獨立的 parser，所以 `agent-context --help` 不出現它，其餘子命令的 parser 不變。這個派送在 `main()` 的重型 import（`config.loader`、`pipeline`、`ownership.identity`）**之前**：那些模組載入失敗時，worker 還沒進到 `worker_main`，就沒有人釋放 wake token（commit df966b5；`test_the_worker_command_reaches_worker_main_before_any_heavy_module_is_imported`、`test_an_import_failure_in_a_heavy_module_cannot_stop_the_worker_from_releasing_its_token`）。
 - `os.path.abspath` 比較設定的 `state_dir` 與命令列的 `--state-dir`：launcher 傳的就是 `layout.root`，正常情況字串相同；不同代表設定在 spawn 後被改過，worker 不該照新設定去動舊目錄。
 
 **測試對照（骨架 → 測試）：**
@@ -9857,7 +10740,7 @@ git commit -m "Add the coordinator, the heartbeat and the shared wake decision" 
 - spawn 逾時診斷 → `test_a_slow_start_is_written_to_the_log_but_the_work_is_still_done`、`test_a_start_within_the_limit_is_not_reported`。
 - 設定檔消失／state_dir 不一致 → `test_a_configuration_that_vanished_after_the_spawn_...`、`test_a_configuration_with_another_state_dir_...`。
 - 逾時交接遇到 fatal DB → `test_a_worker_that_times_out_does_not_start_another_when_the_index_is_fatal`（對照組：`..._hands_over_to_a_new_worker`）。
-- 另有：run 中途崩潰只寫 log 且釋放 token；hidden 子命令的參數轉送、必填參數、不出現在 `--help`；`Popen` 失敗時 log 描述符仍關閉。
+- 另有：run 中途崩潰只寫 log 且釋放 token；hidden 子命令的參數轉送、必填參數、不出現在 `--help`；`Popen` 失敗時 log 描述符仍關閉；hidden 子命令在重型 import 之前派送（見上，含一個讓重型模組 import 失敗的子程序測試）。
 
 - [ ] **Step 1：寫測試**
 
@@ -9866,6 +10749,7 @@ git commit -m "Add the coordinator, the heartbeat and the shared wake decision" 
 ```python
 """spawn_detached's command line and worker_main's guarantees: it always returns 0, writes only
 to the log, and releases its token on every path."""
+import json
 import os
 import subprocess
 import sys
@@ -10108,6 +10992,68 @@ def test_the_worker_command_is_not_advertised_in_the_help():
     text = build_parser().format_help()
     assert "worker" not in text
     assert "reconcile" in text
+
+
+# --- the worker dispatch happens before the heavy imports (final review M4) -------------------------
+
+_HEAVY = ("agent_context.pipeline", "agent_context.ownership.identity", "agent_context.config.loader")
+
+_DISPATCH_PROBE = """
+import json, sys
+
+heavy = json.loads(sys.argv[1])
+import agent_context.cli as cli
+import agent_context.runtime.worker as worker
+
+seen = {}
+
+def fake_worker_main(*args, **kwargs):
+    seen["loaded"] = sorted(name for name in heavy if name in sys.modules)
+    return 0
+
+worker.worker_main = fake_worker_main
+code = cli.main(["worker", "--token-id", "t", "--state-dir", sys.argv[2]])
+print(json.dumps({"code": code, **seen}))
+"""
+
+_BROKEN_IMPORT_PROBE = """
+import sys
+
+for name in ("agent_context.pipeline", "agent_context.ownership.identity"):
+    sys.modules[name] = None  # importing it now raises ImportError
+
+import agent_context.cli as cli
+
+sys.exit(cli.main([
+    "worker", "--token-id", sys.argv[1], "--state-dir", sys.argv[2],
+    "--config-dir", sys.argv[3], "--local-config", sys.argv[4],
+]))
+"""
+
+
+def test_the_worker_command_reaches_worker_main_before_any_heavy_module_is_imported(project, child_env):
+    completed = subprocess.run(
+        [sys.executable, "-c", _DISPATCH_PROBE, json.dumps(_HEAVY), str(project.state_dir)],
+        env=child_env, capture_output=True, text=True, check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert report == {"code": 0, "loaded": []}
+
+
+def test_an_import_failure_in_a_heavy_module_cannot_stop_the_worker_from_releasing_its_token(project, spawner, clock, child_env):
+    token_id = _start(project, spawner, clock)
+    assert read_token(project.layout) is not None
+
+    completed = subprocess.run(
+        [sys.executable, "-c", _BROKEN_IMPORT_PROBE, token_id, str(project.state_dir), str(project.config_dir), str(project.local_config)],
+        env=child_env, capture_output=True, text=True, check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert read_token(project.layout) is None
+    assert "worker failed" in _log(project)
 ```
 
 建立 `tests/runtime/test_worker_detached.py`：
@@ -10339,17 +11285,23 @@ diff --git a/src/agent_context/cli.py b/src/agent_context/cli.py
  def _wait_seconds(text: str) -> float:
      try:
          value = float(text)
-@@ -131,8 +142,15 @@ def main(argv: Sequence[str] | None = None) -> int:
-     from agent_context.pipeline import DuplicateSourceRootIdError
-     from agent_context.ownership.identity import RepoIdentityCollisionError
+@@ -127,12 +138,21 @@ def _run_sync_command(args: argparse.Namespace) -> int:
  
+ 
+ def main(argv: Sequence[str] | None = None) -> int:
 +    arguments = list(sys.argv[1:] if argv is None else argv)
++    # Before the heavy imports below: a module that fails to import must not kill the worker
++    # before worker_main can release its wake token.
 +    if arguments[:1] == ["worker"]:
 +        from agent_context.runtime.worker import worker_main
 +
 +        worker_args = _build_worker_parser().parse_args(arguments[1:])
 +        return worker_main(worker_args.config_dir, worker_args.local_config, worker_args.token_id, worker_args.state_dir)
 +
+     from agent_context.config.loader import ConfigError
+     from agent_context.pipeline import DuplicateSourceRootIdError
+     from agent_context.ownership.identity import RepoIdentityCollisionError
+ 
      parser = build_parser()
 -    args = parser.parse_args(argv)
 +    args = parser.parse_args(arguments)
@@ -10364,7 +11316,7 @@ diff --git a/src/agent_context/cli.py b/src/agent_context/cli.py
 PYTHONPATH=src .venv/bin/pytest tests/runtime tests/test_cli.py tests/test_cli_sync.py -q -W error
 ```
 
-預期：`556 passed`（本 Task 新增 `test_worker.py` 14 個、`test_worker_detached.py` 2 個）。
+預期：`604 passed`（本 Task 新增 `test_worker.py` 16 個、`test_worker_detached.py` 2 個）。
 
 - [ ] **Step 5：全套測試**
 
@@ -10373,7 +11325,7 @@ PYTHONPATH=src .venv/bin/pytest -q -W error
 PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
 ```
 
-預期：兩個環境都是 `1361 passed`。
+預期：兩個環境都是 `1410 passed`。
 
 - [ ] **Step 6：commit**
 
@@ -10396,7 +11348,7 @@ git commit -m "Add the detached worker" -m "spawn_detached starts agent-context 
 - Produces（Plan 4 的 hook 只呼叫這些函式）：
   - `prefilter_path(config, raw_path: Path, cwd: Path) -> Path | None`：相對路徑以 `cwd` 解析並 canonical（不存在時沿用祖先規則），位於任一 `roots[].path` 或 `scan_roots[].path` 之下才回傳。
   - `record_paths(config, layout, raw_paths, *, cwd, reason, tool, clock) -> list[Path]`：對通過前置過濾的路徑各寫一個 marker，回傳寫入的 canonical 路徑。無法取 marker key 的路徑（NUL 字元、不是合法 UTF-8 的 surrogate escape）記 log 後略過，不影響其他路徑；寫入失敗（`OSError`）往外拋。
-  - `launch_post_tool_use(config, paths, *, cwd, tool, spawner=None, clock=SYSTEM_CLOCK) -> LaunchOutcome | None`：`ensure_dirs` → 前置過濾＋寫 marker（沒有任何 marker 就結束）→ `classify_db`（fatal：不建 request、不喚醒；`missing`／`older`：`ensure_full_sync_request`）→ `wake_if_due`。不取 writer lock、不跑同步核心、不輸出 stdout、不拋例外。
+  - `launch_post_tool_use(config, paths, *, cwd, tool, spawner=None, clock=SYSTEM_CLOCK) -> LaunchOutcome | None`：`ensure_dirs` → 前置過濾＋寫 marker（沒有任何 marker 就結束）→ `classify_db`（fatal：不建 request、不喚醒；`missing`／`older`：`ensure_full_sync_request`）→ `wake_if_due`（fatal 或 fresh running 時在 census 之前就回 `None`；啟動失敗的 `OSError` 由它吸收）。不取 writer lock、不跑同步核心、不輸出 stdout、不拋例外。
   - `launch_session_start(config, *, reasons=("session_start",), spawner=None, clock=SYSTEM_CLOCK)`：以 `pending_request_covers(layout, "reconcile")` 檢查，`requests/pending/` 沒有涵蓋的 request 才建立 `reconcile`／`all` request（fatal DB 照樣確保，留待修復後）；只有 `requests/pending/` 內的檔案算涵蓋，`processing/` 內的不算，所以處理期間出現的新訊號不會遺失；兩個 SessionStart 同時進行時偶爾多留一筆可接受（認領時合併）→ `wake_if_due`。
   - `wake_if_pending(config, *, spawner=None, clock=SYSTEM_CLOCK)`：只做 `wake_if_due`，不寫任何檔案、不建立目錄。
 - CLI：
@@ -10423,6 +11375,7 @@ git commit -m "Add the detached worker" -m "spawn_detached starts agent-context 
 - `launch_session_start`／`wake_if_pending` 在 fatal DB → `test_session_start_on_a_fatal_index_keeps_its_request_...`、`test_wake_if_pending_on_a_fatal_index_wakes_nobody`。
 - SessionStart 去重 → `test_consecutive_session_starts_leave_one_pending_request`、`test_consecutive_session_starts_on_a_fatal_index_leave_one_pending_request[...]`、`test_session_starts_after_a_create_that_published_the_file_but_failed_leave_one_request`、`test_session_starts_while_every_spawn_fails_leave_one_pending_request`、`test_a_request_held_in_processing_does_not_cover_a_new_session_start`、`test_a_pending_rebuild_covers_a_session_start`。
 - CLI JSON：`test_a_final_status_write_failure_is_visible_although_the_outcome_is_succeeded`、`test_a_failed_disposition_is_visible_...`、`test_the_runtime_fields_are_present_on_every_command_...`。
+- 核心丟出例外 → `test_a_sync_core_that_raises_is_a_failed_json_with_exit_1_not_a_traceback`（`failed`／`internal_error`、exit 1、stdout 只有一行 JSON、`requests/pending/` 內的 request 放回）。
 - CLI `index --paths` 四種 DB 狀態（C20）→ `test_index_on_a_usable_index_...`、`test_index_without_an_index_defers_...`、`test_index_on_an_older_index_...`、`test_index_on_a_fatal_index_only_leaves_the_marker[newer|unrecognized]`；以 monkeypatch 讓 `rebuild_locked`／`reconcile_locked` 一呼叫就失敗，斷言 `missing`／`older` 時 CLI 程序內沒有呼叫。
 - `incremental` 退避 → `test_index_inside_the_incremental_backoff_only_leaves_the_marker`。手動 `reconcile` 退避 → `test_reconcile_inside_the_backoff_leaves_its_request_and_says_when_to_come_back`、`test_reconcile_ignore_backoff_runs_and_the_marker_stage_of_the_same_lease_ignores_the_backoff_too`。
 
@@ -11428,6 +12381,26 @@ def test_a_busy_writer_lock_is_a_deferred_exit_zero(project, capsys):
         code, payload = _cli(project, capsys, "reconcile")
 
     assert code == 0 and (payload["outcome"], payload["reason_code"]) == ("deferred", "lock_busy")
+
+
+def test_a_sync_core_that_raises_is_a_failed_json_with_exit_1_not_a_traceback(project, capsys, monkeypatch):
+    _build(project)
+    project.write_doc("b.md")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(coordinator, "reconcile_locked", boom)
+
+    code, payload = _cli(project, capsys, "reconcile")
+
+    assert code == 1
+    assert (payload["outcome"], payload["reason_code"], payload["status_write_failed"]) == ("failed", "internal_error", None)
+    assert "RuntimeError" in payload["message"]
+    assert payload["next_retry_after"] is not None
+    status = read_status(project.layout)
+    assert status.state == "idle" and status.full_sync.consecutive_failures == 1
+    assert len(_requests(project)) == 1
 ```
 
 調整 `tests/test_cli_sync.py`（原因見上）：
@@ -11870,7 +12843,7 @@ diff --git a/src/agent_context/cli.py b/src/agent_context/cli.py
 PYTHONPATH=src .venv/bin/pytest tests/runtime tests/test_cli.py tests/test_cli_sync.py -q -W error
 ```
 
-預期：`663 passed`（本 Task 新增 `test_launch.py` 78 個、`test_launch_import_weight.py` 1 個、`test_cli_runtime.py` 24 個；`test_cli_sync.py` 的個數隨 exit code 表多兩列）。
+預期：`721 passed`（本 Task 新增 `test_launch.py` 87 個、`test_launch_import_weight.py` 1 個、`test_cli_runtime.py` 25 個；`test_cli_sync.py` 多 4 個：exit code 表三列與 `test_cli_reconcile_unknown_source_without_an_index_exits_2_and_leaves_no_request`）。
 
 - [ ] **Step 5：全套測試**
 
@@ -11879,7 +12852,7 @@ PYTHONPATH=src .venv/bin/pytest -q -W error
 PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
 ```
 
-預期：兩個環境都是 `1468 passed`。
+預期：兩個環境都是 `1527 passed`。
 
 - [ ] **Step 6：commit**
 
@@ -12980,7 +13953,7 @@ PYTHONPATH=src .venv/bin/pytest -q -W error
 PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
 ```
 
-預期：六次重複都是 `28 passed`；全套兩個環境都是 `1503 passed`（Part A 結束時的 1131 個加上 Part B 累計新增的 372 個）。
+預期：六次重複都是 `28 passed`；全套兩個環境都是 `1562 passed`（Part A 結束時的 1131 個加上 Part B 累計新增的 431 個）。
 
 - [ ] **Step 5：Part B 驗收**
 
@@ -12990,7 +13963,7 @@ git diff --stat dd245a0 -- src
 git diff dd245a0 --name-only -- src
 ```
 
-預期：`git status --short` 在 commit 前只列出本 Task 的測試檔；`src` 的變更限於：`adapters/discovery.py`、`pipeline.py`、`store/sync.py`、`cli.py`，以及 `runtime/` 底下的 `status.py`、`wake.py`、`pending.py`（只加不改）和新的 `coordinator.py`、`worker.py`、`launch.py`、`worklog.py`、`trigger.py`。除了 `cli.py` 的行為改線（見「展開說明」偏離第 2 條），Plan 2a 與 Part A 既有程式碼的行為沒有被改動。
+預期：`git status --short` 在 commit 前只列出本 Task 的測試檔；`src` 的變更限於：`adapters/discovery.py`、`pipeline.py`、`store/sync.py`、`cli.py`，以及 `runtime/` 底下的 `status.py`、`wake.py`、`pending.py`、`observe.py`（除了 `status.py` 的 `_clean` 與 `pending.py` 的 libyaml 載入器，都只加不改）和新的 `coordinator.py`、`worker.py`、`launch.py`、`worklog.py`、`trigger.py`。除了 `cli.py` 的行為改線（見「展開說明」偏離第 2 條），Plan 2a 與 Part A 既有程式碼的行為沒有被改動。
 
 - [ ] **Step 6：commit**
 
@@ -13045,6 +14018,11 @@ git commit -m "Add the fault-oracle columns and the concurrency and crash matrix
 
 ## 修訂紀錄
 
+- r8（2026-10-10）：依 codex-reviewer 對 Part B 計畫文件一致性的裁決（P2）同步計畫與 spec。
+  - 計畫內嵌的程式碼、測試與 patch 改為程式碼最終形態（commit `b9c3be3`）：`status.py` 的 `_clean`（5550ec9）、`sync.py` 的 marker 判定只用核心當下的分類（e278afb）、`coordinator.py` 對核心例外記成 `failed`／`internal_error`（d5bca3f）、`trigger.py` 吸收 `OSError` 並先判 fatal／running 再做 census（3658ad9、3df11e5）、`cli.py` 的 `worker` 派送在重型 import 之前（df966b5）、`pending.py`／`observe.py` 的 libyaml 與 `writer_is_running`，以及對應的測試檔（含新增的 `test_coordinator_internal_error.py`）。
+  - 刪除「核心例外原樣往外拋、status 停在 `running`」的敘述與測試；Task 5／6／7／8 的設計要點與測試對照同步，Part A 的 `status.py`／`pending.py`／`observe.py` 清單加註 Part B 之後的差異。
+  - Task 6 Step 6 的 spec patch 補 6.6 的 `internal_error` 與 6.7 的 lone surrogate 規則（spec v3.7 與其修訂紀錄同步）。
+  - 各 Task 的測試數與 Step 2／4／5 的輸出依重放結果重跑；「Part B 程式碼審查後的修正與文件同步」表新增。
 - r7（2026-10-10）：依 codex-reviewer 對 Part B 程式碼的審查裁決修正。
   - C2：`index_marker_paths_locked` 的逐路徑判定只用核心執行當下的分類（執行前一次取得 identity 與解析結果），核心之後不再呼叫 `_claim_raw_paths`／`_resolve_target_path`；補「symlink root 在列舉期間被改指」的迴歸測試。
   - `status.json` 的自由文字欄位在序列化邊界把 surrogate 換成 U+FFFD（一般 Unicode 原樣保留、不改用 `ensure_ascii=True`）。
