@@ -60,7 +60,7 @@ def test_cli_rebuild_prints_one_json_line_with_run_result_fields_and_exits_0(tmp
     payload = _json_line(captured)
     assert set(payload) == {
         "outcome", "reason_code", "documents_written", "documents_deleted", "ingest_errors",
-        "failed_sources", "clean", "index_generation", "message", "processed",
+        "failed_sources", "clean", "index_generation", "message", "processed", "skipped_sources",
     }
     assert payload["outcome"] == "succeeded"
     assert payload["documents_written"] == 1
