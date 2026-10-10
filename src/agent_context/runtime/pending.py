@@ -54,7 +54,12 @@ _PROCESSING_FILE = re.compile(
 )
 _ID_ATTEMPTS = 8
 # Reading every pending request is the cost of each census; libyaml is about an order of
-# magnitude faster than the pure-Python loader and reads the same documents.
+# magnitude faster than the pure-Python loader. Deliberately, request parsing takes the C
+# loader's semantics whenever libyaml is present: it accepts some inputs the pure-Python loader
+# rejects (a raw tab after a colon, for one). Requests the writer produced (yaml.safe_dump)
+# read the same either way; only a hand-edited or damaged file can be corrupt on one
+# installation and valid on another, so how corrupt requests are handled may differ by
+# environment. A test pins the C-loader behavior.
 _YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 

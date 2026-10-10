@@ -285,6 +285,25 @@ def test_a_request_missing_a_field_or_not_a_mapping_is_a_corrupt_request(layout,
     assert [c.corrupt for c in claimed.requests] == [True, True, True]
 
 
+@pytest.mark.skipif(not hasattr(yaml, "CSafeLoader"), reason="libyaml is not available")
+def test_request_parsing_uses_the_c_loader_semantics_for_a_raw_tab(layout, clock):
+    """A raw tab after a colon is a scan error for the pure-Python loader but valid for libyaml;
+    requests deliberately follow libyaml when it is present (see _YAML_LOADER)."""
+    content = (
+        "operation:\treconcile\nscope: all\nsources: []\nreasons: [session_start]\n"
+        "created_at: '2026-10-08T00:00:00Z'\n"
+    ).encode("utf-8")
+    with pytest.raises(yaml.YAMLError):
+        yaml.load(content, Loader=yaml.SafeLoader)
+    path = _raw_request(layout, clock, content)
+
+    claimed = _claim(layout, clock, full_scope=True)
+
+    [item] = claimed.requests
+    assert item.corrupt is False and item.request.request_id == path.stem
+    assert (item.request.operation, item.request.scope, item.request.reasons) == ("reconcile", "all", ("session_start",))
+
+
 def test_a_marker_whose_payload_names_a_different_path_is_corrupt(layout, clock):
     other = _marker(layout, clock, "other.md")
     key = marker_key(Path("/work/victim.md"))
