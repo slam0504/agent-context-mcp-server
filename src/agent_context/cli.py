@@ -64,6 +64,17 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_worker_parser() -> argparse.ArgumentParser:
+    """The detached worker is started by launchers, never typed, so it is parsed on its own
+    and stays out of `agent-context --help`."""
+    parser = argparse.ArgumentParser(prog="agent-context worker")
+    parser.add_argument("--token-id", required=True)
+    parser.add_argument("--state-dir", type=Path, required=True)
+    parser.add_argument("--config-dir", type=Path, default=_default_config_dir())
+    parser.add_argument("--local-config", type=Path, default=_default_local_config_path())
+    return parser
+
+
 def _wait_seconds(text: str) -> float:
     try:
         value = float(text)
@@ -131,8 +142,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     from agent_context.pipeline import DuplicateSourceRootIdError
     from agent_context.ownership.identity import RepoIdentityCollisionError
 
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments[:1] == ["worker"]:
+        from agent_context.runtime.worker import worker_main
+
+        worker_args = _build_worker_parser().parse_args(arguments[1:])
+        return worker_main(worker_args.config_dir, worker_args.local_config, worker_args.token_id, worker_args.state_dir)
+
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(arguments)
 
     if args.command in ("inventory", "rebuild", "reconcile", "index"):
         try:
