@@ -329,3 +329,23 @@ def test_a_busy_writer_lock_is_a_deferred_exit_zero(project, capsys):
         code, payload = _cli(project, capsys, "reconcile")
 
     assert code == 0 and (payload["outcome"], payload["reason_code"]) == ("deferred", "lock_busy")
+
+
+def test_a_sync_core_that_raises_is_a_failed_json_with_exit_1_not_a_traceback(project, capsys, monkeypatch):
+    _build(project)
+    project.write_doc("b.md")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(coordinator, "reconcile_locked", boom)
+
+    code, payload = _cli(project, capsys, "reconcile")
+
+    assert code == 1
+    assert (payload["outcome"], payload["reason_code"], payload["status_write_failed"]) == ("failed", "internal_error", None)
+    assert "RuntimeError" in payload["message"]
+    assert payload["next_retry_after"] is not None
+    status = read_status(project.layout)
+    assert status.state == "idle" and status.full_sync.consecutive_failures == 1
+    assert len(_requests(project)) == 1

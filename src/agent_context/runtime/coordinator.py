@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import threading
+import traceback
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -64,7 +65,7 @@ from agent_context.store.sync import (
 )
 
 RunKind = Literal["worker", "manual_reconcile", "manual_rebuild", "manual_index"]
-CoordinatorReason = ReasonCode | Literal["backoff", "state_write_failed", "state_io_failed"]
+CoordinatorReason = ReasonCode | Literal["backoff", "state_write_failed", "state_io_failed", "internal_error"]
 StageState = Literal["ran", "skipped_backoff", "skipped_unavailable", "not_needed"]
 Log = Callable[[str], None]
 
@@ -480,7 +481,7 @@ def _branch_b(
         )
         try:
             writer.write(running)
-        except OSError as exc:
+        except Exception as exc:
             log(f"cannot write the initial status: {exc!r}")
             return _Locked(_initial_write_failure(str(exc)), recheck=False)
         charged = record_track_outcome(
@@ -491,7 +492,7 @@ def _branch_b(
         )
         try:
             writer.write(final)
-        except OSError as exc:
+        except Exception as exc:
             log(f"cannot write the final status: {exc!r}")
             outcome, outcome_reason = _fatal_outcome(request.kind, full, marker, reason)
             return _Locked(
@@ -516,6 +517,17 @@ def _run_full_sync(
     if merged.scope == "sources":
         return reconcile_locked(config, lease, sources=merged.sources, skip_unknown_sources=True)
     return reconcile_locked(config, lease, **extra)
+
+
+def _internal_error(exc: Exception, stage: str, log: Log) -> RunResult:
+    """A sync core is meant to return a RunResult for everything it expects; an exception that
+    still gets out (a bug, an unusable db_path, ...) is recorded as a failed stage with the
+    runtime-only reason internal_error, so it is charged and backs off like any other failure
+    and the traceback reaches the worker log."""
+    log(f"the {stage} stage raised, it is recorded as failed: " + " | ".join(traceback.format_exc().strip().splitlines()))
+    # A message that cannot be encoded would make the final status write fail and leave `running` behind.
+    message = f"{type(exc).__name__}: {exc}".encode("utf-8", errors="replace").decode("utf-8")
+    return RunResult("failed", "internal_error", 0, 0, 0, (), False, None, message)
 
 
 def _branch_c(
@@ -568,7 +580,7 @@ def _branch_c(
     )
     try:
         writer.write(running)
-    except OSError as exc:
+    except Exception as exc:
         log(f"cannot write the initial status, nothing was run: {exc!r}")
         return _Locked(_initial_write_failure(str(exc)), recheck=False)
 
@@ -584,7 +596,10 @@ def _branch_c(
             requested = tuple(sorted({
                 source for item in claimed.requests if item.request.scope == "sources" for source in item.request.sources
             }))
-            full_result = _run_full_sync(config, lease, merged, db_state, requested)
+            try:
+                full_result = _run_full_sync(config, lease, merged, db_state, requested)
+            except Exception as exc:
+                full_result = _internal_error(exc, "full sync", log)
             core_finished = full_result.outcome in _FINISHED
             if full_result.skipped_sources:
                 # A stored request can outlive its sources. The ids are dropped for good (the
@@ -602,12 +617,16 @@ def _branch_c(
             verdict = FullSyncVerdict(merged.operation, merged.scope == "all", core_finished)
         full_finished = full_result is not None and full_result.outcome in _FINISHED
         if plans_markers and (db_state == "ok" or full_finished):
-            marker_run = index_marker_paths_locked(config, lease, [item.marker.path for item in parsable])
-            marker_result = marker_run.result
+            try:
+                marker_run = index_marker_paths_locked(config, lease, [item.marker.path for item in parsable])
+            except Exception as exc:
+                marker_result, completed_paths = _internal_error(exc, "marker", log), frozenset()
+            else:
+                marker_result, completed_paths = marker_run.result, marker_run.completed_paths
             incremental_track = record_track_outcome(
                 incremental_track, "incremental", to_track_outcome(marker_result, merged=None), now=clock.now(),
             )
-            completed_keys = frozenset(item.key for item in parsable if item.marker.path in marker_run.completed_paths)
+            completed_keys = frozenset(item.key for item in parsable if item.marker.path in completed_paths)
         dispositions = decide(claimed, full_sync=verdict, completed_marker_keys=completed_keys)
     finally:
         heartbeat.stop()
@@ -620,7 +639,7 @@ def _branch_c(
     disposition_failed = False
     try:
         writer.write(final)
-    except OSError as exc:
+    except Exception as exc:
         status_write_failed = "final"
         log(f"cannot write the final status, claimed files stay in processing/: {exc!r}")
     else:

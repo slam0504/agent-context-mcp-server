@@ -404,7 +404,7 @@ def test_nothing_left_after_a_run_means_no_wake(project, spawner, clock):
     assert spawner.calls == []
 
 
-def test_an_unexpected_exception_in_the_core_leaves_the_state_for_the_next_writer(project, spawner, clock, monkeypatch, put_marker):
+def test_an_unexpected_exception_in_the_core_is_a_charged_failure_and_the_next_writer_recovers(project, spawner, clock, monkeypatch):
     import threading
 
     _build(project)
@@ -414,20 +414,23 @@ def test_an_unexpected_exception_in_the_core_leaves_the_state_for_the_next_write
         raise RuntimeError("bug in the core")
 
     monkeypatch.setattr(coordinator, "reconcile_locked", explode)
-    with pytest.raises(RuntimeError, match="bug in the core"):
-        _run(project, spawner, clock)
+    result = _run(project, spawner, clock)
 
+    assert (result.outcome, result.reason_code) == ("failed", "internal_error")
     assert not [thread for thread in threading.enumerate() if thread.name == coordinator.HEARTBEAT_THREAD_NAME]
-    assert read_status(project.layout).state == "running"
-    assert len(_pending_names(project)["processing"]) == 1
+    assert read_status(project.layout).state == "idle"
+    assert read_status(project.layout).full_sync.consecutive_failures == 1
+    assert len(_pending_names(project)["requests"]) == 1 and _pending_names(project)["processing"] == []
     with WriterLock(project.layout.writer_lock):
         pass
 
     monkeypatch.undo()
+    clock.advance(31)
     recovered = _run(project, spawner, clock)
     assert recovered.outcome == "succeeded"
     assert _pending_names(project) == {"dirty": [], "requests": [], "processing": []}
     assert read_status(project.layout).state == "idle"
+    assert read_status(project.layout).full_sync.consecutive_failures == 0
 
 
 # --- C7: what a track keeps --------------------------------------------------------------------
