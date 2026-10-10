@@ -266,3 +266,39 @@ def test_a_relative_path_is_refused(tmp_path):
     with WriterLock(config.local.state_dir / "writer.lock") as lease:
         with pytest.raises(ValueError, match="absolute"):
             sync.index_marker_paths_locked(config, lease, [Path("approved/a.md")])
+
+
+def _repoint(link: Path, target: Path) -> None:
+    link.unlink()
+    link.symlink_to(target, target_is_directory=True)
+
+
+def test_a_symlinked_root_re_pointed_during_enumeration_leaves_the_original_identity_unresolved(tmp_path, monkeypatch):
+    """The verdict must come from the classification the core ran with: re-classifying after
+    the core would see the root at its new place, find the marker under no source and call it
+    a settled non-document."""
+    first, second = tmp_path / "first", tmp_path / "second"
+    _write(first / "docs" / "a.md")
+    _write(second / "docs" / "other.md")
+    link = tmp_path / "link"
+    link.symlink_to(first, target_is_directory=True)  # an ancestor of the root: the adapter refuses a symlinked root itself
+    config = _config(tmp_path, roots=[SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=link / "docs", canonical=True, required=True)])
+    assert sync.rebuild(config).outcome == "succeeded"
+    before = _dump(config)
+    path = _canonical(first / "docs" / "a.md")
+    real_enumerate = sync.enumerate_source
+
+    def repoint_then_fail(plan):
+        _repoint(link, second)
+        return replace(real_enumerate(plan), files=(), error="simulated enumeration failure")
+
+    monkeypatch.setattr(sync, "enumerate_source", repoint_then_fail)
+
+    result = _run(config, [path])
+
+    assert result.result.outcome == "partial"
+    assert result.result.failed_sources == ("approved-memory",)
+    assert result.claims[path] == frozenset({("approved-memory", "a.md")})
+    assert result.unresolved_paths == frozenset({path})
+    assert result.completed_paths == frozenset()
+    assert _dump(config) == before

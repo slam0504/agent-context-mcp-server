@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import datetime
 import sqlite3
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -690,35 +690,51 @@ class _Claim:
     found_at: dict[Identity, Path]
 
 
+def _claim_resolved_path(run: PlannedRun, resolved: Path) -> _Claim:
+    """The identities one already-resolved canonical path maps to under `run`'s plan."""
+    claimed: set[Identity] = set()
+    targets: dict[Identity, SourcePlan] = {}
+    blocked: set[str] = set()
+    found_at: dict[Identity, Path] = {}
+    for plan in run.sources:
+        if plan.root_path is None:
+            continue
+        canonical_root = canonical_path(plan.root_path, strict=False)
+        try:
+            relative = resolved.relative_to(canonical_root).as_posix()
+        except ValueError:
+            continue  # this path is not under this plan's root at all
+        identity = (plan.source_root_id, relative)
+        claimed.add(identity)
+        found_at[identity] = resolved
+        if plan.planned_error is not None:
+            blocked.add(plan.source_root_id)  # fail closed for THIS plan only
+        else:
+            targets.setdefault(identity, plan)
+    return _Claim(frozenset(claimed), targets, frozenset(blocked), found_at)
+
+
+def _merge_claims(claims: Iterable[_Claim]) -> _Claim:
+    claimed: set[Identity] = set()
+    targets: dict[Identity, SourcePlan] = {}
+    blocked: set[str] = set()
+    found_at: dict[Identity, Path] = {}
+    for claim in claims:
+        claimed |= claim.claimed
+        for identity, plan in claim.targets.items():
+            targets.setdefault(identity, plan)
+        blocked |= claim.blocked_sources
+        found_at.update(claim.found_at)
+    return _Claim(frozenset(claimed), targets, frozenset(blocked), found_at)
+
+
 def _claim_raw_paths(run: PlannedRun, paths: Sequence[Path], cwd: Path) -> _Claim:
     """Raw path layer (spec 6.2 point 2): a path that cannot be resolved, or that lies
     outside every root of this plan, claims nothing. One path can map to several sources
     (equal or nested roots); every identity is claimed once, however many spellings
     (repeats, symlinks) name the same file."""
-    claimed: set[Identity] = set()
-    targets: dict[Identity, SourcePlan] = {}
-    blocked: set[str] = set()
-    found_at: dict[Identity, Path] = {}
-    for raw_path in paths:
-        resolved = _resolve_target_path(Path(raw_path), cwd)
-        if resolved is None:
-            continue
-        for plan in run.sources:
-            if plan.root_path is None:
-                continue
-            canonical_root = canonical_path(plan.root_path, strict=False)
-            try:
-                relative = resolved.relative_to(canonical_root).as_posix()
-            except ValueError:
-                continue  # this path is not under this plan's root at all
-            identity = (plan.source_root_id, relative)
-            claimed.add(identity)
-            found_at[identity] = resolved
-            if plan.planned_error is not None:
-                blocked.add(plan.source_root_id)  # fail closed for THIS plan only
-            else:
-                targets.setdefault(identity, plan)
-    return _Claim(frozenset(claimed), targets, frozenset(blocked), found_at)
+    resolved_paths = (_resolve_target_path(Path(raw_path), cwd) for raw_path in paths)
+    return _merge_claims(_claim_resolved_path(run, resolved) for resolved in resolved_paths if resolved is not None)
 
 
 def _claim_identities(run: PlannedRun, identities: Sequence[Identity]) -> _Claim:
@@ -913,40 +929,64 @@ def _failed_scan_root_paths(config: AppConfig, run: PlannedRun) -> list[Path]:
     return paths
 
 
+@dataclass(frozen=True)
+class _MarkerClassification:
+    """What the marker verdict is derived from, captured once from the plan the core runs
+    with: each path's identities, where it resolved to, and the roots whose failure leaves a
+    path-without-identity unproven. Nothing is re-resolved after the core, so a symlink that
+    moves meanwhile cannot change the answer."""
+
+    claims: Mapping[Path, frozenset[Identity]]
+    resolved: Mapping[Path, Path | None]
+    unproven_roots: tuple[Path, ...]
+
+
 def index_marker_paths_locked(config: AppConfig, lease: WriterLease, paths: Sequence[Path]) -> MarkerPathsResult:
     """index_paths_locked over marker paths (canonical, absolute), with the per-path verdict
-    of C2 computed from the SAME plan and the SAME classification, never inferred by the
-    caller. A path with identities is completed iff every identity is processed or a confirmed
-    non-document. A path with no identity is completed unless it lies under a scan root whose
-    discovery failed or under an ambiguous / git_error repo: then nothing proves it belongs to
-    no source. Any unresolved path makes a would-be `succeeded` run `partial`."""
+    of C2 computed from the SAME plan and the SAME classification the core ran with (taken once,
+    before it), never inferred by the caller. A path with identities is completed iff every
+    identity is processed or a confirmed non-document. A path with no identity is completed
+    unless it lies under a scan root whose discovery failed or under an ambiguous / git_error
+    repo: then nothing proves it belongs to no source. Any unresolved path makes a would-be
+    `succeeded` run `partial`."""
     ordered = sorted(set(paths))
     for path in ordered:
         if not path.is_absolute():
             raise ValueError(f"marker path must be absolute, got {path!r}")
     inputs = frozenset(ordered)
     cwd = Path("/")
-    outcome = _run_index_claim(config, lease, lambda run: _claim_raw_paths(run, ordered, cwd))
+    captured: list[_MarkerClassification] = []
+
+    def claim_for(run: PlannedRun) -> _Claim:
+        resolved = {path: _resolve_target_path(path, cwd) for path in ordered}
+        per_path = {path: _claim_resolved_path(run, where) if where is not None else _merge_claims(()) for path, where in resolved.items()}
+        captured.append(_MarkerClassification(
+            {path: claim.claimed for path, claim in per_path.items()}, resolved,
+            (*_failed_scan_root_paths(config, run), *run.blocked_repo_paths),
+        ))
+        return _merge_claims(per_path.values())
+
+    outcome = _run_index_claim(config, lease, claim_for)
     if outcome.run is None:
         return MarkerPathsResult(outcome.result, frozenset(), inputs, {})
 
-    claims = {path: _claim_raw_paths(outcome.run, [path], cwd).claimed for path in ordered}
+    classification = captured[0]
     finished = outcome.processed | outcome.not_a_document
-    unproven_roots = [*_failed_scan_root_paths(config, outcome.run), *outcome.run.blocked_repo_paths]
     unresolved: set[Path] = set()
     for path in ordered:
-        if claims[path]:
-            settled = claims[path] <= finished
+        identities = classification.claims[path]
+        if identities:
+            settled = identities <= finished
         else:
-            where = _resolve_target_path(path, cwd) or path
-            settled = not any(_is_under(where, root) for root in unproven_roots)
+            where = classification.resolved[path] or path
+            settled = not any(_is_under(where, root) for root in classification.unproven_roots)
         if not settled:
             unresolved.add(path)
 
     result = outcome.result
     if unresolved and result.outcome == "succeeded":
         result = replace(result, outcome="partial", message=f"{len(unresolved)} marker path(s) could not be resolved")
-    return MarkerPathsResult(result, inputs - unresolved, frozenset(unresolved), claims)
+    return MarkerPathsResult(result, inputs - unresolved, frozenset(unresolved), classification.claims)
 
 
 def _preflight_existing_index(config: AppConfig) -> RunResult | None:

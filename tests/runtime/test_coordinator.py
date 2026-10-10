@@ -615,3 +615,37 @@ def test_a_busy_lock_defers_even_when_the_hand_over_cannot_launch(project, spawn
     assert (result.outcome, result.reason_code) == ("deferred", "lock_busy")
     assert result.launch is None and spawner.calls == []
     assert "cannot launch a worker" in (project.layout.logs_dir / "worker.log").read_text(encoding="utf-8")
+
+
+def test_a_marker_survives_a_symlinked_root_that_moves_during_enumeration(project, spawner, clock, put_marker, monkeypatch):
+    """The marker's verdict comes from the classification the core ran with; a root that is
+    re-pointed while the run is in flight must not turn the marker into a deletable one."""
+    import yaml
+
+    from agent_context.ownership.slug import canonical_path
+
+    first, second, link = project.root / "first", project.root / "second", project.root / "link"
+    for base, name in ((first, "a.md"), (second, "other.md")):
+        (base / "docs").mkdir(parents=True)
+        (base / "docs" / name).write_text(f"---\nname: {name}\n---\nBody.\n", encoding="utf-8")
+    link.symlink_to(first, target_is_directory=True)
+    local = yaml.safe_load(project.local_config.read_text(encoding="utf-8"))
+    local["roots"][0]["path"] = str(link / "docs")
+    project.local_config.write_text(yaml.safe_dump(local), encoding="utf-8")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+    put_marker(project.layout, canonical_path(first / "docs" / "a.md", strict=False))
+    real_enumerate = sync.enumerate_source
+
+    def repoint_then_fail(plan):
+        link.unlink()
+        link.symlink_to(second, target_is_directory=True)
+        return replace(real_enumerate(plan), files=(), error="simulated enumeration failure")
+
+    monkeypatch.setattr(sync, "enumerate_source", repoint_then_fail)
+
+    result = _run(project, spawner, clock, "manual_index")
+
+    assert result.outcome == "partial"
+    assert len(_pending_names(project)["dirty"]) == 1 and _pending_names(project)["processing"] == []
+    assert read_status(project.layout).incremental.last_result == "partial"
