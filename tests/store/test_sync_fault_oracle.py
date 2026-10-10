@@ -1,7 +1,11 @@
-"""Table-driven fault oracle (spec 8.3, restricted to the sync rows -- request/marker/
-wake-token/status-file columns belong to Plan 2b). Every row declares the
-expected RunResult (outcome, reason_code, clean), whether a new index generation was
-published, and a data assertion over the DB before/after the faulty run.
+"""Table-driven fault oracle (spec 8.3). Every row declares the expected RunResult (outcome,
+reason_code, clean), whether a new index generation was published, and a data assertion over
+the DB before/after the faulty run.
+
+Plan 2b adds the other columns of the spec table: each row is run a second time through the
+coordinator (run_writer, the path the CLI and the detached worker take) and also declares what
+becomes of the request or marker, how far consecutive_failures moves, and the observed state.
+The three "writer killed" rows need a real SIGKILL and live in tests/runtime/test_crash_matrix.py.
 """
 from __future__ import annotations
 
@@ -9,9 +13,11 @@ import shutil
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+import yaml
 
 from agent_context.config.models import (
     AppConfig,
@@ -24,6 +30,12 @@ from agent_context.config.models import (
     WakeSettings,
 )
 from agent_context.metadata.enums import Authority, RetrievalPolicy, Scope
+from agent_context.ownership.slug import canonical_path
+from agent_context.runtime.coordinator import RunRequest, run_writer
+from agent_context.runtime.observe import observe
+from agent_context.runtime.pending import new_marker, write_marker
+from agent_context.runtime.statefiles import StateLayout
+from agent_context.runtime.status import read_status
 from agent_context.store import schema, sync
 from agent_context.store.dump import canonical_dump
 
@@ -84,6 +96,10 @@ class _Prepared:
     config: AppConfig
     act: Callable[[], sync.RunResult]
     check: Callable[[_Snapshot | None, _Snapshot | None], None]
+    request: RunRequest | None = None
+    """The same fault, run through the coordinator."""
+    markers: tuple[Path, ...] = ()
+    """Paths a hook would have left markers for before the coordinator run (manual index)."""
 
 
 @dataclass(frozen=True)
@@ -96,6 +112,17 @@ class _Fault:
     published: bool
     """True iff the run must leave a NEW index generation visible to readers: for an
     existing DB, meta.index_generation grew; for a first build, the DB file now exists."""
+    request: str
+    """What is left of the manual request after the coordinator run: `deleted`, `pending`
+    (put back, same operation) or `absent` (the row has no request, e.g. manual index)."""
+    full_failures: int
+    incremental_failures: int
+    observed: tuple[str, str | None]
+    """(observed state, reason) of spec 6.7 after the run."""
+    writer: tuple[str, str | None] | None = None
+    """(outcome, reason_code) of the coordinator when it differs from the sync-level RunResult."""
+    marker: str = "none"
+    """`restored` when a marker must be back in dirty/ after the run."""
 
 
 def _approved_root(tmp_path, source_root_id="approved-memory", dirname="approved", required=True):
@@ -132,7 +159,7 @@ def _prepare_root_enumeration_failure(tmp_path, gitutil, monkeypatch):
         assert ("second", "s.md") in paths  # the failed root's old data is kept
         assert ("approved-memory", "b.md") in paths  # the healthy root still updates
 
-    return _Prepared(config, lambda: sync.reconcile(config), check)
+    return _Prepared(config, lambda: sync.reconcile(config), check, RunRequest("manual_reconcile"))
 
 
 def _prepare_single_document_parse_failure(tmp_path, gitutil, monkeypatch):
@@ -145,7 +172,7 @@ def _prepare_single_document_parse_failure(tmp_path, gitutil, monkeypatch):
         assert after.dump["documents"] == []  # the stale good version is removed
         assert [e["relative_path"] for e in after.dump["ingest_errors"]] == ["a.md"]
 
-    return _Prepared(config, lambda: sync.reconcile(config), check)
+    return _Prepared(config, lambda: sync.reconcile(config), check, RunRequest("manual_reconcile"))
 
 
 def _prepare_reconcile_write_transaction_failure(tmp_path, gitutil, monkeypatch):
@@ -162,7 +189,7 @@ def _prepare_reconcile_write_transaction_failure(tmp_path, gitutil, monkeypatch)
     def check(before, after):
         assert after.dump == before.dump  # rolled back: the old version is untouched
 
-    return _Prepared(config, lambda: sync.reconcile(config), check)
+    return _Prepared(config, lambda: sync.reconcile(config), check, RunRequest("manual_reconcile"))
 
 
 def _prepare_rebuild_existing_db_not_clean(tmp_path, gitutil, monkeypatch):
@@ -175,7 +202,7 @@ def _prepare_rebuild_existing_db_not_clean(tmp_path, gitutil, monkeypatch):
         assert after.dump == before.dump
         assert after.meta == before.meta
 
-    return _Prepared(config, lambda: sync.rebuild(config), check)
+    return _Prepared(config, lambda: sync.rebuild(config), check, RunRequest("manual_rebuild"))
 
 
 def _prepare_first_build_required_root_failure(tmp_path, gitutil, monkeypatch):
@@ -186,7 +213,7 @@ def _prepare_first_build_required_root_failure(tmp_path, gitutil, monkeypatch):
         leftovers = [p.name for p in config.local.state_dir.iterdir() if ".build-" in p.name] if config.local.state_dir.exists() else []
         assert leftovers == []
 
-    return _Prepared(config, lambda: sync.rebuild(config), check)
+    return _Prepared(config, lambda: sync.rebuild(config), check, RunRequest("manual_rebuild"))
 
 
 def _prepare_first_build_single_document_error(tmp_path, gitutil, monkeypatch):
@@ -199,7 +226,7 @@ def _prepare_first_build_single_document_error(tmp_path, gitutil, monkeypatch):
         assert after.meta["last_clean_generation"] == after.meta["index_generation"]
         assert len(after.dump["ingest_errors"]) == 1
 
-    return _Prepared(config, lambda: sync.rebuild(config), check)
+    return _Prepared(config, lambda: sync.rebuild(config), check, RunRequest("manual_rebuild"))
 
 
 def _prepare_index_paths_transaction_failure(tmp_path, gitutil, monkeypatch):
@@ -216,7 +243,10 @@ def _prepare_index_paths_transaction_failure(tmp_path, gitutil, monkeypatch):
     def check(before, after):
         assert after.dump == before.dump
 
-    return _Prepared(config, lambda: sync.index_paths(config, [tmp_path / "approved" / "a.md"], cwd=tmp_path), check)
+    return _Prepared(
+        config, lambda: sync.index_paths(config, [tmp_path / "approved" / "a.md"], cwd=tmp_path), check,
+        RunRequest("manual_index"), (canonical_path(tmp_path / "approved" / "a.md", strict=False),),
+    )
 
 
 def _prepare_repo_becomes_git_error(tmp_path, gitutil, monkeypatch):
@@ -229,7 +259,7 @@ def _prepare_repo_becomes_git_error(tmp_path, gitutil, monkeypatch):
         assert {r["source_root_id"] for r in before.dump["source_roots"]} <= {r["source_root_id"] for r in after.dump["source_roots"]}
         assert {r["repo_identity"] for r in before.dump["repos"]} <= {r["repo_identity"] for r in after.dump["repos"]}
 
-    return _Prepared(config, lambda: sync.reconcile(config), check)
+    return _Prepared(config, lambda: sync.reconcile(config), check, RunRequest("manual_reconcile"))
 
 
 def _prepare_repo_vanishes_with_incomplete_discovery(tmp_path, gitutil, monkeypatch):
@@ -249,7 +279,7 @@ def _prepare_repo_vanishes_with_incomplete_discovery(tmp_path, gitutil, monkeypa
         assert all(row in after.dump["source_roots"] for row in before.dump["source_roots"])
         assert after.dump["repos"] == before.dump["repos"]
 
-    return _Prepared(config, lambda: sync.reconcile(config), check)
+    return _Prepared(config, lambda: sync.reconcile(config), check, RunRequest("manual_reconcile"))
 
 
 def _prepare_repo_vanishes_cleanly(tmp_path, gitutil, monkeypatch):
@@ -263,7 +293,7 @@ def _prepare_repo_vanishes_cleanly(tmp_path, gitutil, monkeypatch):
         assert after.dump["source_roots"] == []
         assert after.dump["repos"] == []
 
-    return _Prepared(config, lambda: sync.reconcile(config), check)
+    return _Prepared(config, lambda: sync.reconcile(config), check, RunRequest("manual_reconcile"))
 
 
 def _prepare_older_schema_recovers_through_rebuild(tmp_path, gitutil, monkeypatch):
@@ -277,7 +307,7 @@ def _prepare_older_schema_recovers_through_rebuild(tmp_path, gitutil, monkeypatc
         assert after.meta["schema_version"] == schema.SCHEMA_VERSION
         assert [d["relative_path"] for d in after.dump["documents"]] == ["a.md"]
 
-    return _Prepared(config, lambda: sync.rebuild(config), check)
+    return _Prepared(config, lambda: sync.rebuild(config), check, RunRequest("manual_rebuild"))
 
 
 def _prepare_newer_schema_fails_closed(tmp_path, gitutil, monkeypatch):
@@ -295,22 +325,36 @@ def _prepare_newer_schema_fails_closed(tmp_path, gitutil, monkeypatch):
         finally:
             raw.close()
 
-    return _Prepared(config, lambda: sync.rebuild(config), check)
+    return _Prepared(config, lambda: sync.rebuild(config), check, RunRequest("manual_rebuild"))
 
 
 _FAULTS = (
-    _Fault("root_enumeration_failure_reconcile", _prepare_root_enumeration_failure, "partial", None, False, True),
-    _Fault("single_document_parse_failure", _prepare_single_document_parse_failure, "completed_with_errors", None, True, True),
-    _Fault("reconcile_write_transaction_failure", _prepare_reconcile_write_transaction_failure, "failed", "transaction_failed", False, False),
-    _Fault("rebuild_existing_db_not_clean", _prepare_rebuild_existing_db_not_clean, "failed", "incomplete_run", False, False),
-    _Fault("first_build_required_root_failure", _prepare_first_build_required_root_failure, "failed", "incomplete_run", False, False),
-    _Fault("first_build_single_document_error", _prepare_first_build_single_document_error, "completed_with_errors", None, True, True),
-    _Fault("index_paths_transaction_failure", _prepare_index_paths_transaction_failure, "failed", "transaction_failed", False, False),
-    _Fault("repo_becomes_git_error", _prepare_repo_becomes_git_error, "partial", None, False, False),
-    _Fault("repo_vanishes_with_incomplete_discovery", _prepare_repo_vanishes_with_incomplete_discovery, "partial", None, False, False),
-    _Fault("repo_vanishes_cleanly", _prepare_repo_vanishes_cleanly, "succeeded", None, True, True),
-    _Fault("older_schema_recovers_through_rebuild", _prepare_older_schema_recovers_through_rebuild, "succeeded", None, True, True),
-    _Fault("newer_schema_fails_closed", _prepare_newer_schema_fails_closed, "failed", "schema_newer", False, False),
+    _Fault("root_enumeration_failure_reconcile", _prepare_root_enumeration_failure, "partial", None, False, True,
+           "pending", 1, 0, ("failed", "full_sync_failed")),
+    _Fault("single_document_parse_failure", _prepare_single_document_parse_failure, "completed_with_errors", None, True, True,
+           "deleted", 0, 0, ("clean", None)),
+    _Fault("reconcile_write_transaction_failure", _prepare_reconcile_write_transaction_failure, "failed", "transaction_failed", False, False,
+           "pending", 1, 0, ("failed", "full_sync_failed")),
+    _Fault("rebuild_existing_db_not_clean", _prepare_rebuild_existing_db_not_clean, "failed", "incomplete_run", False, False,
+           "pending", 1, 0, ("failed", "full_sync_failed")),
+    _Fault("first_build_required_root_failure", _prepare_first_build_required_root_failure, "failed", "incomplete_run", False, False,
+           "pending", 1, 0, ("unavailable", "no_index")),
+    _Fault("first_build_single_document_error", _prepare_first_build_single_document_error, "completed_with_errors", None, True, True,
+           "deleted", 0, 0, ("clean", None)),
+    _Fault("index_paths_transaction_failure", _prepare_index_paths_transaction_failure, "failed", "transaction_failed", False, False,
+           "absent", 0, 1, ("failed", "incremental_failed"), marker="restored"),
+    _Fault("repo_becomes_git_error", _prepare_repo_becomes_git_error, "partial", None, False, False,
+           "pending", 1, 0, ("failed", "full_sync_failed")),
+    _Fault("repo_vanishes_with_incomplete_discovery", _prepare_repo_vanishes_with_incomplete_discovery, "partial", None, False, False,
+           "pending", 1, 0, ("failed", "full_sync_failed")),
+    _Fault("repo_vanishes_cleanly", _prepare_repo_vanishes_cleanly, "succeeded", None, True, True,
+           "deleted", 0, 0, ("clean", None)),
+    _Fault("older_schema_recovers_through_rebuild", _prepare_older_schema_recovers_through_rebuild, "succeeded", None, True, True,
+           "deleted", 0, 0, ("clean", None)),
+    # The coordinator never runs the core on a newer index (C22): the request stays untouched and
+    # the attempt is charged to full_sync once; the outcome is the same failed/schema_newer (C16 R4).
+    _Fault("newer_schema_fails_closed", _prepare_newer_schema_fails_closed, "failed", "schema_newer", False, False,
+           "pending", 1, 0, ("unavailable", "schema_newer")),
 )
 
 
@@ -330,3 +374,46 @@ def test_fault_oracle(fault, tmp_path, gitutil, monkeypatch):
     elif after is not None and after.meta["schema_version"] == before.meta["schema_version"]:
         assert (after.meta["index_generation"] > before.meta["index_generation"]) is fault.published
     prepared.check(before, after)
+
+
+class _Clock:
+    def now(self) -> datetime:
+        return datetime(2026, 10, 8, tzinfo=timezone.utc)
+
+
+def _pending_requests(layout: StateLayout) -> list[dict]:
+    return [yaml.safe_load(path.read_text(encoding="utf-8")) for path in sorted(layout.requests_pending_dir.iterdir())]
+
+
+@pytest.mark.parametrize("fault", _FAULTS, ids=lambda fault: fault.name)
+def test_fault_oracle_through_the_coordinator(fault, tmp_path, gitutil, monkeypatch):
+    prepared = fault.prepare(tmp_path, gitutil, monkeypatch)
+    config, clock, spawned = prepared.config, _Clock(), []
+    layout = StateLayout.for_config(config)
+    layout.ensure_dirs()
+    for path in prepared.markers:
+        write_marker(layout, new_marker(path, reason="test", tool=None, clock=clock))
+    before = _snapshot(config.local.db_path)
+
+    result = run_writer(config, prepared.request, spawner=spawned.append, clock=clock)
+    after = _snapshot(config.local.db_path)
+
+    assert (result.outcome, result.reason_code) == (fault.writer or (fault.outcome, fault.reason_code))
+    status = read_status(layout)
+    assert status.full_sync.consecutive_failures == fault.full_failures
+    assert status.incremental.consecutive_failures == fault.incremental_failures
+    requests = _pending_requests(layout)
+    if fault.request == "pending":
+        assert [request["operation"] for request in requests] == ["rebuild" if prepared.request.kind == "manual_rebuild" else "reconcile"]
+    else:
+        assert requests == []
+    assert [path.name for path in layout.dirty_dir.iterdir()] != [] if fault.marker == "restored" else not any(layout.dirty_dir.iterdir())
+    assert list(layout.processing_dir.iterdir()) == []
+    observation = observe(config, layout, clock=clock)
+    assert (observation.state, observation.reason) == fault.observed
+    if before is None:
+        assert (after is not None) is fault.published
+    elif after is not None and after.meta["schema_version"] == before.meta["schema_version"]:
+        assert (after.meta["index_generation"] > before.meta["index_generation"]) is fault.published
+    prepared.check(before, after)
+    assert spawned == []

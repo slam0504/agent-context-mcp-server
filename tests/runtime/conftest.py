@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import signal
 import sqlite3
+import subprocess
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -253,3 +256,100 @@ def put_marker(clock: "FakeClock") -> Callable[[StateLayout, Path], None]:
 
     return put
 
+
+# Source text prepended to every subprocess script of the concurrency and crash tests. Kill
+# points are injected HERE, by wrapping a durable boundary inside the child; src/ has no hook
+# for it (C18). All clocks in children are fixed, so token and heartbeat ages are decided by
+# the test, not by how long a loaded machine takes.
+CHILD_PRELUDE = r"""
+import json, os, signal, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from agent_context.config.loader import load_config
+
+T0 = datetime(2026, 10, 8, 0, 0, 0, tzinfo=timezone.utc)
+
+
+class FixedClock:
+    def now(self):
+        return T0
+
+
+def wait_for(path, timeout=120):
+    deadline = time.monotonic() + timeout
+    while not Path(path).exists():
+        if time.monotonic() > deadline:
+            raise SystemExit("timed out waiting for " + str(path))
+        time.sleep(0.01)
+
+
+def touch(path):
+    Path(path).write_text("1")
+
+
+def rendezvous(directory, name):
+    # Every child announces itself, then waits for the parent's go-file: a start line, not a sleep.
+    touch(Path(directory) / ("ready-" + name))
+    wait_for(Path(directory) / "go")
+
+
+def kill_after(module, name, when=lambda *args, **kwargs: True):
+    real = getattr(module, name)
+
+    def wrapper(*args, **kwargs):
+        result = real(*args, **kwargs)
+        if when(*args, **kwargs):
+            os.kill(os.getpid(), signal.SIGKILL)
+        return result
+
+    setattr(module, name, wrapper)
+
+
+class FileSpawner:
+    def __init__(self, path):
+        self.path = path
+
+    def __call__(self, token_id):
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+        os.write(fd, (token_id + "\n").encode())
+        os.close(fd)
+"""
+
+
+@pytest.fixture
+def start_child(child_env: dict[str, str]):
+    """Starts `python -c PRELUDE+body args...` with captured text pipes."""
+
+    def start(body: str, *args: object) -> subprocess.Popen:
+        return subprocess.Popen(
+            [sys.executable, "-c", CHILD_PRELUDE + body, *map(str, args)], env=child_env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+
+    return start
+
+
+@pytest.fixture
+def finish_child():
+    def finish(proc: subprocess.Popen, *, killed: bool = False, timeout: float = 180) -> str:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        if killed:
+            assert proc.returncode == -signal.SIGKILL, f"expected SIGKILL, got {proc.returncode}: {stderr}"
+        else:
+            assert proc.returncode == 0, stderr
+        return stdout
+
+    return finish
+
+
+@pytest.fixture
+def wait_for_file():
+    def wait(path: Path, timeout: float = 120) -> None:
+        deadline = time.monotonic() + timeout
+        while not Path(path).exists():
+            if time.monotonic() > deadline:
+                raise AssertionError(f"timed out waiting for {path}")
+            time.sleep(0.01)
+
+    return wait
