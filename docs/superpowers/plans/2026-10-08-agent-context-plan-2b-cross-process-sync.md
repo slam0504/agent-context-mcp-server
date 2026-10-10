@@ -20,7 +20,7 @@
 | Plan 2a（已合併，PR #4／#5／#6） | pipeline、schema、writer、rebuild／reconcile／index --paths、等價性 | 同步核心與 CLI |
 | **Plan 2b Part A（PR 1）** | Task 0–4：spec v3.7、狀態檔原語＋status＋退避、pending work 協定、observed state、wake token | 函式庫層；CLI 行為不變 |
 | **Plan 2b Part B（PR 2）** | Task 5–9：sync 層路徑 marker 分類 API、coordinator＋heartbeat、detached worker、launcher 與 CLI 改線、fault oracle 與並行／crash 整合測試 | CLI 走跨程序協定 |
-| **Plan 2b Part C（PR 3）** | Task 10：`doctor` | `agent-context doctor` |
+| **Plan 2b Part C（PR 3）** | Task 11：損壞 status 修復與 state I/O cooldown；Task 10：`doctor` | 損壞的 `status.json` 會被修復、狀態目錄持續失敗時 hook 不再每次喚醒 worker；`agent-context doctor` |
 | Plan 3 | query／MCP | 依 spec |
 | Plan 4 | hooks：payload decoder、真實 payload fixture、SessionStart `source` 過濾、hook 註冊、8.4 第 2／4／5／10 項環境驗證 | 呼叫本計畫的 launcher |
 | Plan 5 | 評估 | 依 spec |
@@ -54,7 +54,7 @@
 
 ---
 
-## 已裁決契約（審查結論：mailroom msg 1001、1004；C1–C17 由 Task 0 寫入 spec v3.7，C18 只約束本計畫的測試）
+## 已裁決契約（審查結論：mailroom msg 1001、1004；C1–C17 由 Task 0 寫入 spec v3.7，C18 只約束本計畫的測試；C24 為 Part C 的裁決，msg 1138，由 Task 11 寫入 spec）
 
 **C1 dirty marker 以 canonical 路徑為 key。** `dirty/<sha256(canonical_abs_path)>.json`，payload：`path`（canonical 絕對路徑；不存在的路徑依 Plan 2a `_resolve_target_path` 的祖先規則）、`reason`、`tool`、`created_at`。launcher 只做輕量前置過濾（位於任一 `roots[].path` 或 `scan_roots[].path` 之下，否則不建 marker）；identity 對應在 writer lease 內進行。
 
@@ -82,7 +82,7 @@
 **C7 track 狀態轉換**（取代 r1 骨架中只看 `RunResult` 的寫法）：
 - 部分範圍 reconcile 成功：`full_sync` TrackState 完全不變（`last_result`、`consecutive_failures`、`next_retry_after` 都保留），避免隱藏既有失敗。
 - `incremental.last_result` 為 `failed` 或 `partial` 都觀察為 `failed`／`incremental_failed`（spec 6.7 第 5 列 v3.7 改寫）。
-- `status.json` 無法解析：reader 回 `failed`／`status_corrupt`（唯讀，判定順序在 `unavailable` 之後、`running` 之前）；只有取得 lease 的 writer 能以 `StatusFile.initial()` 重建並寫 log；`doctor` exit 1。
+- `status.json` 無法解析：reader 回 `failed`／`status_corrupt`（唯讀，判定順序在 `unavailable` 之後、`running` 之前）；只有取得 lease 的 writer 能修復它（C24：重建、`status_generation` 以 epoch 微秒數作為 seed、不算失敗）並寫 log；`doctor` exit 1。
 
 **C8 損壞的狀態檔。**
 - request（`requests/pending/` 或可辨識為 request 的 processing 檔）無法解析 → 視為 `rebuild`／`all`／`corrupt_request`；只有該次 rebuild 成功才刪除，失敗則放回 pending 並進退避。
@@ -99,9 +99,9 @@
 **C16 coordinator 的合併 outcome（r2 審查第 6 項；r3 審查第 1、2 項補前置規則）。** 每個階段的狀態為 `ran(RunResult)`、`skipped_backoff`、`skipped_unavailable(reason)`、`not_needed` 之一；`skipped_unavailable` 表示該階段因 DB 狀態（C5）不能執行，`reason` 為 `no_index`／`schema_mismatch`／`schema_newer`。lease 內 `deferred` 依 C6 對外仍是 `deferred`。「主要階段」：`manual_reconcile`／`manual_rebuild` → full sync；`manual_index` → marker；`worker` 沒有主要階段。
 
 前置規則（runtime 執行狀態，先於下表判定）：
-- **R1** initial `running` status 實際寫入失敗 → `failed`／`state_write_failed`，`status_write_failed` 為 `"initial"`，兩個階段都沒執行；本次 release 後不做 wake election。`state_write_failed` 與 `status_write_failed`（`"initial"`／`"final"`）只在真的有一次 `write_status` 失敗時出現。
+- **R1** initial `running` status 實際寫入失敗（包括 C24 的損壞 status 修復寫入） → `failed`／`state_write_failed`，`status_write_failed` 為 `"initial"`，兩個階段都沒執行；本次 release 後不做 wake election。`state_write_failed` 與 `status_write_failed`（`"initial"`／`"final"`）只在真的有一次 `write_status` 失敗時出現。
 - **R2** final status 寫入失敗（`status_write_failed` 為 `"final"`），或 `apply_dispositions` 中途失敗（`disposition_failed`）→ outcome 依下表由核心結果決定（不把已 commit 的 DB 變更改報成失敗），但本次 release 後不做 wake election，`CoordinatorResult.launch = None`，等下一次外部觸發復原；已套用的處置不回滾，其餘留在 `processing/`，寫 log。
-- **R3** 其他 state dir I/O 失敗（`ensure_dirs`、建立 request、開啟 writer lock、讀取 `status.json`、列舉 pending、`recover_orphans`／`claim`、分支 A 建立 request、CLI 寫 marker）→ `failed`／`state_io_failed`，`status_write_failed` 為 `null`（沒有任何 status 寫入失敗），不呼叫核心，本次 release 後不做 wake election。`status.json` 讀取失敗（讀不到，不是解析失敗）必須先於 `recover_orphans` 判定，且不移動任何 pending 或 `processing/` 檔案；只有「可用」或「讀得到但無法解析」才繼續做遺留檔案的復原。
+- **R3** 其他 state dir I/O 失敗（`ensure_dirs`、建立 request、開啟 writer lock、讀取 `status.json`、列舉 pending、`recover_orphans`／`claim`、分支 A 建立 request、CLI 寫 marker）→ `failed`／`state_io_failed`，`status_write_failed` 為 `null`（沒有任何 status 寫入失敗），不呼叫核心，本次 release 後不做 wake election。`status.json` 讀取失敗（讀不到，不是解析失敗）必須先於 `recover_orphans` 判定，且不移動任何 pending 或 `processing/` 檔案；只有「可用」或「讀得到但無法解析」才繼續做遺留檔案的復原；後者先依 C24 修復。
 - **R4** 手動 `reconcile`／`rebuild` 遇到 fatal DB（C5）→ 對外一律 `failed`／`schema_newer` 或 `schema_mismatch`（exit 1，沿用 Plan 2a），不論有沒有記帳、`full_sync` 是否仍在退避；JSON 帶人工處理指示。理由：指令沒有完成使用者要求的事，而且需要人工處理，exit 0 會讓腳本把沒執行的指令當成成功。detached worker 與手動 `index --paths`（C20）維持下表的 `deferred`。
 - **R5** 同步核心（`_run_full_sync`、`index_marker_paths_locked`）丟出 `Exception`（Plan 2b 最終審查 I1；`BaseException` 不攔）→ 該階段視為 `ran(failed)`，`reason` 為 runtime 專用的 `internal_error`（不擴充 `store.sync.ReasonCode`）；記帳依 C6／C7（該階段所屬 track +1 並設定退避），`decide()` 照一般失敗放回認領的工作，錯誤堆疊寫入 worker log。heartbeat 照常停止並 join，final idle status 與處置的順序不變（C15），對外 outcome 由下表第 1 列決定為 `failed`／`internal_error`（CLI 印 JSON、exit 1，不丟錯誤堆疊）；釋放後的重新檢查照既有規則，失敗的 track 已在退避期限內，所以不會立刻再喚醒。例外訊息先轉成可編碼的字串再寫進 status。所有 `write_status` 的處理（R1、R2、分支 B）攔的是 `Exception`，不只 `OSError`，非 I/O 的錯誤（例如編碼錯誤）同樣依 R1／R2 的 `state_write_failed` 語意處理。
 
@@ -192,6 +192,23 @@
 - DB 為 `missing`／`older` 時部分範圍的手動執行是 `skipped_unavailable`，request 留在 pending，由下一個 worker 的首次建置／升級（完整範圍）認領並刪除；fatal DB 修復後與 lock 忙碌後交接給 worker 的情況，同樣由那個 worker 以略過的方式處理。
 - 手動 `reconcile --source`：維持 C10 的「建立 request 之前先驗證」；驗證之後 id 才消失、且 discovery 與 ownership 都完整時，核心略過它，request 被刪除，但因為指令指名要它，coordinator 把這一階段的結果改為 `failed`／`config_error`（exit 2）、`full_sync` 記一次失敗（核心本身的 outcome 仍用來決定 request 的處置，所以 request 不會放回）。這個清理不再依賴「這個 run 自己建立的 request」。驗證之後 id 才消失、但 discovery 或 ownership 不完整時，依第一點不略過：結果為 `partial`，request 放回 pending，不做 `config_error` 改寫。
 
+**C24 損壞 status 的修復與 state I/O cooldown（Part C；codex-reviewer 裁決，mailroom msg 1138；補充 C7、C15、C16 R1／R3；Task 11 寫入 spec 6.4、6.6、6.7、6.8）。**
+
+*修復損壞的 `status.json`*（Part B 程式碼審查確認的缺口 1）：
+- writer 取得 lease 之後，若 `status.json` 讀得到但無法解析（`StatusCorruptError`），在 `recover_orphans`、pending census 與 A／B／C 任何分支之前，先以原子寫入寫出重建的 status。不論這次執行有沒有工作。讀取失敗（`StatusUnreadableError`：EIO、EACCES 等）絕不重建、絕不覆寫，仍是 R3 的 `state_io_failed`。
+- 修復不算 `full_sync` 也不算 `incremental` 的失敗：兩條 track 都回到初始狀態，log 說明原有的退避資訊因檔案損壞而無法保留。
+- 修復寫入失敗 → R1：`failed`／`state_write_failed`、`status_write_failed: "initial"`，不呼叫任何核心，pending 與 `processing/` 的檔案都不動。
+- G2：重建後的 `status_generation` 以重建當下的 UTC Unix epoch 微秒數作為 seed（整數運算，不經浮點數；低於 JSON 安全整數上限 2^53 − 1，到 2255 年前成立），之後每次狀態轉換照常 +1。契約只有一句：`status_generation` 在同一份有效的 status 內單調遞增，損壞後重建開啟新的世代，seed 極可能與先前的值不同；**不**宣稱它一定大於損壞前無法讀取的舊值，也**不**用 epoch 秒。不從 1 重新開始（G1 被否決：會重複使用 reader 已經通知過的 `notice_key`）。
+- `wake_if_due` 分辨「解析失敗」與「讀取失敗」：DB 不是 fatal 且 status 解析失敗時，即使沒有 pending work 也啟動一個 repair worker（跳過 pending census）；DB 為 fatal 時絕不自動喚醒（手動 writer 取得 lease 時仍會修復）；讀取失敗不喚醒；既有的 token／cooldown 去重照舊。修復後條件消失，不再喚醒。
+
+*狀態無法被記錄時的 wake cooldown*（缺口 2；不新增 sidecar 檔、不寫任何 track）：
+- 觸發：detached worker 的 `CoordinatorResult` 符合下列任一項 —— `reason_code == "state_io_failed"`、`status_write_failed` 為 `"initial"` 或 `"final"`、`disposition_failed` 為真。只有 detached worker 會安裝；手動指令直接回報真正的失敗。
+- 安裝時機與形式：worker 在取得 `CoordinatorResult` 之後、`worker_main` 的 `finally` 清理自己原本的 token 之前，在 guard lock 內讀寫；cooldown 使用**新的** `token_id`，所以原 token 的所有權清理不會刪到它。token 格式相容：新增 `cooldown: true`，欄位不存在或為 false 就是一般 worker token。
+- 已有另一個未過期的 token 時不覆蓋。worker 自己的原 token 不算「另一個」：執行在取得 writer lock 之前就失敗時（建立目錄或 request、開啟 writer lock），`run_writer` 還沒釋放它，這種情況由 cooldown 取代它，否則 cooldown 永遠裝不上。
+- 寫入或 guard lock 失敗只寫 log，不取代原本的結果、不觸發另一個 worker、沒有備用檔案。
+- `try_launch` 遇到未過期的 cooldown token 不 spawn，回傳新的 `LaunchOutcome` `"cooldown"`（不是 `"already_pending"`）。
+- 到期邊界沿用 token 規則（C17）：`created_at` 與現在相差剛好 `wake.stale_seconds` 仍有效，超過才可被取代並 spawn。cooldown 時長就是 `wake.stale_seconds`，不新增設定。cooldown 不改變 `consecutive_failures` 或 `next_retry_after`。
+
 **C18 crash matrix 的注入方式（r2 審查第 5 項）。** `src/` 下的正式程式碼不得讀取環境變數來終止自己，也不得含任何測試用 kill hook。kill point 由 `tests/runtime/` 的子程序 helper 在子程序內 monkeypatch durable boundary（`write_marker`、`create_request`、`try_launch`／spawner、`reconcile_locked`／`rebuild_locked` 回傳點、處置套用函式、`write_status`）：被包住的函式完成後，由 helper 對自己送 `SIGKILL`。環境變數只用來告訴測試 helper 要 patch 哪個 boundary。
 
 **C13 Plan 4 邊界。** Plan 2b 只證明一般 POSIX detached 行為；真實 Claude Code payload、`source` 過濾、stdout 汙染與 host detach 留在 Plan 4，PR 描述明列未驗證。
@@ -207,11 +224,11 @@ src/agent_context/
 ├── runtime/
 │   ├── __init__.py
 │   ├── statefiles.py   # Part A：Clock、StateLayout、atomic_write_*、link_new、list_entries
-│   ├── status.py       # Part A：TrackOutcome、TrackState、StatusFile、read_status、write_status、backoff、record_track_outcome、常數
+│   ├── status.py       # Part A：TrackOutcome、TrackState、StatusFile、read_status、write_status、backoff、record_track_outcome、常數；Part C：StatusFile.rebuilt
 │   ├── pending.py      # Part A：PathMarker、Request、claim／merge／complete／restore／recover_orphans、pending_summary、損壞檔處理
 │   ├── observe.py      # Part A：Observation、observe、notice_key
-│   ├── wake.py         # Part A：WakeToken、try_launch、release_own_token、read_token、Spawner
-│   ├── coordinator.py  # Part B：RunRequest、CoordinatorResult、run_writer、heartbeat
+│   ├── wake.py         # Part A：WakeToken、try_launch、release_own_token、read_token、Spawner；Part C：install_cooldown、LaunchOutcome "cooldown"
+│   ├── coordinator.py  # Part B：RunRequest、CoordinatorResult、run_writer、heartbeat；Part C：損壞 status 的修復、state_not_recorded
 │   ├── worker.py       # Part B：spawn_detached、worker_main、log 上限
 │   ├── launch.py       # Part B：prefilter_path、launch_post_tool_use、launch_session_start、wake_if_pending
 │   └── doctor.py       # Part C：DoctorReport、collect、render_text、render_json
@@ -13976,6 +13993,1503 @@ git commit -m "Add the fault-oracle columns and the concurrency and crash matrix
 
 ## Part C（PR 3）
 
+### Part C 展開說明（Task 11）
+
+Part C 的 Task 11 已展開成逐步的 TDD 計畫（Task 10 `doctor` 仍是骨架，之後另行展開）。展開方式與 Part B 相同：在隔離的 git worktree（detached 於 `c7c1b7c`，即 PR #8 合併後的 main）依步驟順序重放，每個階段先套用測試、確認失敗、再套用實作、確認轉綠，最後在 Python 3.14（repo 的 `.venv`）與 3.13（`~/.cache/agent-context-py313-venv`）各跑過全套 `pytest -q -W error`；計畫中的程式碼區塊與重放用的檔案逐字相同（從本文件抽出區塊重建 worktree，再與開發時的 worktree 以 `diff -r` 比對）。閱讀方式（新檔案給完整內容、既有檔案給 unified diff、`git apply`）同 Part B 的「閱讀方式」。
+
+Task 11 的契約來自 codex-reviewer 對 Part B 程式碼審查缺口的裁決（mailroom msg 1138，已寫成 C24）：缺口 1（損壞的 `status.json`）與缺口 2（`state_io_failed` 等狀態無法被記錄時的節流）合在同一個 Task，因為兩項都動到 `status_generation` 與失敗記帳的契約，而且修復寫入失敗本身就是 cooldown 的觸發條件之一，拆成兩張票反而要在中間放一個不完整的狀態。Task 內分成兩個階段（各自先紅後綠），可以分開審查。
+
+**各階段的新增測試（pytest 項目數，含參數化）**
+
+| 階段 | 新增測試 | 其中 | 全套（Part B 結束時為 1562 個） |
+|---|---|---|---|
+| 缺口 1：修復 | 27 | `test_status_rebuilt` 8、`test_coordinator_status_repair` 12、`test_trigger_status_repair` 7；改寫 `test_coordinator_damaged` 的 1 個斷言 | 1589 |
+| 缺口 2：cooldown | 41 | `test_wake_cooldown` 21、`test_worker_cooldown` 20 | 1630 |
+
+另以變異檢查確認關鍵斷言有效：對 20 處核心邏輯各植入一個錯誤（seed 改用 epoch 秒、重建後從 1 重新開始、`wake_if_due` 忽略解析失敗、`wake_if_due` 把讀取失敗當成損壞、fatal DB 仍為損壞的 status 喚醒、`try_launch` 把 cooldown 回成 `already_pending`、`install_cooldown` 不取代 worker 自己的 token、覆蓋別人的有效 token、不寫 `cooldown` 欄位、token 存活判定的等號邊界改成嚴格小於、worker 不安裝 cooldown、cooldown 沿用原 `token_id`、`state_not_recorded` 少一個條件（三種各一）、coordinator 不做修復、修復寫入失敗後仍繼續執行、coordinator 把讀取失敗當成損壞而重建、重建用 `StatusFile.initial()`、log 文字不含「無法保留」），全部被測試抓到。
+
+**相對骨架補上的細節（不改變任何契約）**
+- 沒有新檔案：Task 11 只修改 `status.py`、`coordinator.py`、`trigger.py`、`wake.py`、`worker.py`，沒有新模組、沒有 sidecar 檔。
+- `StatusFile.rebuilt(now)` 放在 `status.py` 的資料型別上，而不是 coordinator 裡的私有函式：seed 的演算法是 status 契約的一部分，單元測試可以不經過 coordinator 直接驗證；時間以 `(now - epoch) // timedelta(microseconds=1)` 做整數除法，不經浮點數，避免捨入。
+- `_load_status` 現在回傳 `StatusFile | None`（`None` = 讀得到但無法解析），由 `_run_locked` 負責寫入修復並決定失敗時的回報；原本 log 文字的「status.json is corrupt」保留在新訊息開頭，既有測試的字串斷言不變。
+- 修復後的 run 若沒有任何工作，outcome 是 `succeeded`，沒有新的 reason code；修復只記在 worker log。
+- cooldown 的時長就是 `wake.stale_seconds`（預設 60 秒），沒有新增設定：裁決要求到期邊界沿用 token 規則，這是最直接的實作。
+- `install_cooldown` 的 guard 等待沿用 `guard_wait_ms`（launcher 的限制），不像 worker 清理自己的 token 那樣無限重試：cooldown 只是節流，裝不上只記 log。
+- `LaunchOutcome` 的新值 `"cooldown"` 也會出現在 CLI JSON 的 `launch` 欄位（手動指令遇到 lock 忙碌時，對釋放後的重新檢查可能回報它）；欄位本來就是字串，沒有 schema 變動。
+- `read_status_lenient` 保留給 lock 忙碌路徑；`wake_if_due` 改直接呼叫 `read_status`，因為它需要分辨兩種例外。
+
+**偏離骨架／裁決之處（逐條，含理由）**
+1. **cooldown 取代 worker 自己的原 token**（裁決寫「已有另一個未過期的 token 時不覆蓋」，沒有談自己的 token）：`run_writer` 在取得 writer lock 之後才釋放 worker 的 token，所以建立目錄或 request、開啟 writer lock 失敗這幾條 `state_io_failed` 路徑結束時，自己的 token 還在；按字面規則 cooldown 永遠裝不上，`writer-lock` 的測試會失敗。解法是 `install_cooldown(own_token_id=...)`：自己的 token 視為可取代，其他任何未過期的 token（worker 或 cooldown）一律不動。這個細節已寫進 C24 與 spec 6.4。
+2. **改寫一個既有測試**：`test_coordinator_damaged.py::test_a_corrupt_status_file_is_rebuilt_from_the_initial_state_and_logged` 原本斷言重建後的 `status_generation == 2`，這正是 G1（從頭開始）的行為；改成 `seed + 2`，其餘斷言不變。除此之外 Part A／B 的既有測試都不需要改。
+3. **阻擋項段落留在 Task 10 底下**：骨架把兩項驗收阻擋項寫在 Task 10 的標題下面；Task 11 完成它們，但按指示保留 Task 10 的骨架文字，只在其 Interfaces 加一行 `doctor` 要分開顯示 worker token 與 cooldown。
+
+**未驗證項目與剩餘風險（明列）**
+- 真實檔案系統故障（EIO、磁碟已滿、唯讀掛載）只以 monkeypatch 注入，沒有在真實故障的檔案系統上驗證。`wake.token` 自己也寫不進去時，cooldown 與 launcher 的 spawn 都會失敗（launcher 要先寫 token 才 spawn），所以不會有喚醒迴圈，但也沒有 cooldown 紀錄可供 `doctor` 顯示。
+- worker 在取得 `CoordinatorResult` 之後、cooldown 寫入之前被終止（`SIGKILL`）時沒有 cooldown：下一個 hook 會再啟動一個 worker，之後由它自己的結果決定。這個窗口很短，沒有加 crash 測試。
+- seed 取決於重建當下的系統時鐘：時鐘大幅回撥後再次損壞並重建，新的 seed 可能小於先前世代的值。契約只保證同一份有效 status 內單調，且 seed 極可能與舊值不同（`notice_key` 不重複）；沒有為了這個情況加額外機制。
+- 損壞的 status 在 DB 為 fatal 時不會被自動修復（沒有 worker 被喚醒）；它會留到有手動 writer 取得 lock，或 DB 修復後的第一個 hook。這是裁決的明文結果。
+
+### Task 11：損壞 status 修復與 state I/O cooldown
+
+這個 Task 完成下方 Task 10 的兩項「Part C 驗收阻擋項」（契約見 C24）。它排在 `doctor` 之前，因為兩項都動到 `status_generation` 與失敗記帳的契約，必須在 Plan 4 接上 hook 之前完成；`doctor` 之後要顯示的 `status_corrupt` 修復狀態與 cooldown 也依賴這裡的行為。
+
+**Files:**
+- Modify: `src/agent_context/runtime/status.py`（`StatusFile.rebuilt`）
+- Modify: `src/agent_context/runtime/coordinator.py`（取得 lease 後修復損壞的 status、`state_not_recorded`）
+- Modify: `src/agent_context/runtime/trigger.py`（`wake_if_due` 分辨解析失敗與讀取失敗）
+- Modify: `src/agent_context/runtime/wake.py`（token 的 `cooldown` 欄位、`LaunchOutcome` 新增 `"cooldown"`、`install_cooldown`）
+- Modify: `src/agent_context/runtime/worker.py`（worker 在結果無法被記錄時留下 cooldown）
+- Modify: `tests/runtime/test_coordinator_damaged.py`（一個斷言：重建後的 `status_generation`）
+- Create: `tests/runtime/test_status_rebuilt.py`、`tests/runtime/test_coordinator_status_repair.py`、`tests/runtime/test_trigger_status_repair.py`、`tests/runtime/test_wake_cooldown.py`、`tests/runtime/test_worker_cooldown.py`
+- Modify: `docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md`（6.4、6.6、6.7、6.8 與修訂紀錄）
+
+**Interfaces:**
+- Produces:
+  - `StatusFile.rebuilt(now: datetime) -> StatusFile`：初始狀態，`status_generation` 為 `now` 的 UTC Unix epoch 微秒數（naive 的 `now` 拒絕）。
+  - `coordinator.state_not_recorded(result: CoordinatorResult) -> bool`：`reason_code == "state_io_failed"`、`status_write_failed is not None`（`"initial"` 或 `"final"`）、`disposition_failed` 任一成立。
+  - `wake.install_cooldown(layout, wake, *, clock, own_token_id=None, log=None) -> bool`：在 guard lock 內寫入帶 `cooldown: true`、新 `token_id` 的 token；回傳是否安裝；永遠不拋例外。
+  - `WakeToken.cooldown: bool = False`；`LaunchOutcome` 新增 `"cooldown"`。
+- Consumes: `read_status`／`StatusCorruptError`／`StatusUnreadableError`（Part B）、`WriterLock`、`release_own_token`、`atomic_write_json`、`_guard`、`log_event`。
+- 行為變更：(1) 取得 lease 後讀到無法解析的 `status.json`，由寫入重建的 status 取代 Part B 的「只在記憶體重建、下一次寫入才落盤」；(2) `wake_if_due` 對無法解析的 status 在沒有 pending work 時也喚醒；(3) `try_launch` 對 cooldown token 回 `"cooldown"`。
+
+**設計要點：**
+- **修復的位置**：`_run_locked` 在釋放 worker 自己的 token 之後、`recover_orphans` 之前讀 status。三種結果：不存在 → 初始狀態（不寫）；讀得到但無法解析 → `StatusFile.rebuilt(clock.now())` 立刻 `write_status`，其後整個 run 使用這份 status；讀取失敗 → 沿用 R3 的 `state_io_failed`，不重建、不寫、不動任何 pending 或 `processing/` 檔案（Part B 審查項目 2）。修復發生在 A／B／C 分支之前，所以 fatal DB 的手動 writer、沒有任何工作的 worker、`manual_index` 都會修復它。
+- **修復不是失敗記帳**：重建的兩條 track 是 `TrackState.initial()`，`consecutive_failures` 為 0；之後的 run 照一般規則 +1。`status_generation` 的 seed 見 C24：epoch 微秒、不是秒、不從 1 開始。測試固定 `notice_key` 不會與重建前的世代重複。
+- **修復寫入失敗**：走 R1 的既有路徑（`_initial_write_failure`），不呼叫核心、不做釋放後喚醒，pending／`processing/` 檔案的內容與 mtime 都不變；這也使它成為 cooldown 的觸發條件之一。
+- **`wake_if_due`**：`StatusUnreadableError`（`StatusCorruptError` 的子類別，要先捕捉）→ 與 Part B 相同，當作沒有可用的退避資訊；其他 `StatusCorruptError` → `corrupt`。`corrupt` 且 DB 不是 fatal、也沒有 fresh 的 running writer（損壞的 status 不可能是 running）時，跳過 pending census 直接做 wake election。DB `missing` 不是 fatal，所以也會修復。修復後 status 可解析，條件消失。
+- **cooldown 的觸發與位置**：`worker._work` 在 `run_writer` 回傳之後、`worker_main` 的 `finally` 釋放原 token 之前呼叫 `install_cooldown`。`run_writer` 丟例外時沒有 `CoordinatorResult`，不安裝（`worker_main` 照舊只寫 log）。`state_not_recorded` 的三個條件互相獨立；`lock_busy`、`internal_error`、fatal DB 的 `deferred` 等其他結果都不觸發。
+- **`install_cooldown`**：整個讀寫都在 `_guard` 內。已有另一個未過期的 token（`token_id != own_token_id` 且 `_is_live`）→ 不寫、回 `False`；沒有 token、token 已過期、或就是 worker 自己的 token → 寫入新 `token_id` 的 cooldown token。`_GuardBusy` 與任何寫入例外只寫 log、回 `False`，沒有備用檔案，也不會觸發另一個 worker。
+- **`try_launch`**：既有的 `_is_live` 判定不變（`abs(now - created_at) <= stale_seconds`，等號仍有效）；活著的 token 若帶 `cooldown` 回 `"cooldown"`，否則 `"already_pending"`。過期的 cooldown 被一般 token 取代並 spawn，取代後的 token 不帶 `cooldown` 欄位。`read_token` 的 `cooldown` 欄位可省略；不是布林值視為損壞（回 `None`，與其他欄位的嚴格度一致）。
+- **不寫 track**：`install_cooldown` 只碰 `wake.token`（與 `wake.lock`）；測試比對 `status.json` 的位元組前後不變。
+
+**測試對照（裁決 → 測試）：**
+- 損壞的 status、沒有 pending work、DB 正常：恰好一個 repair worker；修復後不再喚醒 → `test_a_corrupt_status_starts_exactly_one_repair_worker_even_with_nothing_pending`、`test_after_the_repair_no_hook_wakes_another_worker`、`test_a_corrupt_status_is_repaired_even_when_there_is_nothing_to_do`、`test_a_corrupt_status_with_no_index_yet_is_still_repaired`。
+- 修復的順序（在 `recover_orphans`／`classify_db`／`pending_summary`／`claim` 之前已落盤）→ `test_the_repair_is_on_disk_before_any_other_step_of_the_run[4 個步驟]`。
+- DB fatal：不自動喚醒；手動 writer 取得 lease 仍修復 → `test_a_fatal_index_never_wakes_a_worker_for_a_corrupt_status`、`test_a_corrupt_status_is_repaired_by_a_manual_writer_on_a_fatal_index_without_charging_anyone`、`test_a_manual_reconcile_on_a_fatal_index_repairs_first_and_then_charges_its_own_failure`。
+- 讀取失敗（EIO、EACCES）不覆蓋、不喚醒 → `test_a_status_that_cannot_be_read_is_never_overwritten[EIO|EACCES]`、`test_a_status_that_cannot_be_read_does_not_wake_a_worker_when_nothing_is_pending[EIO|EACCES]`、`test_a_status_that_was_never_written_is_not_a_reason_to_wake`。
+- 修復寫入失敗：不執行核心、pending 與 `processing/` 不動 → `test_when_the_repair_cannot_be_written_nothing_runs_and_nothing_pending_moves`。
+- 修復不增加任何 track 的 `consecutive_failures`；之後從新 seed 繼續 +1；`notice_key` 不重複 → `test_the_repair_charges_neither_track_and_later_transitions_count_up_from_the_new_seed`、`test_a_rebuild_never_reuses_a_notice_key_of_the_lineage_it_replaced`、`test_status_rebuilt.py` 全部（seed 為微秒、時區、naive 拒絕、安全整數上限、write／read 往返）。
+- cooldown 的五種觸發（修復初始寫入失敗、writer-lock、status 讀取、claim、處置 rename 失敗）：cooldown 期間內連續 hook 不 spawn；邊界剛好 `stale_seconds` 仍是 cooldown，多 1 微秒就取代並 spawn；成功的 worker 最後沒有 token → `test_consecutive_hooks_within_the_cooldown_do_not_spawn_and_the_cooldown_expires_like_a_token[5 個故障]`、`test_a_worker_that_recorded_its_outcome_leaves_no_token_and_no_cooldown`。
+- 已有另一個有效 token 時不覆蓋；原 worker 的清理不會刪到 cooldown → `test_a_cooldown_does_not_overwrite_a_valid_token_another_hook_installed_meanwhile`、`test_the_original_workers_cleanup_does_not_delete_the_cooldown`，單元層：`test_a_cooldown_never_overwrites_another_live_token`、`test_a_cooldown_does_not_overwrite_a_live_cooldown_either`、`test_releasing_the_original_token_afterwards_leaves_the_cooldown_alone`、`test_the_callers_own_token_is_replaced_even_while_it_is_live`。
+- 到期邊界與 token 格式 → `test_wake_cooldown.py`（欄位可省略、非布林視為損壞、`[0|59|60]` 秒仍是 cooldown、60.001 秒取代、未來時間戳）。
+- 安裝失敗只寫 log → `test_a_cooldown_that_cannot_be_written_is_only_logged`、`test_a_guard_that_stays_busy_means_no_cooldown_and_no_exception`、`test_a_token_that_cannot_be_written_means_no_cooldown_and_no_exception`。
+- 不寫 track；只有 detached worker 安裝；觸發條件表 → `test_a_cooldown_changes_no_track`、`test_installing_a_cooldown_touches_no_other_state_file`、`test_a_manual_command_reports_its_failure_and_installs_no_cooldown`、`test_the_cooldown_is_for_runs_whose_state_could_not_be_recorded_and_nothing_else[9 列]`。
+- 階段一的 characterization：`test_trigger_status_repair.py` 與 `test_coordinator_status_repair.py` 中，讀取失敗不覆蓋、fatal 不喚醒、從未寫過的 status 不喚醒，在 Part B 的程式碼上本來就成立；它們固定既有行為，Step 2 的輸出會列出哪幾個在實作前就是綠的。
+
+- [ ] **Step 1：寫修復的測試（缺口 1）**
+
+建立 `tests/runtime/test_status_rebuilt.py`：
+
+```python
+"""StatusFile.rebuilt: the state a writer writes over a status.json it could read but not
+parse (spec 6.7)."""
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from agent_context.runtime.status import StatusFile, TrackState, read_status, write_status
+
+T = datetime(2026, 10, 8, 0, 0, 0, 123456, tzinfo=timezone.utc)
+SAFE_INTEGER = 2**53 - 1
+
+
+def test_the_generation_is_seeded_with_the_utc_epoch_in_microseconds():
+    assert StatusFile.rebuilt(T).status_generation == 1_791_417_600_123_456
+
+
+def test_the_seed_is_microseconds_not_seconds_and_not_one():
+    seed = StatusFile.rebuilt(T).status_generation
+    assert seed > 10**15
+    assert seed != int(T.timestamp())
+    assert seed not in (0, 1)
+
+
+def test_an_aware_time_in_another_zone_names_the_same_instant():
+    taipei = T.astimezone(timezone(timedelta(hours=8)))
+    assert StatusFile.rebuilt(taipei) == StatusFile.rebuilt(T)
+
+
+def test_a_naive_time_is_refused_instead_of_being_read_as_local_time():
+    with pytest.raises(ValueError):
+        StatusFile.rebuilt(T.replace(tzinfo=None))
+
+
+def test_two_rebuilds_a_microsecond_apart_get_different_seeds():
+    later = T + timedelta(microseconds=1)
+    assert StatusFile.rebuilt(later).status_generation == StatusFile.rebuilt(T).status_generation + 1
+
+
+def test_the_seed_stays_below_the_json_safe_integer_limit_for_two_centuries():
+    far_future = datetime(2254, 12, 31, tzinfo=timezone.utc)
+    assert StatusFile.rebuilt(far_future).status_generation < SAFE_INTEGER
+
+
+def test_both_tracks_start_over_and_nothing_else_is_filled_in():
+    rebuilt = StatusFile.rebuilt(T)
+    initial = StatusFile.initial()
+    assert rebuilt.full_sync == TrackState.initial() and rebuilt.incremental == TrackState.initial()
+    assert (rebuilt.run_id, rebuilt.state, rebuilt.operation, rebuilt.started_at, rebuilt.heartbeat_at) == (
+        initial.run_id, initial.state, initial.operation, initial.started_at, initial.heartbeat_at,
+    )
+
+
+def test_the_rebuilt_status_survives_a_write_and_a_read_as_a_plain_json_integer(layout):
+    write_status(layout, StatusFile.rebuilt(T))
+
+    assert read_status(layout) == StatusFile.rebuilt(T)
+    assert json.loads(layout.status.read_bytes())["status_generation"] == 1_791_417_600_123_456
+```
+
+建立 `tests/runtime/test_coordinator_status_repair.py`：
+
+```python
+"""A status.json that was read but cannot be parsed is repaired by the next writer, before
+anything else and without charging a track; one that cannot be read at all is never touched
+(spec 6.7, C24)."""
+import errno
+from dataclasses import replace
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+from agent_context.runtime import coordinator
+from agent_context.runtime.coordinator import RunRequest, run_writer
+from agent_context.runtime.observe import notice_key, observe
+from agent_context.runtime.pending import claim, create_request, new_run_id
+from agent_context.runtime.status import StatusFile, TrackState, read_status, write_status
+from agent_context.store import sync
+
+
+def _run(project, spawner, clock, kind="worker", **kwargs):
+    return run_writer(project.load(), RunRequest(kind, **kwargs), spawner=spawner, clock=clock)
+
+
+def _build(project):
+    project.write_doc("a.md")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+
+
+def _corrupt(project):
+    project.layout.status.write_text("{not json", encoding="utf-8")
+
+
+def _log(project):
+    return (project.layout.logs_dir / "worker.log").read_text(encoding="utf-8")
+
+
+def _fail_status_reads(monkeypatch, code):
+    real = Path.read_bytes
+
+    def read_bytes(self):
+        if self.name == "status.json":
+            raise OSError(code, "injected")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+
+
+@pytest.fixture
+def forbid_cores(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("the sync core must not run")
+
+    for name in ("rebuild_locked", "reconcile_locked", "index_marker_paths_locked"):
+        monkeypatch.setattr(coordinator, name, forbidden)
+
+
+def test_a_corrupt_status_is_repaired_even_when_there_is_nothing_to_do(project, spawner, clock):
+    _build(project)
+    _corrupt(project)
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code) == ("succeeded", None)
+    assert result.launch is None and spawner.calls == []
+    assert read_status(project.layout) == StatusFile.rebuilt(clock.now())
+    assert "previous backoff information could not be kept" in _log(project)
+
+
+@pytest.mark.parametrize("step", ["recover_orphans", "classify_db", "pending_summary", "claim"])
+def test_the_repair_is_on_disk_before_any_other_step_of_the_run(project, spawner, clock, monkeypatch, step):
+    _build(project)
+    _corrupt(project)
+    seen = []
+    real = getattr(coordinator, step)
+
+    def spy(*args, **kwargs):
+        seen.append(read_status(project.layout))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator, step, spy)
+
+    _run(project, spawner, clock)
+
+    assert seen and seen[0] == StatusFile.rebuilt(clock.now())
+
+
+def test_the_repair_charges_neither_track_and_later_transitions_count_up_from_the_new_seed(
+    project, spawner, clock, monkeypatch, run_result,
+):
+    _build(project)
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("x",), clock=clock)
+    _corrupt(project)
+    seed = StatusFile.rebuilt(clock.now()).status_generation
+    monkeypatch.setattr(coordinator, "reconcile_locked", lambda *a, **k: run_result("failed", "transaction_failed"))
+
+    first = _run(project, spawner, clock)
+
+    assert first.outcome == "failed"
+    status = read_status(project.layout)
+    assert status.full_sync.consecutive_failures == 1
+    assert status.incremental == TrackState.initial()
+    assert status.status_generation == seed + 2
+
+    clock.advance(31)
+    second = _run(project, spawner, clock)
+
+    assert second.outcome == "failed"
+    status = read_status(project.layout)
+    assert status.full_sync.consecutive_failures == 2
+    assert status.status_generation == seed + 4
+
+
+def test_a_rebuild_never_reuses_a_notice_key_of_the_lineage_it_replaced(project, spawner, clock, monkeypatch, run_result):
+    _build(project)
+    config = project.load()
+    monkeypatch.setattr(coordinator, "reconcile_locked", lambda *a, **k: run_result("failed", "transaction_failed"))
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("x",), clock=clock)
+    _run(project, spawner, clock)
+    before = notice_key(observe(config, project.layout, clock=clock))
+    assert before == (2, "failed", "full_sync_failed")
+
+    _corrupt(project)
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("x",), clock=clock)
+    _run(project, spawner, clock)
+    after = notice_key(observe(config, project.layout, clock=clock))
+
+    assert after[1:] == before[1:]
+    assert after[0] == StatusFile.rebuilt(clock.now()).status_generation + 2
+    assert after != before
+
+
+def test_a_corrupt_status_is_repaired_by_a_manual_writer_on_a_fatal_index_without_charging_anyone(
+    project, spawner, clock, make_db,
+):
+    make_db(project.db_path, schema_version=999)
+    project.layout.ensure_dirs()
+    _corrupt(project)
+
+    result = _run(project, spawner, clock, "manual_index")
+
+    assert (result.outcome, result.reason_code) == ("deferred", "schema_newer")
+    assert read_status(project.layout) == StatusFile.rebuilt(clock.now())
+
+
+def test_a_manual_reconcile_on_a_fatal_index_repairs_first_and_then_charges_its_own_failure(
+    project, spawner, clock, make_db,
+):
+    make_db(project.db_path, schema_version=999)
+    project.layout.ensure_dirs()
+    _corrupt(project)
+
+    result = _run(project, spawner, clock, "manual_reconcile")
+
+    assert (result.outcome, result.reason_code) == ("failed", "schema_newer")
+    status = read_status(project.layout)
+    assert status.status_generation == StatusFile.rebuilt(clock.now()).status_generation + 2
+    assert status.full_sync.consecutive_failures == 1 and status.incremental == TrackState.initial()
+
+
+@pytest.mark.parametrize("code", [errno.EIO, errno.EACCES])
+def test_a_status_that_cannot_be_read_is_never_overwritten(project, spawner, clock, monkeypatch, code, forbid_cores):
+    _build(project)
+    failure = TrackState("failed", 4, clock.now() + timedelta(seconds=400), "transaction_failed", "boom", ())
+    write_status(project.layout, replace(StatusFile.initial(), full_sync=failure))
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("x",), clock=clock)
+    before = project.layout.status.read_bytes()
+    writes = []
+    real_write = coordinator.write_status
+    monkeypatch.setattr(coordinator, "write_status", lambda layout, status: (writes.append(status), real_write(layout, status)))
+
+    with monkeypatch.context() as patch:
+        _fail_status_reads(patch, code)
+        result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code, result.status_write_failed) == ("failed", "state_io_failed", None)
+    assert writes == []
+    assert project.layout.status.read_bytes() == before
+
+
+def test_when_the_repair_cannot_be_written_nothing_runs_and_nothing_pending_moves(
+    project, spawner, clock, put_marker, monkeypatch, dir_snapshot, forbid_cores,
+):
+    _build(project)
+    project.write_doc("b.md")
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("x",), clock=clock)
+    put_marker(project.layout, project.canonical("b.md"))
+    claim(
+        project.layout, new_run_id(clock), claim_requests=True, full_scope=True, sources=None, allow_rebuild=True,
+        claim_markers=True, unknown=(),
+    )
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("y",), clock=clock)
+    put_marker(project.layout, project.canonical("a.md"))
+    _corrupt(project)
+    before = {
+        name: dir_snapshot(directory)
+        for name, directory in (
+            ("dirty", project.layout.dirty_dir), ("requests", project.layout.requests_pending_dir),
+            ("processing", project.layout.processing_dir),
+        )
+    }
+
+    def no_space(layout, status):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(coordinator, "write_status", no_space)
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code, result.status_write_failed) == ("failed", "state_write_failed", "initial")
+    assert result.launch is None and spawner.calls == []
+    assert project.layout.status.read_text(encoding="utf-8") == "{not json"
+    assert before == {
+        "dirty": dir_snapshot(project.layout.dirty_dir), "requests": dir_snapshot(project.layout.requests_pending_dir),
+        "processing": dir_snapshot(project.layout.processing_dir),
+    }
+    assert len(before["processing"]) == 2 and len(before["dirty"]) == 1 and len(before["requests"]) == 1
+
+    monkeypatch.undo()
+    recovered = _run(project, spawner, clock)
+
+    assert recovered.outcome == "succeeded"
+    assert read_status(project.layout).status_generation > StatusFile.rebuilt(clock.now()).status_generation
+```
+
+建立 `tests/runtime/test_trigger_status_repair.py`：
+
+```python
+"""wake_if_due and a status.json that cannot be parsed (spec 6.7): one repair worker is
+started even with nothing pending; a fatal index never wakes; a status that cannot even be
+read is not a reason to wake."""
+import errno
+from pathlib import Path
+
+import pytest
+
+from agent_context.runtime.launch import wake_if_pending
+from agent_context.runtime.status import StatusFile, read_status
+from agent_context.runtime.trigger import wake_if_due
+from agent_context.runtime.wake import read_token
+from agent_context.runtime.worker import worker_main
+from agent_context.store import sync
+
+
+@pytest.fixture
+def config(project):
+    return project.load()
+
+
+def _build_index(project):
+    project.write_doc("a.md")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+
+
+def _corrupt(project):
+    project.layout.ensure_dirs()
+    project.layout.status.write_text("{broken", encoding="utf-8")
+
+
+def test_a_corrupt_status_starts_exactly_one_repair_worker_even_with_nothing_pending(config, project, spawner, clock):
+    _build_index(project)
+    _corrupt(project)
+
+    assert wake_if_due(config, project.layout, spawner, clock=clock) == "spawned"
+    assert wake_if_due(config, project.layout, spawner, clock=clock) == "already_pending"
+    assert wake_if_due(config, project.layout, spawner, clock=clock) == "already_pending"
+
+    assert spawner.calls == [read_token(project.layout).token_id]
+
+
+def test_after_the_repair_no_hook_wakes_another_worker(config, project, spawner, clock):
+    _build_index(project)
+    _corrupt(project)
+    assert wake_if_pending(config, spawner=spawner, clock=clock) == "spawned"
+    token_id = spawner.calls[-1]
+
+    worker_main(project.config_dir, project.local_config, token_id, project.state_dir, clock=clock, spawner=spawner)
+
+    assert read_status(project.layout) == StatusFile.rebuilt(clock.now())
+    assert read_token(project.layout) is None
+    for _ in range(3):
+        assert wake_if_pending(config, spawner=spawner, clock=clock) is None
+    assert spawner.calls == [token_id]
+
+
+def test_a_corrupt_status_with_no_index_yet_is_still_repaired(config, project, spawner, clock):
+    _corrupt(project)
+
+    assert wake_if_due(config, project.layout, spawner, clock=clock) == "spawned"
+
+
+def test_a_fatal_index_never_wakes_a_worker_for_a_corrupt_status(config, project, spawner, clock, make_db):
+    make_db(project.db_path, schema_version=999)
+    _corrupt(project)
+
+    assert wake_if_due(config, project.layout, spawner, clock=clock) is None
+    assert wake_if_pending(config, spawner=spawner, clock=clock) is None
+    assert spawner.calls == []
+    assert project.layout.status.read_text(encoding="utf-8") == "{broken"
+
+
+@pytest.mark.parametrize("code", [errno.EIO, errno.EACCES])
+def test_a_status_that_cannot_be_read_does_not_wake_a_worker_when_nothing_is_pending(
+    config, project, spawner, clock, monkeypatch, code,
+):
+    _build_index(project)
+    project.layout.status.write_text("{}", encoding="utf-8")
+    real = Path.read_bytes
+
+    def read_bytes(self):
+        if self.name == "status.json":
+            raise OSError(code, "injected")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+
+    assert wake_if_due(config, project.layout, spawner, clock=clock) is None
+    assert spawner.calls == []
+
+
+def test_a_status_that_was_never_written_is_not_a_reason_to_wake(config, project, spawner, clock):
+    _build_index(project)
+
+    assert not project.layout.status.exists()
+    assert wake_if_due(config, project.layout, spawner, clock=clock) is None
+```
+
+`tests/runtime/test_coordinator_damaged.py` 的一個斷言（G1 的「從頭開始」改為 seed）：
+
+```diff
+diff --git a/tests/runtime/test_coordinator_damaged.py b/tests/runtime/test_coordinator_damaged.py
+--- a/tests/runtime/test_coordinator_damaged.py
++++ b/tests/runtime/test_coordinator_damaged.py
+@@ -96,7 +96,8 @@ def test_a_corrupt_status_file_is_rebuilt_from_the_initial_state_and_logged(proj
+ 
+     assert result.outcome == "succeeded"
+     status = read_status(project.layout)
+-    assert (status.state, status.status_generation, status.full_sync.last_result) == ("idle", 2, "succeeded")
++    seed = StatusFile.rebuilt(clock.now()).status_generation
++    assert (status.state, status.status_generation, status.full_sync.last_result) == ("idle", seed + 2, "succeeded")
+     assert "status.json is corrupt" in (project.layout.logs_dir / "worker.log").read_text(encoding="utf-8")
+ 
+ 
+```
+
+- [ ] **Step 2：執行並確認失敗**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest tests/runtime/test_status_rebuilt.py tests/runtime/test_coordinator_status_repair.py tests/runtime/test_trigger_status_repair.py tests/runtime/test_coordinator_damaged.py -q -W error --tb=no
+```
+
+實際輸出（節錄，省略進度符號與時間）。6 個新測試在實作前就通過，就是上面說明的 characterization 測試；`test_coordinator_damaged.py` 其餘的測試本來就通過：
+
+```text
+=========================== short test summary info ============================
+FAILED tests/runtime/test_status_rebuilt.py::test_the_generation_is_seeded_with_the_utc_epoch_in_microseconds
+FAILED tests/runtime/test_status_rebuilt.py::test_the_seed_is_microseconds_not_seconds_and_not_one
+FAILED tests/runtime/test_status_rebuilt.py::test_an_aware_time_in_another_zone_names_the_same_instant
+FAILED tests/runtime/test_status_rebuilt.py::test_a_naive_time_is_refused_instead_of_being_read_as_local_time
+FAILED tests/runtime/test_status_rebuilt.py::test_two_rebuilds_a_microsecond_apart_get_different_seeds
+FAILED tests/runtime/test_status_rebuilt.py::test_the_seed_stays_below_the_json_safe_integer_limit_for_two_centuries
+FAILED tests/runtime/test_status_rebuilt.py::test_both_tracks_start_over_and_nothing_else_is_filled_in
+FAILED tests/runtime/test_status_rebuilt.py::test_the_rebuilt_status_survives_a_write_and_a_read_as_a_plain_json_integer
+FAILED tests/runtime/test_coordinator_status_repair.py::test_a_corrupt_status_is_repaired_even_when_there_is_nothing_to_do
+FAILED tests/runtime/test_coordinator_status_repair.py::test_the_repair_is_on_disk_before_any_other_step_of_the_run[recover_orphans]
+FAILED tests/runtime/test_coordinator_status_repair.py::test_the_repair_is_on_disk_before_any_other_step_of_the_run[classify_db]
+FAILED tests/runtime/test_coordinator_status_repair.py::test_the_repair_is_on_disk_before_any_other_step_of_the_run[pending_summary]
+FAILED tests/runtime/test_coordinator_status_repair.py::test_the_repair_is_on_disk_before_any_other_step_of_the_run[claim]
+FAILED tests/runtime/test_coordinator_status_repair.py::test_the_repair_charges_neither_track_and_later_transitions_count_up_from_the_new_seed
+FAILED tests/runtime/test_coordinator_status_repair.py::test_a_rebuild_never_reuses_a_notice_key_of_the_lineage_it_replaced
+FAILED tests/runtime/test_coordinator_status_repair.py::test_a_corrupt_status_is_repaired_by_a_manual_writer_on_a_fatal_index_without_charging_anyone
+FAILED tests/runtime/test_coordinator_status_repair.py::test_a_manual_reconcile_on_a_fatal_index_repairs_first_and_then_charges_its_own_failure
+FAILED tests/runtime/test_coordinator_status_repair.py::test_when_the_repair_cannot_be_written_nothing_runs_and_nothing_pending_moves
+FAILED tests/runtime/test_trigger_status_repair.py::test_a_corrupt_status_starts_exactly_one_repair_worker_even_with_nothing_pending
+FAILED tests/runtime/test_trigger_status_repair.py::test_after_the_repair_no_hook_wakes_another_worker
+FAILED tests/runtime/test_trigger_status_repair.py::test_a_corrupt_status_with_no_index_yet_is_still_repaired
+FAILED tests/runtime/test_coordinator_damaged.py::test_a_corrupt_status_file_is_rebuilt_from_the_initial_state_and_logged
+22 failed, 19 passed
+```
+
+- [ ] **Step 3：實作修復**
+
+`src/agent_context/runtime/status.py`：
+
+```diff
+diff --git a/src/agent_context/runtime/status.py b/src/agent_context/runtime/status.py
+--- a/src/agent_context/runtime/status.py
++++ b/src/agent_context/runtime/status.py
+@@ -7,8 +7,8 @@ from __future__ import annotations
+ 
+ import json
+ import re
+-from dataclasses import dataclass
+-from datetime import datetime, timedelta
++from dataclasses import dataclass, replace
++from datetime import datetime, timedelta, timezone
+ from typing import Literal
+ 
+ from agent_context.runtime.statefiles import (
+@@ -16,6 +16,7 @@ from agent_context.runtime.statefiles import (
+     atomic_write_json,
+     format_utc,
+     parse_utc,
++    require_utc,
+ )
+ 
+ TrackName = Literal["full_sync", "incremental"]
+@@ -30,6 +31,7 @@ HEARTBEAT_STALE_SECONDS = 60
+ # nothing downstream ever does arithmetic on an absurd value.
+ _MAX_FAILURE_COUNT = 1_000_000
+ _RESULTS = ("succeeded", "completed_with_errors", "partial", "failed")
++_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -70,6 +72,18 @@ class StatusFile:
+     def initial(cls) -> StatusFile:
+         return cls(None, "idle", None, None, None, 0, TrackState.initial(), TrackState.initial())
+ 
++    @classmethod
++    def rebuilt(cls, now: datetime) -> StatusFile:
++        """What a writer writes over a status.json that was read but could not be parsed (spec 6.7).
++        Both tracks start over, and status_generation is seeded with the UTC Unix epoch in
++        microseconds instead of restarting at 0 or 1: the generation is only monotonic within one
++        valid status lineage, and a restart from a small number would reuse notice_keys that
++        readers have already shown. A microsecond seed is very likely unique per rebuild without
++        claiming to exceed the unreadable value, and stays below the JSON safe-integer limit
++        (2**53 - 1) until the year 2255."""
++        seed = (require_utc(now) - _EPOCH) // timedelta(microseconds=1)
++        return replace(cls.initial(), status_generation=seed)
++
+ 
+ class StatusCorruptError(ValueError):
+     """status.json exists but cannot be trusted (spec 6.7: observed as failed/status_corrupt)."""
+```
+
+`src/agent_context/runtime/coordinator.py`：
+
+```diff
+diff --git a/src/agent_context/runtime/coordinator.py b/src/agent_context/runtime/coordinator.py
+--- a/src/agent_context/runtime/coordinator.py
++++ b/src/agent_context/runtime/coordinator.py
+@@ -3,9 +3,9 @@ two tracks and releases (spec 5.5, 6.3, 6.4, 6.6-6.8). Every other entry point -
+ CLI commands and the detached worker -- is a thin caller of run_writer().
+ 
+ One run is: (manual commands) check sources, publish own request -> lock -> release own wake
+-token -> read status -> recover leftovers -> classify the DB, census pending work -> one of three
+-exclusive branches (A manual index on an unusable DB, B fatal DB accounting, C the normal
+-run) -> unlock -> re-check and maybe wake a worker.
++token -> read status (a corrupt one is repaired first) -> recover leftovers -> classify the DB,
++census pending work -> one of three exclusive branches (A manual index on an unusable DB,
++B fatal DB accounting, C the normal run) -> unlock -> re-check and maybe wake a worker.
+ """
+ from __future__ import annotations
+ 
+@@ -399,11 +399,28 @@ def _run_locked(
+     try:
+         # The status comes first: when it cannot be read, putting leftovers back into pending
+         # would already be a change made on top of state we do not understand.
+-        status = _load_status(layout, log)
++        status = _load_status(layout)
++    except (StatusUnreadableError, OSError) as exc:
++        log(f"cannot read the state directory, nothing was run: {exc!r}")
++        return _Locked(_io_failure(str(exc)), recheck=False)
++    if status is None:
++        # Read, but not parseable: repair it before anything else, so that the damage is gone
++        # whatever the rest of this run does, and without charging either track.
++        status = StatusFile.rebuilt(clock.now())
++        log(
++            "status.json is corrupt and was rebuilt from the initial state; its previous backoff "
++            f"information could not be kept; status_generation restarts at {status.status_generation}"
++        )
++        try:
++            write_status(layout, status)
++        except Exception as exc:
++            log(f"cannot write the repaired status, nothing was run: {exc!r}")
++            return _Locked(_initial_write_failure(str(exc)), recheck=False)
++    try:
+         recovery = recover_orphans(layout, current_run_id=run_id)
+         db_state = classify_db(config.local.db_path)
+         summary = pending_summary(layout)
+-    except (StatusUnreadableError, OSError) as exc:
++    except OSError as exc:
+         log(f"cannot read the state directory, nothing was run: {exc!r}")
+         return _Locked(_io_failure(str(exc)), recheck=False)
+     now = clock.now()
+@@ -415,17 +432,16 @@ def _run_locked(
+     return _branch_c(config, layout, lease, request, run_id, recovery.unknown, status, db_state, summary, now, clock, log)
+ 
+ 
+-def _load_status(layout: StateLayout, log: Log) -> StatusFile:
+-    """Only a file that was read and could not be parsed is rebuilt from the initial state.
+-    A read error (StatusUnreadableError) propagates: replacing a status we merely failed to
+-    read would erase every backoff."""
++def _load_status(layout: StateLayout) -> StatusFile | None:
++    """None means "read, but could not be parsed": the caller repairs it. A file that was never
++    written is the initial state. A read error (StatusUnreadableError) propagates: replacing a
++    status we merely failed to read would erase every backoff."""
+     try:
+         status = read_status(layout)
+     except StatusUnreadableError:
+         raise
+-    except StatusCorruptError as exc:
+-        log(f"status.json is corrupt, rebuilding it from the initial state: {exc}")
+-        return StatusFile.initial()
++    except StatusCorruptError:
++        return None
+     return status if status is not None else StatusFile.initial()
+ 
+ 
+```
+
+`src/agent_context/runtime/trigger.py`：
+
+```diff
+diff --git a/src/agent_context/runtime/trigger.py b/src/agent_context/runtime/trigger.py
+--- a/src/agent_context/runtime/trigger.py
++++ b/src/agent_context/runtime/trigger.py
+@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
+ from agent_context.runtime.observe import DbState, classify_db, due_tracks, is_fatal, writer_is_running
+ from agent_context.runtime.pending import create_request, pending_request_covers, pending_summary
+ from agent_context.runtime.statefiles import Clock, StateLayout
+-from agent_context.runtime.status import read_status_lenient
++from agent_context.runtime.status import StatusCorruptError, StatusUnreadableError, read_status
+ from agent_context.runtime.wake import LaunchOutcome, Spawner, try_launch
+ 
+ if TYPE_CHECKING:
+@@ -23,20 +23,30 @@ def wake_if_due(
+ ) -> LaunchOutcome | None:
+     """None when nothing is due. An unreadable state directory is reported to `log` and also
+     means "nothing to do now", and so does a wake lock or token that cannot be used: the next
+-    trigger looks again, and a caller that has already finished a run keeps that run's outcome."""
++    trigger looks again, and a caller that has already finished a run keeps that run's outcome.
++
++    A status.json that was read but cannot be parsed is itself due work (spec 6.7): one worker
++    is started to repair it even with nothing pending, unless the index is fatal. A status.json
++    that cannot be read at all is not: its content is unknown, and only a parse failure may be
++    rebuilt."""
+     try:
+-        status = read_status_lenient(layout)
++        try:
++            status, corrupt = read_status(layout), False
++        except StatusUnreadableError:
++            status, corrupt = None, False
++        except StatusCorruptError:
++            status, corrupt = None, True
+         db_state = classify_db(config.local.db_path)
+         now = clock.now()
+-        # The census parses every pending request, so the two answers that need no census come first.
++        # The census parses every pending request, so the answers that need none come first.
+         if is_fatal(db_state) or writer_is_running(status, now):
+             return None
+-        due = due_tracks(pending_summary(layout), status, db_state, now=now)
++        due = frozenset() if corrupt else due_tracks(pending_summary(layout), status, db_state, now=now)
+     except OSError as exc:
+         if log is not None:
+             log(f"cannot inspect pending work: {exc!r}")
+         return None
+-    if not due:
++    if not (corrupt or due):
+         return None
+     try:
+         return try_launch(layout, config.local.wake, spawner, clock=clock, log=log)
+```
+
+- [ ] **Step 4：執行並確認通過**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest tests/runtime/test_status_rebuilt.py tests/runtime/test_coordinator_status_repair.py tests/runtime/test_trigger_status_repair.py tests/runtime/test_coordinator_damaged.py -q -W error
+PYTHONPATH=src .venv/bin/pytest tests -q -W error
+```
+
+預期：第一行 `41 passed`；全套 `1589 passed`（Part B 結束時 1562 個，本階段新增 27 個）。
+
+- [ ] **Step 5：寫 cooldown 的測試（缺口 2）**
+
+建立 `tests/runtime/test_wake_cooldown.py`：
+
+```python
+"""The cooldown token (spec 6.4): an ordinary token with `cooldown: true`, installed by a
+worker that could not record its outcome, honoured by try_launch with its own outcome."""
+import fcntl
+import json
+import os
+from datetime import timedelta
+
+import pytest
+
+from agent_context.config.models import WakeSettings
+from agent_context.runtime.statefiles import format_utc
+from agent_context.runtime.wake import install_cooldown, read_token, release_own_token, try_launch
+
+WAKE = WakeSettings()
+
+
+def _write_token(layout, clock, *, token_id="t-1", extra=None, age=0):
+    payload = {"token_id": token_id, "owner_pid": 1234, "created_at": format_utc(clock.now() - timedelta(seconds=age))}
+    layout.wake_token.write_text(json.dumps({**payload, **(extra or {})}), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [({}, False), ({"cooldown": False}, False), ({"cooldown": True}, True), ({"cooldown": "yes"}, None), ({"cooldown": 1}, None)],
+)
+def test_the_cooldown_field_is_optional_and_only_a_boolean_counts(layout, clock, extra, expected):
+    _write_token(layout, clock, extra=extra)
+
+    token = read_token(layout)
+
+    assert (token.cooldown if token is not None else None) == expected
+
+
+def test_a_live_cooldown_is_reported_as_a_cooldown_and_spawns_nothing(layout, clock, spawner):
+    _write_token(layout, clock, extra={"cooldown": True})
+    before = layout.wake_token.read_bytes()
+
+    assert try_launch(layout, WAKE, spawner, clock=clock) == "cooldown"
+
+    assert spawner.calls == [] and layout.wake_token.read_bytes() == before
+
+
+def test_a_live_worker_token_is_still_already_pending(layout, clock, spawner):
+    _write_token(layout, clock)
+
+    assert try_launch(layout, WAKE, spawner, clock=clock) == "already_pending"
+
+
+@pytest.mark.parametrize("age", [0, 59, 60])
+def test_a_cooldown_is_still_valid_up_to_and_including_stale_seconds(layout, clock, spawner, age):
+    _write_token(layout, clock, extra={"cooldown": True})
+    clock.advance(age)
+
+    assert try_launch(layout, WAKE, spawner, clock=clock) == "cooldown"
+    assert spawner.calls == []
+
+
+def test_a_cooldown_older_than_stale_seconds_is_replaced_by_a_worker_token_and_a_worker_is_spawned(layout, clock, spawner):
+    _write_token(layout, clock, token_id="old", extra={"cooldown": True})
+    clock.advance(60.001)
+
+    assert try_launch(layout, WAKE, spawner, clock=clock) == "spawned"
+
+    token = read_token(layout)
+    assert token.token_id == spawner.calls[0] != "old"
+    assert token.cooldown is False
+    assert "cooldown" not in json.loads(layout.wake_token.read_bytes())
+
+
+def test_a_cooldown_stamped_in_the_future_beyond_stale_seconds_is_not_trusted(layout, clock, spawner):
+    _write_token(layout, clock, extra={"cooldown": True}, age=-61)
+
+    assert try_launch(layout, WAKE, spawner, clock=clock) == "spawned"
+
+
+def test_installing_a_cooldown_writes_a_fresh_flagged_token(layout, clock):
+    assert install_cooldown(layout, WAKE, clock=clock) is True
+
+    token = read_token(layout)
+    assert token.cooldown is True
+    assert token.created_at == clock.now() and token.owner_pid == os.getpid()
+    assert len(token.token_id) == 32
+    assert sorted(path.name for path in layout.root.iterdir() if path.is_file()) == ["wake.lock", "wake.token"]
+
+
+def test_a_cooldown_never_overwrites_another_live_token(layout, clock):
+    _write_token(layout, clock, token_id="other", age=10)
+    before = layout.wake_token.read_bytes()
+    lines = []
+
+    assert install_cooldown(layout, WAKE, clock=clock, own_token_id="mine", log=lines.append) is False
+
+    assert layout.wake_token.read_bytes() == before
+    assert len(lines) == 1 and "token other is still live" in lines[0]
+
+
+def test_a_cooldown_does_not_overwrite_a_live_cooldown_either(layout, clock):
+    _write_token(layout, clock, token_id="first", extra={"cooldown": True}, age=10)
+    before = layout.wake_token.read_bytes()
+
+    assert install_cooldown(layout, WAKE, clock=clock) is False
+    assert layout.wake_token.read_bytes() == before
+
+
+def test_a_stale_token_is_replaced(layout, clock):
+    _write_token(layout, clock, token_id="old", age=61)
+
+    assert install_cooldown(layout, WAKE, clock=clock) is True
+    assert read_token(layout).token_id != "old" and read_token(layout).cooldown is True
+
+
+def test_the_callers_own_token_is_replaced_even_while_it_is_live(layout, clock):
+    _write_token(layout, clock, token_id="mine", age=1)
+
+    assert install_cooldown(layout, WAKE, clock=clock, own_token_id="mine") is True
+
+    token = read_token(layout)
+    assert token.token_id != "mine" and token.cooldown is True
+
+
+def test_releasing_the_original_token_afterwards_leaves_the_cooldown_alone(layout, clock):
+    _write_token(layout, clock, token_id="mine", age=1)
+    install_cooldown(layout, WAKE, clock=clock, own_token_id="mine")
+    cooldown = layout.wake_token.read_bytes()
+
+    release_own_token(layout, "mine")
+
+    assert layout.wake_token.read_bytes() == cooldown
+
+
+def test_a_guard_that_stays_busy_means_no_cooldown_and_no_exception(layout, clock):
+    lines = []
+    with open(layout.wake_lock, "a+") as holder:
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+        assert install_cooldown(layout, WAKE, clock=clock, log=lines.append) is False
+
+    assert not layout.wake_token.exists()
+    assert lines == ["cannot install a cooldown: the wake guard stayed busy"]
+
+
+def test_a_token_that_cannot_be_written_means_no_cooldown_and_no_exception(layout, clock):
+    layout.wake_token.mkdir()
+    lines = []
+
+    assert install_cooldown(layout, WAKE, clock=clock, log=lines.append) is False
+
+    assert len(lines) == 1 and lines[0].startswith("cannot install a cooldown: ")
+
+
+def test_installing_a_cooldown_touches_no_other_state_file(layout, clock):
+    layout.status.write_text('{"keep": "me"}', encoding="utf-8")
+
+    install_cooldown(layout, WAKE, clock=clock)
+
+    assert layout.status.read_text(encoding="utf-8") == '{"keep": "me"}'
+    assert sorted(path.name for path in layout.root.iterdir() if path.is_file()) == [
+        "status.json", "wake.lock", "wake.token",
+    ]
+```
+
+建立 `tests/runtime/test_worker_cooldown.py`：
+
+```python
+"""T1 (spec 6.4, 6.6): a detached worker whose outcome could not be recorded durably leaves a
+wake cooldown, so consecutive hooks do not spawn a worker per hook against a state directory
+that keeps failing. Only the detached worker does this; no track is touched."""
+import errno
+from dataclasses import replace
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+from agent_context.runtime import coordinator
+from agent_context.runtime.coordinator import CoordinatorResult, RunRequest, run_writer, state_not_recorded
+from agent_context.runtime.launch import wake_if_pending
+from agent_context.runtime.pending import create_request, pending_summary
+from agent_context.runtime.status import StatusFile, TrackState, read_status, write_status
+from agent_context.runtime.wake import read_token, try_launch
+from agent_context.runtime.worker import worker_main
+from agent_context.store import sync
+
+
+def _log(project):
+    path = project.layout.logs_dir / "worker.log"
+    return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+def _io_error(*args, **kwargs):
+    raise OSError(errno.EIO, "I/O error")
+
+
+def _arrange(project, clock):
+    """An index, and a reconcile request waiting: every hook has a reason to wake a worker."""
+    project.write_doc("a.md")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("x",), clock=clock)
+
+
+def _start(project, spawner, clock):
+    assert try_launch(project.layout, project.load().local.wake, spawner, clock=clock) == "spawned"
+    return spawner.calls[-1]
+
+
+def _work(project, token_id, spawner, clock):
+    return worker_main(project.config_dir, project.local_config, token_id, project.state_dir, clock=clock, spawner=spawner)
+
+
+# --- the four ways a run can fail to leave its outcome behind -------------------------------------
+
+def _fault_repair_write(monkeypatch, project):
+    project.layout.status.write_text("{broken", encoding="utf-8")
+
+    def no_space(layout, status):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(coordinator, "write_status", no_space)
+
+
+def _fault_writer_lock(monkeypatch, project):
+    class BrokenLock:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            raise OSError(errno.EIO, "I/O error")
+
+        def __exit__(self, *exc_info):
+            return None
+
+    monkeypatch.setattr(coordinator, "WriterLock", BrokenLock)
+
+
+def _fault_status_read(monkeypatch, project):
+    real = Path.read_bytes
+
+    def read_bytes(self):
+        if self.name == "status.json":
+            raise OSError(errno.EIO, "I/O error")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+
+
+def _fault_claim(monkeypatch, project):
+    monkeypatch.setattr(coordinator, "claim", _io_error)
+
+
+def _fault_disposition(monkeypatch, project):
+    real_unlink = Path.unlink
+
+    def unlink(self, missing_ok=False):
+        if "--request--" in self.name:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+
+FAULTS = [
+    pytest.param(_fault_repair_write, id="repair-write"),
+    pytest.param(_fault_writer_lock, id="writer-lock"),
+    pytest.param(_fault_status_read, id="status-read"),
+    pytest.param(_fault_claim, id="claim"),
+    pytest.param(_fault_disposition, id="disposition-rename"),
+]
+
+
+@pytest.mark.parametrize("fault", FAULTS)
+def test_consecutive_hooks_within_the_cooldown_do_not_spawn_and_the_cooldown_expires_like_a_token(
+    project, spawner, clock, monkeypatch, fault,
+):
+    _arrange(project, clock)
+    original = _start(project, spawner, clock)
+    fault(monkeypatch, project)
+
+    assert _work(project, original, spawner, clock) == 0
+
+    cooldown = read_token(project.layout)
+    assert cooldown is not None and cooldown.cooldown is True and cooldown.token_id != original
+    assert "starting a wake cooldown of 60s" in _log(project)
+    config = project.load()
+    for _ in range(3):
+        assert wake_if_pending(config, spawner=spawner, clock=clock) == "cooldown"
+        clock.advance(10)
+    assert spawner.calls == [original]
+
+    clock.set(cooldown.created_at + timedelta(seconds=60))
+    assert wake_if_pending(config, spawner=spawner, clock=clock) == "cooldown"
+    assert spawner.calls == [original]
+
+    clock.set(cooldown.created_at + timedelta(seconds=60, microseconds=1))
+    assert wake_if_pending(config, spawner=spawner, clock=clock) == "spawned"
+    replacement = read_token(project.layout)
+    assert replacement.cooldown is False and replacement.token_id == spawner.calls[-1] != cooldown.token_id
+
+    monkeypatch.undo()
+    assert _work(project, replacement.token_id, spawner, clock) == 0
+
+    assert read_token(project.layout) is None
+    summary = pending_summary(project.layout)
+    assert (summary.full_sync_work, summary.incremental_work, summary.processing) == (0, 0, 0)
+    assert read_status(project.layout).state == "idle"
+
+
+def test_the_original_workers_cleanup_does_not_delete_the_cooldown(project, spawner, clock, monkeypatch):
+    _arrange(project, clock)
+    original = _start(project, spawner, clock)
+    _fault_writer_lock(monkeypatch, project)
+    assert read_token(project.layout).token_id == original
+
+    _work(project, original, spawner, clock)
+
+    token = read_token(project.layout)
+    assert token.cooldown is True and token.token_id != original
+
+
+def test_a_cooldown_does_not_overwrite_a_valid_token_another_hook_installed_meanwhile(project, spawner, clock, monkeypatch):
+    _arrange(project, clock)
+    original = _start(project, spawner, clock)
+    wake = project.load().local.wake
+    others = []
+
+    def another_hook_then_fail(layout, *, current_run_id):
+        # The worker has given up its own token by now, so a hook is free to start another worker.
+        assert try_launch(layout, wake, others.append, clock=clock) == "spawned"
+        raise OSError(errno.EIO, "I/O error")
+
+    monkeypatch.setattr(coordinator, "recover_orphans", another_hook_then_fail)
+
+    _work(project, original, spawner, clock)
+
+    token = read_token(project.layout)
+    assert token.token_id == others[0] and token.cooldown is False
+    assert "is still live" in _log(project)
+
+
+def test_a_cooldown_changes_no_track(project, spawner, clock, monkeypatch):
+    _arrange(project, clock)
+    failure = TrackState("failed", 3, clock.now() + timedelta(seconds=100), "transaction_failed", "boom", ())
+    write_status(project.layout, replace(StatusFile.initial(), status_generation=7, full_sync=failure))
+    before = project.layout.status.read_bytes()
+    original = _start(project, spawner, clock)
+    monkeypatch.setattr(coordinator, "recover_orphans", _io_error)
+
+    _work(project, original, spawner, clock)
+
+    assert read_token(project.layout).cooldown is True
+    assert project.layout.status.read_bytes() == before
+
+
+def test_a_cooldown_that_cannot_be_written_is_only_logged(project, spawner, clock, monkeypatch):
+    _arrange(project, clock)
+    project.layout.wake_token.mkdir()
+    monkeypatch.setattr(coordinator, "recover_orphans", _io_error)
+
+    assert _work(project, "no-such-token", spawner, clock) == 0
+
+    assert "cannot install a cooldown" in _log(project)
+    assert spawner.calls == [] and project.layout.wake_token.is_dir()
+
+
+def test_a_manual_command_reports_its_failure_and_installs_no_cooldown(project, spawner, clock, monkeypatch):
+    _arrange(project, clock)
+    monkeypatch.setattr(coordinator, "recover_orphans", _io_error)
+
+    for kind in ("manual_reconcile", "manual_rebuild", "manual_index"):
+        result = run_writer(project.load(), RunRequest(kind), spawner=spawner, clock=clock)
+        assert (result.outcome, result.reason_code) == ("failed", "state_io_failed")
+        assert read_token(project.layout) is None
+    assert spawner.calls == []
+
+
+def test_a_worker_that_recorded_its_outcome_leaves_no_token_and_no_cooldown(project, spawner, clock):
+    _arrange(project, clock)
+    original = _start(project, spawner, clock)
+
+    _work(project, original, spawner, clock)
+
+    assert read_token(project.layout) is None
+    assert "cooldown" not in _log(project)
+
+
+@pytest.mark.parametrize(
+    ("reason", "status_write_failed", "disposition_failed", "expected"),
+    [
+        ("state_io_failed", None, False, True),
+        ("state_write_failed", "initial", False, True),
+        (None, "final", False, True),
+        (None, None, True, True),
+        ("lock_busy", None, False, False),
+        ("internal_error", None, False, False),
+        ("schema_newer", None, False, False),
+        ("backoff", None, False, False),
+        (None, None, False, False),
+    ],
+)
+def test_the_cooldown_is_for_runs_whose_state_could_not_be_recorded_and_nothing_else(
+    reason, status_write_failed, disposition_failed, expected,
+):
+    result = CoordinatorResult("failed", reason, None, None, None, None, status_write_failed, disposition_failed)
+
+    assert state_not_recorded(result) is expected
+```
+
+- [ ] **Step 6：執行並確認失敗**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest tests/runtime/test_wake_cooldown.py tests/runtime/test_worker_cooldown.py -q -W error --tb=no
+```
+
+實際輸出（節錄；兩個檔案都因為匯入 `install_cooldown`／`state_not_recorded` 失敗而在收集階段中斷）：
+
+```text
+=========================== short test summary info ============================
+ERROR tests/runtime/test_wake_cooldown.py
+ERROR tests/runtime/test_worker_cooldown.py
+!!!!!!!!!!!!!!!!!!! Interrupted: 2 errors during collection !!!!!!!!!!!!!!!!!!!!
+2 errors
+```
+
+- [ ] **Step 7：實作 cooldown**
+
+`src/agent_context/runtime/wake.py`：
+
+```diff
+diff --git a/src/agent_context/runtime/wake.py b/src/agent_context/runtime/wake.py
+--- a/src/agent_context/runtime/wake.py
++++ b/src/agent_context/runtime/wake.py
+@@ -2,7 +2,9 @@
+ per burst of pending work, and a worker only ever removes its own token.
+ 
+ Every create / replace / delete of wake.token happens inside the guard lock (wake.lock),
+-which is held for microseconds. A launcher gives up after guard_wait_ms and leaves the
++which is held for microseconds. A token may also be a cooldown (spec 6.4): written by a worker
++that could not record its outcome durably, it keeps launchers from spawning another worker
++until it ages out like any token, and nobody owns it, so no worker ever deletes it. A launcher gives up after guard_wait_ms and leaves the
+ work pending, and its spawn-failure cleanup is bounded the same way; a worker cleaning up
+ its own token must not give up (release_own_token).
+ """
+@@ -25,7 +27,7 @@ from agent_context.runtime.statefiles import Clock, StateLayout, atomic_write_js
+ if TYPE_CHECKING:
+     from agent_context.config.models import WakeSettings
+ 
+-LaunchOutcome = Literal["spawned", "already_pending", "guard_busy", "spawn_failed"]
++LaunchOutcome = Literal["spawned", "already_pending", "cooldown", "guard_busy", "spawn_failed"]
+ 
+ _GUARD_POLL_SECONDS = 0.002
+ 
+@@ -35,6 +37,7 @@ class WakeToken:
+     token_id: str
+     owner_pid: int
+     created_at: datetime
++    cooldown: bool = False
+ 
+ 
+ class Spawner(Protocol):
+@@ -70,13 +73,17 @@ def _guard(layout: StateLayout, *, wait_seconds: float, poll_seconds: float = _G
+ 
+ def read_token(layout: StateLayout) -> WakeToken | None:
+     """Unlocked read. A token that is missing, unparseable, incomplete or carries a naive
+-    timestamp is None: all of them mean "no worker is responsible"."""
++    timestamp is None: all of them mean "no worker is responsible". `cooldown` is optional:
++    absent or false is an ordinary worker token, and anything but a boolean is damage."""
+     try:
+         data = json.loads(layout.wake_token.read_bytes())
+         token_id, owner_pid = data["token_id"], data["owner_pid"]
+         if not isinstance(token_id, str) or not token_id or isinstance(owner_pid, bool) or not isinstance(owner_pid, int):
+             return None
+-        return WakeToken(token_id, owner_pid, parse_utc(data["created_at"]))
++        cooldown = data.get("cooldown", False)
++        if not isinstance(cooldown, bool):
++            return None
++        return WakeToken(token_id, owner_pid, parse_utc(data["created_at"]), cooldown)
+     except (OSError, ValueError, KeyError, TypeError, RecursionError):
+         return None
+ 
+@@ -91,13 +98,15 @@ def try_launch(
+     layout: StateLayout, wake: WakeSettings, spawner: Spawner, *, clock: Clock, log: Callable[[str], None] | None = None,
+ ) -> LaunchOutcome:
+     """`log`, when given, receives one line for a failed spawn and one for a failed token
+-    cleanup; neither changes the returned outcome."""
++    cleanup; neither changes the returned outcome. A live cooldown token is reported as
++    "cooldown", not "already_pending": no worker is on its way, the state directory is
++    known to be failing."""
+     now = clock.now()
+     try:
+         with _guard(layout, wait_seconds=wake.guard_wait_ms / 1000):
+             existing = read_token(layout)
+             if existing is not None and _is_live(existing, now, wake.stale_seconds):
+-                return "already_pending"
++                return "cooldown" if existing.cooldown else "already_pending"
+             token = WakeToken(secrets.token_hex(16), os.getpid(), now)
+             atomic_write_json(
+                 layout.wake_token,
+@@ -122,6 +131,43 @@ def try_launch(
+     return "spawned"
+ 
+ 
++def install_cooldown(
++    layout: StateLayout, wake: WakeSettings, *, clock: Clock, own_token_id: str | None = None,
++    log: Callable[[str], None] | None = None,
++) -> bool:
++    """A worker whose outcome could not be recorded durably (spec 6.4) leaves a cooldown token:
++    a new token_id, so the cleanup of the worker's own token can never delete it, aging out
++    after stale_seconds exactly like a worker token. Everything happens inside the guard lock.
++    A live token that is not the caller's own is left alone (that worker or cooldown already
++    holds the line); the caller's own token, which a run that failed before reaching the writer
++    lease has not released yet, is replaced. Returns whether a cooldown was installed. It never
++    raises: a guard or write failure is logged and means no cooldown, and there is no fallback."""
++    now = clock.now()
++    try:
++        with _guard(layout, wait_seconds=wake.guard_wait_ms / 1000):
++            existing = read_token(layout)
++            if existing is not None and existing.token_id != own_token_id and _is_live(existing, now, wake.stale_seconds):
++                if log is not None:
++                    log(f"not installing a cooldown: token {existing.token_id} is still live")
++                return False
++            atomic_write_json(
++                layout.wake_token,
++                {
++                    "token_id": secrets.token_hex(16), "owner_pid": os.getpid(), "created_at": format_utc(now),
++                    "cooldown": True,
++                },
++            )
++    except _GuardBusy:
++        if log is not None:
++            log("cannot install a cooldown: the wake guard stayed busy")
++        return False
++    except Exception as exc:
++        if log is not None:
++            log(f"cannot install a cooldown: {exc!r}")
++        return False
++    return True
++
++
+ def _delete_token_if_owned(layout: StateLayout, token_id: str) -> None:
+     """Caller holds the guard lock."""
+     current = read_token(layout)
+```
+
+`src/agent_context/runtime/coordinator.py`：
+
+```diff
+diff --git a/src/agent_context/runtime/coordinator.py b/src/agent_context/runtime/coordinator.py
+--- a/src/agent_context/runtime/coordinator.py
++++ b/src/agent_context/runtime/coordinator.py
+@@ -337,6 +337,15 @@ def _refuse_unknown_sources(config: AppConfig, sources: tuple[str, ...]) -> Coor
+     return None
+ 
+ 
++def state_not_recorded(result: CoordinatorResult) -> bool:
++    """C24: a run that could not leave its outcome in the state directory -- a state I/O failure,
++    a status write that failed, or dispositions that could not all be applied -- will fail the
++    same way on the next trigger, so a detached worker follows it with a wake cooldown."""
++    return (
++        result.reason_code == "state_io_failed" or result.status_write_failed is not None or result.disposition_failed
++    )
++
++
+ def _release_token(layout: StateLayout, token_id: str, log: Log) -> None:
+     try:
+         release_own_token(layout, token_id)
+```
+
+`src/agent_context/runtime/worker.py`：
+
+```diff
+diff --git a/src/agent_context/runtime/worker.py b/src/agent_context/runtime/worker.py
+--- a/src/agent_context/runtime/worker.py
++++ b/src/agent_context/runtime/worker.py
+@@ -9,10 +9,11 @@ import subprocess
+ import sys
+ import traceback
+ from collections.abc import Sequence
++from functools import partial
+ from pathlib import Path
+ 
+ from agent_context.runtime.statefiles import SYSTEM_CLOCK, Clock, StateLayout
+-from agent_context.runtime.wake import Spawner, read_token, release_own_token
++from agent_context.runtime.wake import Spawner, install_cooldown, read_token, release_own_token
+ from agent_context.runtime.worklog import log_event, open_capped_log
+ 
+ 
+@@ -82,12 +83,24 @@ def _work(
+                 f"worker start took {elapsed:.1f}s, over wake.spawn_timeout_seconds={config.local.wake.spawn_timeout_seconds}",
+             )
+ 
+-    from agent_context.runtime.coordinator import RunRequest, run_writer
++    from agent_context.runtime.coordinator import RunRequest, run_writer, state_not_recorded
+ 
+     if spawner is None:
+         spawner = spawn_detached(("--config-dir", str(config_dir), "--local-config", str(local_config)), layout)
+-    run_writer(
++    result = run_writer(
+         config,
+         RunRequest("worker", wait_seconds=config.local.wake.lock_wait_seconds, token_id=token_id),
+         spawner=spawner, clock=clock,
+     )
++    if state_not_recorded(result):
++        # Before worker_main releases this worker's own token: the cooldown is a different token,
++        # so that release cannot delete it, and there is no moment without a token in between.
++        log_event(
++            layout, clock,
++            f"the outcome could not be recorded (reason={result.reason_code} "
++            f"status_write_failed={result.status_write_failed} disposition_failed={result.disposition_failed}), "
++            f"starting a wake cooldown of {config.local.wake.stale_seconds}s",
++        )
++        install_cooldown(
++            layout, config.local.wake, clock=clock, own_token_id=token_id, log=partial(log_event, layout, clock),
++        )
+```
+
+- [ ] **Step 8：執行並確認通過**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest tests/runtime/test_wake_cooldown.py tests/runtime/test_worker_cooldown.py -q -W error
+PYTHONPATH=src .venv/bin/pytest tests/runtime -q -W error
+```
+
+預期：第一行 `41 passed`；第二行 `758 passed`。
+
+- [ ] **Step 9：全套測試與重複執行**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest -q -W error
+PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
+```
+
+預期：兩個環境都是 `1630 passed`。
+
+並行與時序相關的測試各重複 3 次（兩個環境都要）：
+
+```bash
+for i in 1 2 3; do
+  PYTHONPATH=src .venv/bin/pytest tests/runtime/test_wake.py tests/runtime/test_wake_multiprocess.py tests/runtime/test_wake_cooldown.py tests/runtime/test_worker.py tests/runtime/test_worker_detached.py tests/runtime/test_worker_cooldown.py tests/runtime/test_coordinator.py tests/runtime/test_coordinator_status_repair.py tests/runtime/test_trigger_status_repair.py tests/runtime/test_concurrency.py tests/runtime/test_crash_matrix.py -q -W error
+  PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest tests/runtime/test_wake.py tests/runtime/test_wake_multiprocess.py tests/runtime/test_wake_cooldown.py tests/runtime/test_worker.py tests/runtime/test_worker_detached.py tests/runtime/test_worker_cooldown.py tests/runtime/test_coordinator.py tests/runtime/test_coordinator_status_repair.py tests/runtime/test_trigger_status_repair.py tests/runtime/test_concurrency.py tests/runtime/test_crash_matrix.py -q -W error
+done
+```
+
+預期：六次執行（每個環境各三次）每次都是 `170 passed`。
+
+另外確認變更範圍：
+
+```bash
+git status --short
+git diff --stat -- src
+```
+
+預期：`src` 的變更只有 `runtime/` 底下的 `status.py`、`coordinator.py`、`trigger.py`、`wake.py`、`worker.py`；測試只有上述 5 個新檔與 `test_coordinator_damaged.py` 的一個斷言。
+
+- [ ] **Step 10：更新 spec v3.7（對應 C24）**
+
+行為寫法，不寫實作名稱：6.4 補冷卻 token（觸發條件、`cooldown` 欄位、新的 token_id、不覆蓋有效 token、失敗只寫 log、launcher 回報「冷卻中」、只有 detached worker 寫入）與釋放後重新檢查要把「無法解析的 status」算進去；6.6 補修復寫入失敗的歸類，並指出哪些失敗會留下冷卻；6.7 補修復流程、seed、讀取失敗不是損壞、自動喚醒的條件；6.8 補冷卻不是退避；修訂紀錄補一行。
+
+```diff
+diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md b/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md
+--- a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md
++++ b/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md
+@@ -690,7 +690,7 @@ track 歸屬：可解析的 request、損壞的 request、損壞的 marker、檔
+ 
+ 1. Writer 完成工作後先釋放 lock。
+ 2. 釋放後重新列出 `dirty/`、`requests/pending/` 與遺留的 `processing/*`。
+-3. 依 6.3 的到期判定：DB 不是 fatal，且有對應 track 已過退避期限（6.8）的 pending work 時，依下方的 wake token 規則啟動 detached worker。最後的 status 寫入失敗或套用處置失敗（6.6）時，本次不做這項喚醒，等下一次外部觸發。
++3. 依 6.3 的到期判定：DB 不是 fatal，且有對應 track 已過退避期限（6.8）的 pending work，或 `status.json` 無法解析（6.7）時，依下方的 wake token 規則啟動 detached worker。最後的 status 寫入失敗或套用處置失敗（6.6）時，本次不做這項喚醒，等下一次外部觸發。
+ 
+ 任何在步驟 2 之前出現的 marker 或 request 會被這次檢查看到；在步驟 2 之後出現的，其 launcher 在寫完檔案後才做喚醒判斷，此時 writer 已釋放 lock，launcher 依下方的 wake token 規則自行啟動 worker，或發現已有未過期的 token，由該 worker 負責：該 worker 取得 lock 後會處理它，等待逾時時會重新列出 pending work（見下方「Worker」）。退避期限內的工作除外，留待期限過後的下一次觸發（6.8）。因此 pending work 不會在沒有任何程序負責的情況下留下。
+ 
+@@ -698,18 +698,23 @@ track 歸屬：可解析的 request、損壞的 request、損壞的 marker、檔
+ 
+ `state/wake.token` 表示「已有 worker 負責處理 pending work」。為了避免舊 worker 刪到新 worker 的 token，token 具有所有權，所有建立、過期取代與刪除動作都必須在 guard lock 內完成：
+ 
+-- Token 內容：`token_id`（隨機值）、`owner_pid`、`created_at`。
++- Token 內容：`token_id`（隨機值）、`owner_pid`、`created_at`；冷卻 token（見下方）另帶 `cooldown: true`，欄位不存在或為 false 就是一般的 worker token。
+ - Token 寫入在 guard lock 內以「寫入暫存檔再 rename 成 `wake.token`」完成，確保讀者只會看到完整內容。若程序中途結束留下無法解析、欄位不完整，或 `created_at` 沒有 UTC offset 的 token，下一個 launcher 在 guard lock 內視其為失效並直接取代。
+ - Guard lock：`state/wake.lock`，與 writer lock 分開，只在讀取並修改 `wake.token` 的極短期間持有。依用途有不同的等待規則：
+   - **Launcher 的啟動嘗試**（hook、writer 釋放後重新檢查）：最多等 `guard_wait_ms`（預設 50 ms），取不到就放棄這次啟動，pending work 保留，由下一次觸發處理。
+   - **持有 token 的 worker 清理自己的 token**：這是必要清理，不得在 50 ms 後放棄。worker 以短間隔重試取得 guard lock，直到刪除自己的 token，或確認 `wake.token` 已被其他 `token_id` 取代（或已不存在）為止。否則留下未過期的舊 token，會讓後續 launcher 誤以為已有 worker 待命而不啟動。
+ - **啟動 worker**：在 guard lock 內讀取 `wake.token`。
+   - 不存在：寫入新 token（新的 `token_id`），釋放 guard lock 後啟動 detached worker，並以參數把 `token_id` 傳給 worker。
+-  - 存在且未過期：不啟動。
++  - 存在且未過期：不啟動；未過期的是冷卻 token 時，回報原因為「冷卻中」，與「已有 worker 負責」（未過期的一般 token）區分。
+   - 存在且已過期（`created_at` 超過 `stale_seconds`）：以新 token 取代，再啟動 worker。
+ - **刪除 token**：一律在 guard lock 內讀取 `wake.token`，只有 `token_id` 等於自己持有的值時才刪除；不相等表示 token 已被取代，不做任何動作。
+ - **Worker**：以設有上限的方式等待 writer lock（`lock_wait_seconds`）。取得 lock 後依上述規則刪除自己的 token，再處理 pending work，最後依上方流程釋放並重新檢查。等待逾時時：先依上述規則刪除自己的 token，再重新列出 pending work；DB 不是 fatal 且有對應 track 已過退避期限的工作時，再做一次完整的 wake token 規則（同樣受 `guard_wait_ms` 限制），然後結束，pending work 保留。這一步避免「釋放 lock 的 writer 看到舊 token 而不啟動，緊接著等待中的 worker 逾時並刪除 token」造成 pending work 無人負責。
+ - **啟動失敗**：launcher 啟動 detached worker 失敗時，只能依上述規則刪除自己剛建立的 token。
++- **喚醒冷卻**：狀態目錄持續不可用時，worker 無法把結果持久記錄下來（沒有 `next_retry_after` 可以擋住下一次觸發），每次 hook 都會再啟動一個 worker 重試。因此 detached worker 在執行結束時，若符合下列任一項（6.6），就在 guard lock 內留下一個冷卻 token：狀態目錄 I/O 失敗（`state_io_failed`）、開始時或最後的 status 寫入失敗，或套用處置中途失敗。
++  - 冷卻 token 使用新的 `token_id`，並在 worker 清理自己原本的 token 之前寫入，所以原 worker 的清理不會刪掉它；存活規則與一般 token 相同（`created_at` 與現在相差剛好 `stale_seconds` 仍有效，超過才失效，失效後可被取代並啟動 worker）。
++  - 已有另一個未過期的 token 時不覆蓋；worker 自己的原 token（執行在取得 writer lock 之前就失敗時還沒被釋放）則由冷卻 token 取代。
++  - 寫入或 guard lock 失敗只寫 log，不改變這次執行的結果，也不啟動另一個 worker，沒有備用檔案。
++  - 只有 detached worker 會寫入冷卻；手動指令直接回報實際的失敗。冷卻不寫入任何 track，不改變 `consecutive_failures` 或 `next_retry_after`，與 6.8 的退避各自獨立；期滿後下一次觸發照常判斷是否啟動 worker。
+ - 被暫停後恢復的舊 worker，即使 token 已被取代，仍可能取得 writer lock 並處理 pending work；writer lock 保證同一時間只有一個 writer，因此不影響正確性。
+ 
+ 設定值：
+@@ -784,9 +789,12 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關
+ 
+ - 開始時寫入 `running` status 失敗：不執行任何同步核心，outcome 為 `failed`、`reason_code: state_write_failed`，回報中標明是開始時的 status 寫入失敗，本次結束後不做 6.4 的喚醒。
+ - 最後的 status 寫入失敗，或套用處置中途失敗：outcome 仍依下方的合併規則由同步核心的結果決定（不把已 commit 的 DB 變更改報成失敗），但本次結束後不做喚醒，等下一次外部觸發復原；已套用的處置不回退，其餘檔案留在 `processing/`，並寫入 log。
++- 修復損壞 `status.json` 的寫入失敗（6.7）：視為開始時的 status 寫入失敗，同樣不執行任何同步核心，也不移動任何 pending 或 `processing/` 檔案。
+ - 其他狀態目錄的 I/O 失敗（建立目錄或 request、開啟 lock、讀取 `status.json`、列舉 pending、放回遺留檔案、認領）：不執行任何同步核心，outcome 為 `failed`、`reason_code: state_io_failed`，回報中不標示 status 寫入失敗（沒有任何 status 寫入失敗），本次結束後不做喚醒。`status.json` 讀取失敗（讀不到，而不是解析失敗）時，必須在動任何 pending 或 `processing/` 檔案之前結束，包括不放回上一個 writer 遺留的 `processing/` 檔案。
+ - 同步核心丟出它沒有轉成結果的未預期例外（例如 `db_path` 的上層目錄不存在或不可寫）：該階段視為已執行且 `failed`，`reason_code: internal_error`。依 6.8 對該階段所屬的 track 記一次失敗並設定退避，認領的工作放回 pending，status 回到 `idle`（不停在 `running`），完整的錯誤堆疊寫入 log。指令以 `failed`（exit 1）結束並印出 JSON，不輸出錯誤堆疊。結束後的重新檢查照一般規則：該 track 已在退避期限內，不會立刻再喚醒 worker。
+ 
++上述的狀態目錄 I/O 失敗、任何一次 status 寫入失敗，以及處置套用失敗，都表示這次執行無法把結果持久記錄在狀態目錄，下一次觸發很可能以同樣方式失敗；detached worker 因此依 6.4 留下喚醒冷卻。
++
+ **合併 outcome**：一次執行可能包含 full-sync 與 marker 兩個階段，每個階段的狀態為「已執行」（帶有上方的結果分類）、`skipped_backoff`（仍在退避期限內）、`skipped_unavailable`（因 DB 狀態而不能執行，原因為 `no_index`、`schema_mismatch` 或 `schema_newer`），或 `not_needed`（沒有工作）。「主要階段」：手動 `reconcile`／`rebuild` 為 full-sync 階段，手動 `index --paths` 為 marker 階段，detached worker 沒有主要階段。對外 outcome 依序套用第一條成立的規則：
+ 
+ | 順序 | 條件 | outcome | reason_code |
+@@ -817,7 +825,7 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關
+ 
+ Writer 以原子方式更新 `state/status.json`，內容包含：`run_id`、`state`（`idle`／`running`）、`operation`、`started_at`、`heartbeat_at`、`status_generation`，以及 `full_sync`、`incremental` 兩條 track 各自的 `last_result`、`consecutive_failures`、`next_retry_after`、失敗原因（`full_sync` 另有 `failed_sources`）。不能只靠 PID 判斷 worker 是否存活。
+ 
+-`status_generation` 只在 writer 寫入狀態轉換時遞增（開始執行、結束並寫入結果）；heartbeat 更新**不**遞增。
++`status_generation` 只在 writer 寫入狀態轉換時遞增（開始執行、結束並寫入結果）；heartbeat 更新**不**遞增。它只在同一份有效的 status 內單調遞增；損壞後重建會開啟新的世代（見下方）。
+ 
+ 兩條 track 的 `last_result` 只由各自的工作更新，規則見 6.6。
+ 
+@@ -843,7 +851,13 @@ Writer 以原子方式更新 `state/status.json`，內容包含：`run_id`、`st
+ 
+ Reader（hook、MCP、search CLI）只能讀 status、request 與 marker，**不能**嘗試取得 flock，也不能改寫任何狀態檔；若用 flock 檢查是否有 writer，reader 短暫持有 lock 的瞬間會讓真正的 writer 因取不到 lock 而延後。`stale_worker` 只是唯讀判斷，下一個真正取得 writer lock 的程序負責復原 `processing/*`、更新正式狀態並執行重試。Heartbeat 逾時門檻必須高於正常更新間隔，並在實際的睡眠與喚醒情境中測試。
+ 
+-`status.json` 無法解析時，reader 回報 `failed`／`status_corrupt`，不改動任何檔案；只有取得 writer lock 的程序能以初始狀態重建它並寫入 log。`doctor` 在這個狀態下 exit 1。
++`status.json` 無法解析（讀得到內容，但解析失敗）時，reader 回報 `failed`／`status_corrupt`，不改動任何檔案；`doctor` 在這個狀態下 exit 1。只有取得 writer lock 的程序能修復它：
++
++- 修復發生在取得 lock 之後、放回遺留的 `processing/` 檔案、盤點 pending work 與任何階段之前，不論這次執行有沒有工作：以原子寫入的方式寫出重建的 status，兩條 track 都回到初始狀態，並在 log 說明原有的退避資訊因檔案損壞而無法保留。修復不算 `full_sync` 也不算 `incremental` 的失敗，兩條 track 的 `consecutive_failures` 都不增加。
++- 重建後的 `status_generation` 以重建當下的 UTC Unix epoch 微秒數作為 seed（不是秒，也不從 1 重新開始），之後每次狀態轉換照常加 1。重建開啟新的世代，seed 極可能與先前的值不同，但不保證大於損壞前無法讀取的舊值。不從 1 重新開始，是因為這會重複使用 reader 已經通知過的 `notice_key`。seed 低於 JSON 的安全整數上限（2^53 − 1）。
++- 修復的寫入失敗，視為開始時的 status 寫入失敗（6.6）：不執行任何同步核心，pending 與 `processing/` 的檔案都不動。
++- 讀不到內容（EIO、EACCES 等讀取失敗）不是損壞：內容未知，不得重建或覆寫（否則會忘記所有退避），依 6.6 的 `state_io_failed` 處理。
++- 自動喚醒（6.4）：`status.json` 無法解析、而且 DB 不是 fatal 時，即使沒有 pending work，也依一般的 wake token 與冷卻規則啟動一個 worker 來修復。DB 為 fatal 時不自動喚醒，但手動指令取得 writer lock 時仍會修復。修復之後這個條件消失，不會再喚醒。
+ 
+ **唯讀探測的檔案副作用**：reader 與 launcher 判定 DB 狀態時，採用兩階段判定：先以 immutable 連線只確認主檔是否帶有本工具的 `meta`，再以 `mode=ro` 連線讀取 schema version 與 journal mode。保證如下：
+ 
+@@ -872,6 +886,7 @@ delay = min(base_delay * 2^(consecutive_failures - 1), max_delay)
+ - 手動 `index --paths` 取得 lock 時，若 `incremental` 仍在退避期限內，只留下 marker，不處理，回報 `deferred`／`backoff`。
+ - 系統沒有計時器：退避期限到了之後，要等下一次 PostToolUse、`UserPromptSubmit` 或 SessionStart 觸發才會啟動 worker。
+ - 自動事件不能帶 `--ignore-backoff`。
++- 喚醒冷卻（6.4）不是退避：它不改變任何 track 的 `consecutive_failures` 或 `next_retry_after`，與退避期限各自獨立判斷；冷卻期間內的自動觸發不啟動 worker。
+ - 手動執行 `agent-context reconcile --ignore-backoff` 或 `agent-context rebuild --ignore-backoff` 可以略過等待；在同一次持有 lock 的期間，`full_sync` 與後續 marker 階段的 `incremental` 兩條 track 都略過退避。`index --paths` 沒有這個旗標。
+ - 時鐘不一致：`next_retry_after` 比現在晚超過 `max_delay`（時鐘回撥或損壞的未來時間戳）時視為已到期；剛好等於 `max_delay` 仍未到期。未來的時間戳本身不增加失敗次數。
+ 
+@@ -1249,6 +1264,7 @@ eval/
+   - Plan 2b 最終審查後的補充：6.6 新增 `internal_error`（同步核心丟出未預期的例外）：該階段記一次 `failed` 並設定退避、認領的工作放回、status 回到 `idle`、錯誤堆疊寫入 log，指令以 `failed`（exit 1）結束；status 寫入發生任何錯誤（不只 I/O 錯誤）都依 `state_write_failed` 處理。
+   - Plan 2b Part B 程式碼審查後的補充（codex-reviewer）：6.9 第 1 步由「建立 request」改為「確保有一筆 pending request 涵蓋這次需求」，已有涵蓋的 pending request 時不重複建立，`processing/` 內的 request 不算涵蓋，使 fatal DB 或持續部分失敗時連續的 SessionStart 不會讓 request 無限累積。
+   - Plan 2b Part B 文件同步後的補充：6.7 規定寫入 `status.json` 的每個自由文字欄位，其中的 lone surrogate code point 在序列化時一律替換為 U+FFFD，其他 Unicode 原樣保留；原本只在 `internal_error` 的訊息上處理，現在涵蓋所有自由文字欄位。
++  - Plan 2b Part C 審查後的補充（codex-reviewer）：6.7 規定無法解析的 `status.json` 由下一次取得 writer lock 的執行在做任何其他事之前修復，不論有沒有工作；兩條 track 回到初始狀態且不算失敗，重建後的 `status_generation` 以 UTC Unix epoch 微秒數作為 seed 而不是從 1 重新開始；讀不到內容不是損壞，不得重建；無法解析且 DB 不是 fatal 時，沒有 pending work 也會啟動一個 worker 修復。6.4、6.6、6.8 新增喚醒冷卻：detached worker 的執行因狀態目錄 I/O 失敗、status 寫入失敗或處置套用失敗而無法持久記錄結果時，留下帶 `cooldown` 標記的 token，期間內 launcher 不啟動 worker，不改變任何 track。
+ 
+ - v3.6（2026-10-08）：依真實資料量測結果修正（使用者決定）。
+   - 3.7：ownership resolver 指紋的拓撲部分，從「整個 slug index」縮小為「該文件自己的 `claude_slug` 對應的 slug」。每列納入 canonical 目錄字串；pre-read slug 與 `parse()` 的 hint 共用同一個 adapter 方法，每個 adapter 都要明確實作（codex-reviewer msg 993）。v3.5 的做法在真實資料上，每次執行都要對約 20,000 個目錄執行 git（約 505 秒）；這只涉及被引用的 slug，正確性不變。
+```
+
+```bash
+spec=docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md
+grep -nE 'install_cooldown|StatusFile|LaunchOutcome|try_launch|state_not_recorded|coordinator|lease' $spec
+zhtw-mcp lint $spec | tail -4
+```
+
+預期：`grep` 沒有輸出（spec 只寫行為，不寫實作名稱）；`zhtw-mcp lint` 的 issue 數與修改前相同（88，皆為既有的用詞慣例與提示）。
+
+- [ ] **Step 11：commit**
+
+```bash
+git add src/agent_context/runtime tests/runtime docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md
+git commit -m "Repair a corrupt status.json and cool down wakes when state cannot be recorded" -m "The writer that takes the lease rebuilds an unparseable status.json first, without charging either track and with status_generation seeded from the epoch in microseconds. A detached worker whose outcome could not be recorded leaves a cooldown token so consecutive hooks stop spawning workers."
+```
+
+---
+
 ### Task 10：`doctor`
 
 **Part C 驗收阻擋項（必須在 Plan 4 接上 hook 之前完成）：** 下列兩項是 Part B 程式碼審查（codex-reviewer）確認、刻意留給 Part C 的缺口，兩項都會動到 `status_generation` 與失敗記帳（failure accounting）的契約（C6／C15／C16／C22 與 spec 6.6、6.7），所以不能在 Plan 4 之後才補：
@@ -13995,6 +15509,7 @@ git commit -m "Add the fault-oracle columns and the concurrency and crash matrix
 - discovery 變化：對目前設定執行 `discover_repos`（spec 3.3：discovery 只在 reconcile 與 `doctor` 執行），與 DB `repos` 表比對，回報新增、消失、歸屬改變與 `ambiguous`；DB 沒有 manifest 時回報「尚無 baseline」，不把所有 repo 報成異常。
 - 建議指令：`unavailable`／`no_index` → `agent-context rebuild`；`unavailable`／`schema_mismatch`（外來或損壞 DB）→ 人工確認後移除的指示；`unavailable`／`schema_mismatch`（可辨識的較舊版本）→ `agent-context rebuild`；`unavailable`／`schema_newer` → 說明不可降版，請改用較新版本的 agent-context，或人工確認後移除 DB 再 rebuild；`full_sync_failed` → 檢視原因後 `agent-context reconcile --ignore-backoff`；`stale_worker` → 說明下一個 writer 會復原；`status_corrupt` → 說明下一次 writer 會重建。
 - exit code 依 C14。
+- `doctor` 必須把 wake token 的兩種身分分開顯示（Task 11 / C24）：**worker token**（有 worker 正在處理或即將啟動）與 **cooldown**（`cooldown: true`，沒有 worker 在處理）各自顯示年齡與剩餘時間（`wake.stale_seconds` 減去年齡，期滿即可被取代）；cooldown 時的建議文字固定為：目前沒有 worker 在處理；請檢查 `state_dir` 的權限、檔案系統與 I/O；cooldown 期滿後再重試。
 
 **測試要點：**
 - 唯讀（C19）：DB 位於 `state_dir` 之外時，執行前後整個 `state_dir` 的檔案集合、內容 hash、mtime 完全相同；DB 位於 `state_dir` 之內時，協定狀態檔與 DB 主檔的內容和 mtime 不變，只允許新增該 DB 自己的 `-wal`／`-shm`；DB 目錄的其餘斷言依 C19；另一程序持有 writer lock 或 guard lock 時 `doctor` 照常完成。
@@ -14018,6 +15533,10 @@ git commit -m "Add the fault-oracle columns and the concurrency and crash matrix
 
 ## 修訂紀錄
 
+- r9（2026-10-10）：Part C 展開 Task 11（codex-reviewer msg 1138 的兩項裁決）。
+  - 新增 C24：損壞 `status.json` 的修復（取得 lease 後、任何其他步驟之前；不算失敗；`status_generation` 以 UTC epoch 微秒數作為 seed；讀取失敗不重建；`wake_if_due` 對解析失敗的 status 在沒有 pending work 時也啟動一個 repair worker，fatal DB 不喚醒），以及 detached worker 在狀態無法被記錄時留下 wake cooldown（新的 `token_id`、`cooldown: true`、不覆蓋他人的有效 token、`LaunchOutcome` 新增 `cooldown`、不寫任何 track）。C7、C16 R1／R3 同步改寫引用 C24。
+  - 新增 Task 11（排在 Task 10 之前，分兩個階段各自先紅後綠）；Task 10 的 Interfaces 補一行：`doctor` 要分開顯示 worker token 與 cooldown。
+  - spec 6.4（冷卻 token、`cooldown` 欄位、launcher 的「冷卻中」）、6.6、6.7（修復流程與 seed）、6.8 與修訂紀錄由 Task 11 Step 10 的 patch 更新。
 - r8（2026-10-10）：依 codex-reviewer 對 Part B 計畫文件一致性的裁決（P2）同步計畫與 spec。
   - 計畫內嵌的程式碼、測試與 patch 改為程式碼最終形態（commit `b9c3be3`）：`status.py` 的 `_clean`（5550ec9）、`sync.py` 的 marker 判定只用核心當下的分類（e278afb）、`coordinator.py` 對核心例外記成 `failed`／`internal_error`（d5bca3f）、`trigger.py` 吸收 `OSError` 並先判 fatal／running 再做 census（3658ad9、3df11e5）、`cli.py` 的 `worker` 派送在重型 import 之前（df966b5）、`pending.py`／`observe.py` 的 libyaml 與 `writer_is_running`，以及對應的測試檔（含新增的 `test_coordinator_internal_error.py`）。
   - 刪除「核心例外原樣往外拋、status 停在 `running`」的敘述與測試；Task 5／6／7／8 的設計要點與測試對照同步，Part A 的 `status.py`／`pending.py`／`observe.py` 清單加註 Part B 之後的差異。
