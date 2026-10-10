@@ -53,6 +53,14 @@ _PROCESSING_FILE = re.compile(
     rf"(?P<run_id>{_ID})--(?:dirty--(?P<key>[0-9a-f]{{64}})\.json|request--(?P<request_id>{_ID})\.yaml)"
 )
 _ID_ATTEMPTS = 8
+# Reading every pending request is the cost of each census; libyaml is about an order of
+# magnitude faster than the pure-Python loader. Deliberately, request parsing takes the C
+# loader's semantics whenever libyaml is present: it accepts some inputs the pure-Python loader
+# rejects (a raw tab after a colon, for one). Requests the writer produced (yaml.safe_dump)
+# read the same either way; only a hand-edited or damaged file can be corrupt on one
+# installation and valid on another, so how corrupt requests are handled may differ by
+# environment. A test pins the C-loader behavior.
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
 def _new_id(clock: Clock) -> str:
@@ -192,7 +200,7 @@ def _string_list(value: object) -> tuple[str, ...]:
 
 def _parse_request(raw: bytes, request_id: str) -> Request | None:
     try:
-        data = yaml.safe_load(raw)
+        data = yaml.load(raw, Loader=_YAML_LOADER)  # noqa: S506 -- a safe loader
         operation, scope = data["operation"], data["scope"]
         sources, reasons = _string_list(data["sources"]), _string_list(data["reasons"])
         if operation not in ("reconcile", "rebuild") or scope not in ("all", "sources"):
@@ -389,6 +397,26 @@ def apply_dispositions(layout: StateLayout, dispositions: Mapping[Path, Disposit
             else:
                 touched.add(layout.requests_pending_dir)
                 os.rename(path, layout.requests_pending_dir / f"{match['request_id']}.yaml")
+
+
+def pending_request_covers(layout: StateLayout, operation: RequestOperation) -> bool:
+    """True if requests/pending/ already holds a request that makes a new `operation`/all
+    request redundant: a `scope: all` request of that operation, or any rebuild (a rebuild
+    covers a reconcile). A damaged request counts as a rebuild: that is what the writer will
+    turn it into (C8). Read-only; requests held in processing/ by a running writer do not count."""
+    for entry in list_entries(layout.requests_pending_dir):
+        match = _REQUEST_FILE.fullmatch(entry.name)
+        if match is None or not entry.is_file():
+            continue
+        raw = _read_or_gone(entry)
+        if raw is None:
+            continue
+        request = _parse_request(raw, match["id"])
+        if request is None or request.operation == "rebuild":
+            return True
+        if request.scope == "all" and request.operation == operation:
+            return True
+    return False
 
 
 def _is_processing_candidate(entry: Path) -> bool:

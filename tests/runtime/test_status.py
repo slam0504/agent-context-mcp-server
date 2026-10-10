@@ -162,6 +162,41 @@ def test_status_round_trips_through_the_file(layout):
     assert [p.name for p in layout.root.iterdir() if p.is_file()] == ["status.json"]
 
 
+def test_ordinary_non_ascii_text_is_written_and_read_back_unchanged(layout):
+    text = "壞掉了 \u00e9 \U0001f600 \u2028"
+    track = TrackState("failed", 1, NOW, text, text, (text,))
+    status = StatusFile("r1", "idle", "reconcile", None, None, 3, track, TrackState.initial())
+
+    write_status(layout, status)
+
+    assert read_status(layout) == status
+    assert "壞掉了".encode("utf-8") in layout.status.read_bytes()  # ensure_ascii stays off
+
+
+def test_lone_surrogates_in_any_free_form_field_become_replacement_characters(layout):
+    bad = "x\ud800y\udfffz 中文"
+    clean = "x\ufffdy\ufffdz 中文"
+    track = TrackState("failed", 1, NOW, bad, bad, (bad, "ok"))
+    status = StatusFile(bad, "running", bad, NOW, NOW, 3, track, track)
+
+    write_status(layout, status)
+
+    back = read_status(layout)
+    expected_track = TrackState("failed", 1, NOW, clean, clean, (clean, "ok"))
+    assert back == StatusFile(clean, "running", clean, NOW, NOW, 3, expected_track, expected_track)
+
+
+def test_a_failure_outcome_with_a_surrogate_message_is_recorded_and_writable(layout):
+    outcome = _outcome("failed", reason="weird\ud800", message="bad \udc80 text", sources=("s\ud800",))
+
+    track = record_track_outcome(TrackState.initial(), "full_sync", outcome, now=NOW)
+    write_status(layout, StatusFile(None, "idle", None, None, None, 1, track, TrackState.initial()))
+
+    back = read_status(layout).full_sync
+    assert (back.last_reason_code, back.last_message, back.failed_sources) == ("weird\ufffd", "bad \ufffd text", ("s\ufffd",))
+    assert back.consecutive_failures == 1
+
+
 def test_read_status_returns_none_when_the_file_does_not_exist(tmp_path):
     layout = StateLayout(tmp_path / "state")
     assert read_status(layout) is None

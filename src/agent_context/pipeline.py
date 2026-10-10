@@ -25,6 +25,7 @@ from agent_context.adapters.base import (
 from agent_context.adapters.discovery import (
     RepoEvidence,
     RepoRecord,
+    blocked_repo_paths,
     classify_repo_evidence,
     observe_repos,
     repo_source_root_id,
@@ -83,6 +84,10 @@ class PlannedRun:
     slug_index_errors: tuple[SlugIndexError, ...]
     scan_root_errors: Mapping[str, str]
     scan_root_paths: Mapping[str, Path]
+    blocked_repo_paths: tuple[Path, ...]
+    """Canonical paths of ambiguous / git_error repos (every observed checkout toplevel, or
+    the observed repo path). A marker path under one of them cannot be proven to belong to no
+    source (C2); an unrelated path in the same scan root is unaffected."""
     discovery_complete: bool
     """True iff EVERY config.local.scan_root completed observe_repos with no error --
     independent of whether any discovered_sources entry references it, so an unreferenced
@@ -149,7 +154,8 @@ def plan_run(config: AppConfig) -> PlannedRun:
         except OSError as exc:
             repo_cache_errors[scan_root.scan_root_id] = str(exc)
 
-    global_repos = classify_repo_evidence(item for items in repo_cache.values() for item in items)
+    all_evidence = [item for items in repo_cache.values() for item in items]
+    global_repos = classify_repo_evidence(all_evidence)
     global_repos_by_common_dir = {repo.common_dir: repo for repo in global_repos}
 
     discovered_by_kind: dict[str, list[DiscoveredSource]] = {}
@@ -201,6 +207,7 @@ def plan_run(config: AppConfig) -> PlannedRun:
     return PlannedRun(
         sources=tuple(sources), repos=tuple(global_repos), slug_index_errors=slug_index.errors,
         scan_root_errors=dict(repo_cache_errors), scan_root_paths=scan_root_paths,
+        blocked_repo_paths=blocked_repo_paths(all_evidence, global_repos),
         discovery_complete=not repo_cache_errors, ownership_complete=not slug_index.errors,
         project_resolver=project_resolver, policy_resolver=policy_resolver,
     )

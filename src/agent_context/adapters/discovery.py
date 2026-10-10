@@ -232,5 +232,22 @@ def classify_repo_evidence(evidence: Iterable[RepoEvidence]) -> list[RepoRecord]
     return records
 
 
+def blocked_repo_paths(evidence: Iterable[RepoEvidence], records: Iterable[RepoRecord]) -> tuple[Path, ...]:
+    """Canonical paths a path-level verdict must treat as "inside a repo we could not
+    resolve" (C2). RepoRecord drops them: an ambiguous repo has no main checkout and a
+    git_error repo has only its common_dir, so they are recovered from the same evidence the
+    records were classified from. ambiguous -> every observed checkout's toplevel; git_error
+    -> the observed repo path (its common_dir). Sorted, unique."""
+    status_by_common_dir = {record.common_dir: record.status for record in records if record.status != "ok"}
+    paths: set[Path] = set()
+    for item in evidence:
+        status = status_by_common_dir.get(item.common_dir)
+        if status == "git_error":
+            paths.add(item.common_dir)
+        elif status == "ambiguous" and item.checkout is not None:
+            paths.add(item.checkout.toplevel)
+    return tuple(sorted(paths, key=str))
+
+
 def discover_repos(scan_root: ScanRoot) -> list[RepoRecord]:
     return classify_repo_evidence(observe_repos(scan_root))

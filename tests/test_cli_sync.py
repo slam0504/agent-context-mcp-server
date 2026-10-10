@@ -7,7 +7,13 @@ import pytest
 import yaml
 
 from agent_context.cli import main
-from agent_context.store import sync
+from agent_context.runtime import coordinator, worker
+
+
+@pytest.fixture(autouse=True)
+def _never_start_a_real_worker(monkeypatch):
+    """The commands now wake detached workers like a hook would; none of these tests may start one."""
+    monkeypatch.setattr(worker, "spawn_detached", lambda config_args, layout: (lambda token_id: None))
 
 
 def _write_project_config(tmp_path):
@@ -60,8 +66,12 @@ def test_cli_rebuild_prints_one_json_line_with_run_result_fields_and_exits_0(tmp
     payload = _json_line(captured)
     assert set(payload) == {
         "outcome", "reason_code", "documents_written", "documents_deleted", "ingest_errors",
-        "failed_sources", "clean", "index_generation", "message", "processed",
+        "failed_sources", "clean", "index_generation", "message", "processed", "skipped_sources",
+        "next_retry_after", "launch", "status_write_failed", "disposition_failed",
     }
+    assert (payload["next_retry_after"], payload["launch"], payload["status_write_failed"], payload["disposition_failed"]) == (
+        None, None, None, False,
+    )
     assert payload["outcome"] == "succeeded"
     assert payload["documents_written"] == 1
     assert payload["index_generation"] == 1
@@ -69,13 +79,15 @@ def test_cli_rebuild_prints_one_json_line_with_run_result_fields_and_exits_0(tmp
     assert payload["processed"] == []
 
 
-def test_cli_reconcile_without_an_index_is_deferred_and_exits_0(tmp_path, capsys):
+def test_cli_reconcile_without_an_index_is_a_first_build_and_exits_0(tmp_path, capsys):
+    # Plan 2a deferred this as no_index; spec 6.3 (v3.7) turns any full sync on a missing index into the first build.
     exit_code, captured = _run(tmp_path, capsys, "reconcile")
 
     assert exit_code == 0
     payload = _json_line(captured)
-    assert payload["outcome"] == "deferred"
-    assert payload["reason_code"] == "no_index"
+    assert payload["outcome"] == "succeeded"
+    assert payload["documents_written"] == 1
+    assert payload["index_generation"] == 1
 
 
 def test_cli_reconcile_after_rebuild_writes_nothing(tmp_path, capsys):
@@ -99,22 +111,33 @@ def test_cli_reconcile_unknown_source_exits_2(tmp_path, capsys):
     payload = _json_line(captured)
     assert payload["outcome"] == "failed"
     assert payload["reason_code"] == "config_error"
+    assert "nope" in payload["message"]
+    assert list((tmp_path / "state" / "requests" / "pending").iterdir()) == []
+
+
+def test_cli_reconcile_unknown_source_without_an_index_exits_2_and_leaves_no_request(tmp_path, capsys):
+    exit_code, captured = _run(tmp_path, capsys, "reconcile", "--source", "nope")
+
+    assert exit_code == 2
+    payload = _json_line(captured)
+    assert (payload["outcome"], payload["reason_code"]) == ("failed", "config_error")
+    assert not (tmp_path / "state" / "requests").exists()
+    assert not (tmp_path / "state" / "index.db").exists()
 
 
 def test_cli_reconcile_source_option_is_repeatable(tmp_path, capsys, monkeypatch):
     seen = {}
 
-    def _fake_reconcile(config, *, sources=None, wait_seconds=0.0):
-        seen["sources"] = sources
-        seen["wait_seconds"] = wait_seconds
-        return sync.RunResult("succeeded", None, 0, 0, 0, (), True, 1, None)
+    def _fake_run_writer(config, request, *, spawner, clock=None):
+        seen["request"] = request
+        return coordinator.CoordinatorResult("succeeded", None, None, None, None, None, None, False)
 
-    monkeypatch.setattr(sync, "reconcile", _fake_reconcile)
+    monkeypatch.setattr(coordinator, "run_writer", _fake_run_writer)
 
     exit_code, _ = _run(tmp_path, capsys, "reconcile", "--source", "a", "--source", "b", "--wait", "2.5")
 
     assert exit_code == 0
-    assert seen == {"sources": ["a", "b"], "wait_seconds": 2.5}
+    assert seen["request"] == coordinator.RunRequest("manual_reconcile", sources=("a", "b"), wait_seconds=2.5)
 
 
 def test_cli_reconcile_partial_exits_1(tmp_path, capsys):
@@ -257,7 +280,7 @@ def test_cli_wait_must_be_a_finite_non_negative_number_and_never_tries_the_lock(
     def _must_not_lock(*args, **kwargs):
         raise AssertionError("an invalid --wait must be rejected before any lock attempt")
 
-    monkeypatch.setattr(sync, "WriterLock", _must_not_lock)
+    monkeypatch.setattr(coordinator, "WriterLock", _must_not_lock)
 
     with pytest.raises(SystemExit) as excinfo:
         _run(tmp_path, capsys, command_args[0], *command_args[1:], "--wait", wait)
@@ -300,19 +323,22 @@ def test_cli_repo_identity_collision_exits_3_with_identity_collision_reason(tmp_
         ("deferred", "lock_busy", 0),
         ("deferred", "no_index", 0),
         ("deferred", "schema_mismatch", 0),
+        ("deferred", "backoff", 0),
         ("partial", None, 1),
         ("failed", "transaction_failed", 1),
         ("failed", "incomplete_run", 1),
         ("failed", "schema_newer", 1),
         ("failed", "schema_mismatch", 1),
+        ("failed", "state_write_failed", 1),
+        ("failed", "state_io_failed", 1),
         ("failed", "config_error", 2),
         ("failed", "identity_collision", 3),
     ],
 )
 def test_cli_exit_code_table(tmp_path, capsys, monkeypatch, outcome, reason_code, expected_exit):
     monkeypatch.setattr(
-        sync, "rebuild",
-        lambda config, *, wait_seconds=0.0: sync.RunResult(outcome, reason_code, 0, 0, 0, (), False, None, None),
+        coordinator, "run_writer",
+        lambda config, request, *, spawner, clock=None: coordinator.CoordinatorResult(outcome, reason_code, None, None, None, None, None, False),
     )
 
     exit_code, captured = _run(tmp_path, capsys, "rebuild")

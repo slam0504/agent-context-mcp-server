@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import datetime
 import sqlite3
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -63,6 +63,11 @@ class RunResult:
     # runs fill it; a failed run leaves it empty because every claimed marker goes back
     # (re-running is safe).
     processed: tuple[tuple[str, str], ...] = ()
+    # Requested source ids that the current plan does not contain, sorted and unique. Filled
+    # by reconcile_locked(skip_unknown_sources=True) and by a successful clean full-scope run
+    # given requested_sources, and only after a complete error-free discovery and ownership;
+    # they were dropped, not failed.
+    skipped_sources: tuple[str, ...] = ()
 
 
 def _now_iso() -> str:
@@ -283,7 +288,11 @@ def _rebuild_first_build(config: AppConfig, gathered: _GatheredRun) -> RunResult
     )
 
 
-def rebuild_locked(config: AppConfig, lease: WriterLease) -> RunResult:
+def rebuild_locked(config: AppConfig, lease: WriterLease, *, requested_sources: Sequence[str] | None = None) -> RunResult:
+    """`requested_sources` is for a caller that holds stored source-scoped requests which this
+    full-scope run is about to satisfy: the ids among them that are not in the plan are reported
+    in `skipped_sources`. A rebuild only succeeds on a clean run (discovery and ownership
+    complete), so on success those ids are provably gone. Default behaviour is unchanged."""
     lease.ensure_active(_writer_lock_path(config))
 
     try:
@@ -298,8 +307,13 @@ def rebuild_locked(config: AppConfig, lease: WriterLease) -> RunResult:
         return replace(result, failed_sources=_failed_sources(gathered.enum_results))
 
     if config.local.db_path.exists():
-        return _rebuild_existing_db(config, gathered)
-    return _rebuild_first_build(config, gathered)
+        result = _rebuild_existing_db(config, gathered)
+    else:
+        result = _rebuild_first_build(config, gathered)
+    if requested_sources is not None and result.outcome in ("succeeded", "completed_with_errors"):
+        known = {plan.source_root_id for plan in gathered.run.sources}
+        result = replace(result, skipped_sources=tuple(sorted(set(requested_sources) - known)))
+    return result
 
 
 def rebuild(config: AppConfig, *, wait_seconds: float = 0.0) -> RunResult:
@@ -459,7 +473,25 @@ def _record_observed_manifest(
             writer.upsert_source_root(conn, plan.source_root_id, plan.kind, status, now)
 
 
-def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence[str] | None = None) -> RunResult:
+def reconcile_locked(
+    config: AppConfig, lease: WriterLease, *, sources: Sequence[str] | None = None, skip_unknown_sources: bool = False,
+    requested_sources: Sequence[str] | None = None,
+) -> RunResult:
+    """`skip_unknown_sources` is for a caller that holds a stored source-scoped request: a source
+    that has left the plan since the request was written can never be reconciled, so it is
+    skipped and reported in `skipped_sources` instead of failing the run with config_error (the
+    default, unchanged). The known sources run normally; if none is known nothing is
+    reconciled, the run is `succeeded` and index_generation does not move.
+
+    "Not in the plan" only proves "gone" when discovery and ownership finished (spec 3.3: old
+    sources may be dropped only after a complete, error-free discovery -- the same test that
+    gates removing vanished sources below). Otherwise an unknown id may merely be hidden by a
+    scan root that cannot be read right now: it is NOT skipped, it is reported in
+    `failed_sources`, the run is `partial` and the caller keeps its request.
+
+    `requested_sources` serves a full-scope run (sources=None) that satisfies stored
+    source-scoped requests: on a clean run the ids among them that are not in the plan are
+    reported in `skipped_sources`."""
     lease.ensure_active(_writer_lock_path(config))
 
     db_path = config.local.db_path
@@ -488,12 +520,33 @@ def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence
             return _failed_result("identity_collision", str(exc))
 
         known_ids = {plan.source_root_id for plan in run.sources}
+        skipped_sources: tuple[str, ...] = ()
+        unresolved_sources: tuple[str, ...] = ()
         if sources is not None:
             unknown = sorted(set(sources) - known_ids)
-            if unknown:
+            if unknown and not skip_unknown_sources:
                 conn.close()
                 return _failed_result("config_error", f"unknown source_root_id(s) requested: {unknown}")
+            if unknown and _run_incomplete(run):
+                unresolved_sources = tuple(unknown)
+            else:
+                skipped_sources = tuple(unknown)
             selected = [plan for plan in run.sources if plan.source_root_id in set(sources)]
+            if unknown and not selected:
+                generation = schema.read_meta(conn)["index_generation"]
+                conn.close()
+                if unresolved_sources:
+                    return RunResult(
+                        outcome="partial", reason_code=None, documents_written=0, documents_deleted=0, ingest_errors=0,
+                        failed_sources=unresolved_sources, clean=False, index_generation=generation,
+                        message=f"discovery is incomplete, so the requested source_root_id(s) cannot be told apart from gone ones: {list(unresolved_sources)}",
+                    )
+                return RunResult(
+                    outcome="succeeded", reason_code=None, documents_written=0, documents_deleted=0, ingest_errors=0,
+                    failed_sources=(), clean=False, index_generation=generation,
+                    message=f"none of the requested source_root_id(s) is in the current plan: {unknown}",
+                    skipped_sources=skipped_sources,
+                )
         else:
             selected = list(run.sources)
 
@@ -501,7 +554,7 @@ def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence
 
         enum_results = {plan.source_root_id: enumerate_source(plan) for plan in selected}
         failed_source_ids = [sid for sid, result in enum_results.items() if result.error is not None]
-        failed_sources = tuple(sorted({*failed_source_ids, *run.scan_root_errors}))
+        failed_sources = tuple(sorted({*failed_source_ids, *run.scan_root_errors, *unresolved_sources}))
         _record_observed_manifest(conn, run, selected, enum_results)
 
         for plan in selected:
@@ -528,6 +581,8 @@ def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence
 
         incomplete = bool(failed_source_ids) or _run_incomplete(run)
         clean = sources is None and not incomplete
+        if clean and requested_sources is not None:
+            skipped_sources = tuple(sorted(set(requested_sources) - known_ids))
         # A source absent from this run's plan is only provably gone when every other
         # source was enumerated, so any listing failure must keep removals off.
         can_remove_vanished = clean
@@ -575,7 +630,7 @@ def reconcile_locked(config: AppConfig, lease: WriterLease, *, sources: Sequence
     return RunResult(
         outcome=outcome, reason_code=None, documents_written=documents_written, documents_deleted=documents_deleted,
         ingest_errors=ingest_errors_count, failed_sources=failed_sources, clean=clean,
-        index_generation=new_generation, message=None,
+        index_generation=new_generation, message=None, skipped_sources=skipped_sources,
     )
 
 
@@ -635,35 +690,51 @@ class _Claim:
     found_at: dict[Identity, Path]
 
 
+def _claim_resolved_path(run: PlannedRun, resolved: Path) -> _Claim:
+    """The identities one already-resolved canonical path maps to under `run`'s plan."""
+    claimed: set[Identity] = set()
+    targets: dict[Identity, SourcePlan] = {}
+    blocked: set[str] = set()
+    found_at: dict[Identity, Path] = {}
+    for plan in run.sources:
+        if plan.root_path is None:
+            continue
+        canonical_root = canonical_path(plan.root_path, strict=False)
+        try:
+            relative = resolved.relative_to(canonical_root).as_posix()
+        except ValueError:
+            continue  # this path is not under this plan's root at all
+        identity = (plan.source_root_id, relative)
+        claimed.add(identity)
+        found_at[identity] = resolved
+        if plan.planned_error is not None:
+            blocked.add(plan.source_root_id)  # fail closed for THIS plan only
+        else:
+            targets.setdefault(identity, plan)
+    return _Claim(frozenset(claimed), targets, frozenset(blocked), found_at)
+
+
+def _merge_claims(claims: Iterable[_Claim]) -> _Claim:
+    claimed: set[Identity] = set()
+    targets: dict[Identity, SourcePlan] = {}
+    blocked: set[str] = set()
+    found_at: dict[Identity, Path] = {}
+    for claim in claims:
+        claimed |= claim.claimed
+        for identity, plan in claim.targets.items():
+            targets.setdefault(identity, plan)
+        blocked |= claim.blocked_sources
+        found_at.update(claim.found_at)
+    return _Claim(frozenset(claimed), targets, frozenset(blocked), found_at)
+
+
 def _claim_raw_paths(run: PlannedRun, paths: Sequence[Path], cwd: Path) -> _Claim:
     """Raw path layer (spec 6.2 point 2): a path that cannot be resolved, or that lies
     outside every root of this plan, claims nothing. One path can map to several sources
     (equal or nested roots); every identity is claimed once, however many spellings
     (repeats, symlinks) name the same file."""
-    claimed: set[Identity] = set()
-    targets: dict[Identity, SourcePlan] = {}
-    blocked: set[str] = set()
-    found_at: dict[Identity, Path] = {}
-    for raw_path in paths:
-        resolved = _resolve_target_path(Path(raw_path), cwd)
-        if resolved is None:
-            continue
-        for plan in run.sources:
-            if plan.root_path is None:
-                continue
-            canonical_root = canonical_path(plan.root_path, strict=False)
-            try:
-                relative = resolved.relative_to(canonical_root).as_posix()
-            except ValueError:
-                continue  # this path is not under this plan's root at all
-            identity = (plan.source_root_id, relative)
-            claimed.add(identity)
-            found_at[identity] = resolved
-            if plan.planned_error is not None:
-                blocked.add(plan.source_root_id)  # fail closed for THIS plan only
-            else:
-                targets.setdefault(identity, plan)
-    return _Claim(frozenset(claimed), targets, frozenset(blocked), found_at)
+    resolved_paths = (_resolve_target_path(Path(raw_path), cwd) for raw_path in paths)
+    return _merge_claims(_claim_resolved_path(run, resolved) for resolved in resolved_paths if resolved is not None)
 
 
 def _claim_identities(run: PlannedRun, identities: Sequence[Identity]) -> _Claim:
@@ -695,7 +766,22 @@ def _exists_on_disk(path: Path | None) -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class _IndexRun:
+    """What _run_index_claim hands back: the RunResult plus, only when the run got as far as
+    processing, the facts a per-path verdict (index_marker_paths_locked) needs."""
+
+    result: RunResult
+    run: PlannedRun | None = None
+    processed: frozenset[Identity] = frozenset()
+    not_a_document: frozenset[Identity] = frozenset()
+
+
 def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callable[[PlannedRun], _Claim]) -> RunResult:
+    return _run_index_claim(config, lease, claim_for).result
+
+
+def _run_index_claim(config: AppConfig, lease: WriterLease, claim_for: Callable[[PlannedRun], _Claim]) -> _IndexRun:
     """The processing core behind index_paths_locked and index_identities_locked (spec 6.6).
     The outcome depends only on the claim: `succeeded` when every claimed identity was
     processed (written, deleted, unchanged, or recorded in ingest_errors), `partial` when
@@ -709,9 +795,9 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
     try:
         conn = schema.open_writer(db_path)
     except FileNotFoundError:
-        return _deferred_result("no_index")
+        return _IndexRun(_deferred_result("no_index"))
     except schema.SchemaMismatchError as exc:
-        return _deferred_schema_mismatch(db_path, exc)
+        return _IndexRun(_deferred_schema_mismatch(db_path, exc))
 
     documents_written = 0
     documents_deleted = 0
@@ -721,7 +807,7 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
             run = plan_run(config)
         except (DuplicateSourceRootIdError, RepoIdentityCollisionError) as exc:
             conn.close()
-            return _failed_result("identity_collision", str(exc))
+            return _IndexRun(_failed_result("identity_collision", str(exc)))
 
         normalizer = path_normalizer(run, config)
         claim = claim_for(run)
@@ -782,7 +868,7 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
             ingest_errors=ingest_errors_count, index_generation=_current_generation(conn),
         )
         conn.close()
-        return result
+        return _IndexRun(result)
     except Exception:
         conn.close()
         raise
@@ -792,13 +878,14 @@ def _index_claim_locked(config: AppConfig, lease: WriterLease, claim_for: Callab
     conn.close()
 
     unprocessed = claim.claimed - processed - not_a_document
-    return RunResult(
+    result = RunResult(
         outcome="partial" if unprocessed else "succeeded", reason_code=None,
         documents_written=documents_written, documents_deleted=documents_deleted, ingest_errors=ingest_errors_count,
         failed_sources=tuple(sorted(claim.blocked_sources | unlistable_sources)), clean=False, index_generation=new_generation,
         message=f"{len(unprocessed)} claimed document(s) could not be processed" if unprocessed else None,
         processed=tuple(sorted(processed)),
     )
+    return _IndexRun(result, run, frozenset(processed), frozenset(not_a_document))
 
 
 def index_paths_locked(config: AppConfig, lease: WriterLease, paths: Sequence[Path], *, cwd: Path) -> RunResult:
@@ -812,6 +899,94 @@ def index_identities_locked(config: AppConfig, lease: WriterLease, identities: S
     """Identity layer: the same core, but every identity handed over is a claim, so
     `processed` is a positive statement about exactly those identities."""
     return _index_claim_locked(config, lease, lambda run: _claim_identities(run, identities))
+
+
+@dataclass(frozen=True)
+class MarkerPathsResult:
+    """index_marker_paths_locked's answer. `completed_paths` and `unresolved_paths` partition
+    the input: a marker may be deleted only if its path is in the first set. `claims`
+    (path -> identities it maps to) is diagnostic only."""
+
+    result: RunResult
+    completed_paths: frozenset[Path]
+    unresolved_paths: frozenset[Path]
+    claims: Mapping[Path, frozenset[Identity]]
+
+
+def _is_under(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def _failed_scan_root_paths(config: AppConfig, run: PlannedRun) -> list[Path]:
+    by_id = {scan_root.scan_root_id: scan_root for scan_root in config.local.scan_roots}
+    paths: list[Path] = []
+    for scan_root_id in run.scan_root_errors:
+        known = run.scan_root_paths.get(scan_root_id)
+        if known is not None:
+            paths.append(known)
+        elif scan_root_id in by_id:
+            paths.append(canonical_path(by_id[scan_root_id].path, strict=False))
+    return paths
+
+
+@dataclass(frozen=True)
+class _MarkerClassification:
+    """What the marker verdict is derived from, captured once from the plan the core runs
+    with: each path's identities, where it resolved to, and the roots whose failure leaves a
+    path-without-identity unproven. Nothing is re-resolved after the core, so a symlink that
+    moves meanwhile cannot change the answer."""
+
+    claims: Mapping[Path, frozenset[Identity]]
+    resolved: Mapping[Path, Path | None]
+    unproven_roots: tuple[Path, ...]
+
+
+def index_marker_paths_locked(config: AppConfig, lease: WriterLease, paths: Sequence[Path]) -> MarkerPathsResult:
+    """index_paths_locked over marker paths (canonical, absolute), with the per-path verdict
+    of C2 computed from the SAME plan and the SAME classification the core ran with (taken once,
+    before it), never inferred by the caller. A path with identities is completed iff every
+    identity is processed or a confirmed non-document. A path with no identity is completed
+    unless it lies under a scan root whose discovery failed or under an ambiguous / git_error
+    repo: then nothing proves it belongs to no source. Any unresolved path makes a would-be
+    `succeeded` run `partial`."""
+    ordered = sorted(set(paths))
+    for path in ordered:
+        if not path.is_absolute():
+            raise ValueError(f"marker path must be absolute, got {path!r}")
+    inputs = frozenset(ordered)
+    cwd = Path("/")
+    captured: list[_MarkerClassification] = []
+
+    def claim_for(run: PlannedRun) -> _Claim:
+        resolved = {path: _resolve_target_path(path, cwd) for path in ordered}
+        per_path = {path: _claim_resolved_path(run, where) if where is not None else _merge_claims(()) for path, where in resolved.items()}
+        captured.append(_MarkerClassification(
+            {path: claim.claimed for path, claim in per_path.items()}, resolved,
+            (*_failed_scan_root_paths(config, run), *run.blocked_repo_paths),
+        ))
+        return _merge_claims(per_path.values())
+
+    outcome = _run_index_claim(config, lease, claim_for)
+    if outcome.run is None:
+        return MarkerPathsResult(outcome.result, frozenset(), inputs, {})
+
+    classification = captured[0]
+    finished = outcome.processed | outcome.not_a_document
+    unresolved: set[Path] = set()
+    for path in ordered:
+        identities = classification.claims[path]
+        if identities:
+            settled = identities <= finished
+        else:
+            where = classification.resolved[path] or path
+            settled = not any(_is_under(where, root) for root in classification.unproven_roots)
+        if not settled:
+            unresolved.add(path)
+
+    result = outcome.result
+    if unresolved and result.outcome == "succeeded":
+        result = replace(result, outcome="partial", message=f"{len(unresolved)} marker path(s) could not be resolved")
+    return MarkerPathsResult(result, inputs - unresolved, frozenset(unresolved), classification.claims)
 
 
 def _preflight_existing_index(config: AppConfig) -> RunResult | None:

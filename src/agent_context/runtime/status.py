@@ -6,6 +6,7 @@ the sync core; the coordinator converts a RunResult into one.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal
@@ -74,6 +75,12 @@ class StatusCorruptError(ValueError):
     """status.json exists but cannot be trusted (spec 6.7: observed as failed/status_corrupt)."""
 
 
+class StatusUnreadableError(StatusCorruptError):
+    """status.json could not be read at all (EACCES, EIO, ...): its content is unknown, not
+    known to be damaged. A writer must not replace it with the initial state, which would
+    forget every backoff; only a file that was read and failed to parse is rebuilt."""
+
+
 def backoff_delay(consecutive_failures: int) -> timedelta:
     if consecutive_failures <= 0:
         return timedelta(0)
@@ -116,22 +123,33 @@ def record_track_outcome(track: TrackState, name: TrackName, outcome: TrackOutco
     )
 
 
+_SURROGATES = re.compile("[\ud800-\udfff]")
+
+
+def _clean(text: str | None) -> str | None:
+    """status.json is strict UTF-8 (ensure_ascii stays off so Chinese stays readable), and a
+    lone surrogate cannot be encoded: one in a core's message would fail the final status write
+    and leave `running` behind. Every free-form string is cleaned here, at the serialization
+    boundary; everything else, emoji included, passes through byte for byte."""
+    return None if text is None else _SURROGATES.sub("\ufffd", text)
+
+
 def _track_to_dict(track: TrackState) -> dict[str, object]:
     return {
         "last_result": track.last_result,
         "consecutive_failures": track.consecutive_failures,
         "next_retry_after": None if track.next_retry_after is None else format_utc(track.next_retry_after),
-        "last_reason_code": track.last_reason_code,
-        "last_message": track.last_message,
-        "failed_sources": list(track.failed_sources),
+        "last_reason_code": _clean(track.last_reason_code),
+        "last_message": _clean(track.last_message),
+        "failed_sources": [_clean(source) for source in track.failed_sources],
     }
 
 
 def _status_to_dict(status: StatusFile) -> dict[str, object]:
     return {
-        "run_id": status.run_id,
+        "run_id": _clean(status.run_id),
         "state": status.state,
-        "operation": status.operation,
+        "operation": _clean(status.operation),
         "started_at": None if status.started_at is None else format_utc(status.started_at),
         "heartbeat_at": None if status.heartbeat_at is None else format_utc(status.heartbeat_at),
         "status_generation": status.status_generation,
@@ -202,7 +220,7 @@ def read_status(layout: StateLayout) -> StatusFile | None:
     except FileNotFoundError:
         return None
     except OSError as exc:
-        raise StatusCorruptError(f"cannot read {layout.status}: {exc}") from exc
+        raise StatusUnreadableError(f"cannot read {layout.status}: {exc}") from exc
     try:
         return _status_from_dict(json.loads(raw))
     except (ValueError, KeyError, RecursionError) as exc:
@@ -211,3 +229,13 @@ def read_status(layout: StateLayout) -> StatusFile | None:
 
 def write_status(layout: StateLayout, status: StatusFile) -> None:
     atomic_write_json(layout.status, _status_to_dict(status))
+
+
+def read_status_lenient(layout: StateLayout) -> StatusFile | None:
+    """For callers that only decide whether to wake a worker (launchers, the re-check after a
+    run): an absent, damaged or unreadable status.json all mean "no usable backoff", so both
+    tracks count as due (spec 6.3)."""
+    try:
+        return read_status(layout)
+    except StatusCorruptError:
+        return None

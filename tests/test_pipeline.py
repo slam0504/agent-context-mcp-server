@@ -155,6 +155,46 @@ def test_plan_run_scan_root_paths_maps_canonical_paths(tmp_path):
     assert run.scan_root_paths["pg"] == tmp_path.resolve()
 
 
+def _scan_config(tmp_path, scan_dir):
+    scan_root = ScanRoot(scan_root_id="scan", path=scan_dir, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    return _config(tmp_path, scan_roots=[scan_root], discovered_sources=[DiscoveredSource(kind="superpowers_docs", scan_root_id="scan")])
+
+
+def test_plan_run_blocked_repo_paths_is_empty_for_healthy_repos(tmp_path, gitutil):
+    gitutil.init_repo(tmp_path / "scan" / "repo-a")
+
+    run = plan_run(_scan_config(tmp_path, tmp_path / "scan"))
+
+    assert run.blocked_repo_paths == ()
+
+
+def test_plan_run_blocked_repo_paths_names_every_observed_checkout_of_an_ambiguous_repo(tmp_path, gitutil):
+    main = tmp_path / "elsewhere" / "main-repo"
+    gitutil.init_repo(main)
+    (tmp_path / "scan").mkdir()
+    gitutil.add_worktree(main, tmp_path / "scan" / "wt-b", "feature-b")
+    gitutil.add_worktree(main, tmp_path / "scan" / "wt-a", "feature-a")
+    gitutil.init_repo(tmp_path / "scan" / "healthy")
+
+    run = plan_run(_scan_config(tmp_path, tmp_path / "scan"))
+
+    canonical_scan = (tmp_path / "scan").resolve()
+    assert [repo.status for repo in run.repos if repo.status != "ok"] == ["ambiguous"]
+    assert run.blocked_repo_paths == (canonical_scan / "wt-a", canonical_scan / "wt-b")
+
+
+def test_plan_run_blocked_repo_paths_names_the_observed_directory_of_a_git_error_repo(tmp_path, gitutil):
+    broken = tmp_path / "scan" / "broken"
+    gitutil.init_repo(broken)
+    (broken / ".git" / "HEAD").write_text("not a valid HEAD\n", encoding="utf-8")
+    gitutil.init_repo(tmp_path / "scan" / "healthy")
+
+    run = plan_run(_scan_config(tmp_path, tmp_path / "scan"))
+
+    assert [repo.status for repo in run.repos if repo.status != "ok"] == ["git_error"]
+    assert run.blocked_repo_paths == (broken.resolve(),)
+
+
 def test_enumerate_source_returns_planned_error_without_touching_filesystem(tmp_path):
     policy = _superpowers_policy()
     plan = SourcePlan(
