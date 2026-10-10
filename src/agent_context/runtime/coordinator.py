@@ -3,9 +3,9 @@ two tracks and releases (spec 5.5, 6.3, 6.4, 6.6-6.8). Every other entry point -
 CLI commands and the detached worker -- is a thin caller of run_writer().
 
 One run is: (manual commands) check sources, publish own request -> lock -> release own wake
-token -> read status -> recover leftovers -> classify the DB, census pending work -> one of three
-exclusive branches (A manual index on an unusable DB, B fatal DB accounting, C the normal
-run) -> unlock -> re-check and maybe wake a worker.
+token -> read status (a corrupt one is repaired first) -> recover leftovers -> classify the DB,
+census pending work -> one of three exclusive branches (A manual index on an unusable DB,
+B fatal DB accounting, C the normal run) -> unlock -> re-check and maybe wake a worker.
 """
 from __future__ import annotations
 
@@ -337,6 +337,15 @@ def _refuse_unknown_sources(config: AppConfig, sources: tuple[str, ...]) -> Coor
     return None
 
 
+def state_not_recorded(result: CoordinatorResult) -> bool:
+    """C24: a run that could not leave its outcome in the state directory -- a state I/O failure,
+    a status write that failed, or dispositions that could not all be applied -- will fail the
+    same way on the next trigger, so a detached worker follows it with a wake cooldown."""
+    return (
+        result.reason_code == "state_io_failed" or result.status_write_failed is not None or result.disposition_failed
+    )
+
+
 def _release_token(layout: StateLayout, token_id: str, log: Log) -> None:
     try:
         release_own_token(layout, token_id)
@@ -399,11 +408,29 @@ def _run_locked(
     try:
         # The status comes first: when it cannot be read, putting leftovers back into pending
         # would already be a change made on top of state we do not understand.
-        status = _load_status(layout, log)
+        status = _load_status(layout)
+    except (StatusUnreadableError, OSError) as exc:
+        log(f"cannot read the state directory, nothing was run: {exc!r}")
+        return _Locked(_io_failure(str(exc)), recheck=False)
+    if status is None:
+        # Read, but not parseable: repair it before anything else, so that the damage is gone
+        # whatever the rest of this run does, and without charging either track.
+        log("status.json is corrupt, attempting to rebuild it from the initial state")
+        status = StatusFile.rebuilt(clock.now())
+        try:
+            write_status(layout, status)
+        except Exception as exc:
+            log(f"cannot write the repaired status, nothing was run: {exc!r}")
+            return _Locked(_initial_write_failure(str(exc)), recheck=False)
+        log(
+            "status.json was rebuilt from the initial state; its previous backoff information could "
+            f"not be kept; status_generation restarts at {status.status_generation}"
+        )
+    try:
         recovery = recover_orphans(layout, current_run_id=run_id)
         db_state = classify_db(config.local.db_path)
         summary = pending_summary(layout)
-    except (StatusUnreadableError, OSError) as exc:
+    except OSError as exc:
         log(f"cannot read the state directory, nothing was run: {exc!r}")
         return _Locked(_io_failure(str(exc)), recheck=False)
     now = clock.now()
@@ -415,17 +442,16 @@ def _run_locked(
     return _branch_c(config, layout, lease, request, run_id, recovery.unknown, status, db_state, summary, now, clock, log)
 
 
-def _load_status(layout: StateLayout, log: Log) -> StatusFile:
-    """Only a file that was read and could not be parsed is rebuilt from the initial state.
-    A read error (StatusUnreadableError) propagates: replacing a status we merely failed to
-    read would erase every backoff."""
+def _load_status(layout: StateLayout) -> StatusFile | None:
+    """None means "read, but could not be parsed": the caller repairs it. A file that was never
+    written is the initial state. A read error (StatusUnreadableError) propagates: replacing a
+    status we merely failed to read would erase every backoff."""
     try:
         status = read_status(layout)
     except StatusUnreadableError:
         raise
-    except StatusCorruptError as exc:
-        log(f"status.json is corrupt, rebuilding it from the initial state: {exc}")
-        return StatusFile.initial()
+    except StatusCorruptError:
+        return None
     return status if status is not None else StatusFile.initial()
 
 

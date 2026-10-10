@@ -2,7 +2,9 @@
 per burst of pending work, and a worker only ever removes its own token.
 
 Every create / replace / delete of wake.token happens inside the guard lock (wake.lock),
-which is held for microseconds. A launcher gives up after guard_wait_ms and leaves the
+which is held for microseconds. A token may also be a cooldown (spec 6.4): written by a worker
+that could not record its outcome durably, it keeps launchers from spawning another worker
+until it ages out like any token, and nobody owns it, so no worker ever deletes it. A launcher gives up after guard_wait_ms and leaves the
 work pending, and its spawn-failure cleanup is bounded the same way; a worker cleaning up
 its own token must not give up (release_own_token).
 """
@@ -25,7 +27,7 @@ from agent_context.runtime.statefiles import Clock, StateLayout, atomic_write_js
 if TYPE_CHECKING:
     from agent_context.config.models import WakeSettings
 
-LaunchOutcome = Literal["spawned", "already_pending", "guard_busy", "spawn_failed"]
+LaunchOutcome = Literal["spawned", "already_pending", "cooldown", "guard_busy", "spawn_failed"]
 
 _GUARD_POLL_SECONDS = 0.002
 
@@ -35,6 +37,7 @@ class WakeToken:
     token_id: str
     owner_pid: int
     created_at: datetime
+    cooldown: bool = False
 
 
 class Spawner(Protocol):
@@ -70,13 +73,17 @@ def _guard(layout: StateLayout, *, wait_seconds: float, poll_seconds: float = _G
 
 def read_token(layout: StateLayout) -> WakeToken | None:
     """Unlocked read. A token that is missing, unparseable, incomplete or carries a naive
-    timestamp is None: all of them mean "no worker is responsible"."""
+    timestamp is None: all of them mean "no worker is responsible". `cooldown` is optional:
+    absent or false is an ordinary worker token, and anything but a boolean is damage."""
     try:
         data = json.loads(layout.wake_token.read_bytes())
         token_id, owner_pid = data["token_id"], data["owner_pid"]
         if not isinstance(token_id, str) or not token_id or isinstance(owner_pid, bool) or not isinstance(owner_pid, int):
             return None
-        return WakeToken(token_id, owner_pid, parse_utc(data["created_at"]))
+        cooldown = data.get("cooldown", False)
+        if not isinstance(cooldown, bool):
+            return None
+        return WakeToken(token_id, owner_pid, parse_utc(data["created_at"]), cooldown)
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return None
 
@@ -91,13 +98,15 @@ def try_launch(
     layout: StateLayout, wake: WakeSettings, spawner: Spawner, *, clock: Clock, log: Callable[[str], None] | None = None,
 ) -> LaunchOutcome:
     """`log`, when given, receives one line for a failed spawn and one for a failed token
-    cleanup; neither changes the returned outcome."""
+    cleanup; neither changes the returned outcome. A live cooldown token is reported as
+    "cooldown", not "already_pending": no worker is on its way, the state directory is
+    known to be failing."""
     now = clock.now()
     try:
         with _guard(layout, wait_seconds=wake.guard_wait_ms / 1000):
             existing = read_token(layout)
             if existing is not None and _is_live(existing, now, wake.stale_seconds):
-                return "already_pending"
+                return "cooldown" if existing.cooldown else "already_pending"
             token = WakeToken(secrets.token_hex(16), os.getpid(), now)
             atomic_write_json(
                 layout.wake_token,
@@ -120,6 +129,43 @@ def try_launch(
                 log(f"removing token {token.token_id} after the failed spawn failed: {cleanup_exc!r}")
         return "spawn_failed"
     return "spawned"
+
+
+def install_cooldown(
+    layout: StateLayout, wake: WakeSettings, *, clock: Clock, own_token_id: str | None = None,
+    log: Callable[[str], None] | None = None,
+) -> bool:
+    """A worker whose outcome could not be recorded durably (spec 6.4) leaves a cooldown token:
+    a new token_id, so the cleanup of the worker's own token can never delete it, aging out
+    after stale_seconds exactly like a worker token. Everything happens inside the guard lock.
+    A live token that is not the caller's own is left alone (that worker or cooldown already
+    holds the line); the caller's own token, which a run that failed before reaching the writer
+    lease has not released yet, is replaced. Returns whether a cooldown was installed. It never
+    raises: a guard or write failure is logged and means no cooldown, and there is no fallback."""
+    now = clock.now()
+    try:
+        with _guard(layout, wait_seconds=wake.guard_wait_ms / 1000):
+            existing = read_token(layout)
+            if existing is not None and existing.token_id != own_token_id and _is_live(existing, now, wake.stale_seconds):
+                if log is not None:
+                    log(f"not installing a cooldown: token {existing.token_id} is still live")
+                return False
+            atomic_write_json(
+                layout.wake_token,
+                {
+                    "token_id": secrets.token_hex(16), "owner_pid": os.getpid(), "created_at": format_utc(now),
+                    "cooldown": True,
+                },
+            )
+    except _GuardBusy:
+        if log is not None:
+            log("cannot install a cooldown: the wake guard stayed busy")
+        return False
+    except Exception as exc:
+        if log is not None:
+            log(f"cannot install a cooldown: {exc!r}")
+        return False
+    return True
 
 
 def _delete_token_if_owned(layout: StateLayout, token_id: str) -> None:

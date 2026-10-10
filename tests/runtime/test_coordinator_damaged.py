@@ -96,7 +96,8 @@ def test_a_corrupt_status_file_is_rebuilt_from_the_initial_state_and_logged(proj
 
     assert result.outcome == "succeeded"
     status = read_status(project.layout)
-    assert (status.state, status.status_generation, status.full_sync.last_result) == ("idle", 2, "succeeded")
+    seed = StatusFile.rebuilt(clock.now()).status_generation
+    assert (status.state, status.status_generation, status.full_sync.last_result) == ("idle", seed + 2, "succeeded")
     assert "status.json is corrupt" in (project.layout.logs_dir / "worker.log").read_text(encoding="utf-8")
 
 

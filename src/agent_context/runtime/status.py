@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from agent_context.runtime.statefiles import (
@@ -16,6 +16,7 @@ from agent_context.runtime.statefiles import (
     atomic_write_json,
     format_utc,
     parse_utc,
+    require_utc,
 )
 
 TrackName = Literal["full_sync", "incremental"]
@@ -30,6 +31,7 @@ HEARTBEAT_STALE_SECONDS = 60
 # nothing downstream ever does arithmetic on an absurd value.
 _MAX_FAILURE_COUNT = 1_000_000
 _RESULTS = ("succeeded", "completed_with_errors", "partial", "failed")
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -69,6 +71,18 @@ class StatusFile:
     @classmethod
     def initial(cls) -> StatusFile:
         return cls(None, "idle", None, None, None, 0, TrackState.initial(), TrackState.initial())
+
+    @classmethod
+    def rebuilt(cls, now: datetime) -> StatusFile:
+        """What a writer writes over a status.json that was read but could not be parsed (spec 6.7).
+        Both tracks start over, and status_generation is seeded with the UTC Unix epoch in
+        microseconds instead of restarting at 0 or 1: the generation is only monotonic within one
+        valid status lineage, and a restart from a small number would reuse notice_keys that
+        readers have already shown. A microsecond seed is very likely unique per rebuild without
+        claiming to exceed the unreadable value, and stays below the JSON safe-integer limit
+        (2**53 - 1) until the year 2255."""
+        seed = (require_utc(now) - _EPOCH) // timedelta(microseconds=1)
+        return replace(cls.initial(), status_generation=seed)
 
 
 class StatusCorruptError(ValueError):
