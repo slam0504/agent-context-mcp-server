@@ -221,3 +221,54 @@ def test_a_fatal_index_charge_survives_a_status_write_that_raises_something_othe
 
     assert (result.outcome, result.reason_code, result.status_write_failed) == ("failed", "state_write_failed", "initial")
     assert spawner.calls == []
+
+
+# --- a failed result whose text cannot be encoded (code review P1-2) -----------------------
+
+_LONE_SURROGATE_MESSAGE = "bad \ud800 text \u4e2d\u6587 \U0001f600"
+
+
+def test_a_failed_result_with_a_surrogate_in_its_message_still_ends_idle_and_charged(project, spawner, clock, monkeypatch, run_result):
+    _build(project)
+    _request(project, clock)
+    failed = run_result(
+        "failed", "transaction_failed", clean=False, message=_LONE_SURROGATE_MESSAGE, failed_sources=("approved-memory\udc80",),
+    )
+    monkeypatch.setattr(coordinator, "reconcile_locked", lambda *args, **kwargs: failed)
+
+    result = _run(project, spawner, clock)
+
+    assert (result.outcome, result.reason_code) == ("failed", "transaction_failed")
+    assert result.status_write_failed is None and result.disposition_failed is False
+    status = read_status(project.layout)
+    assert status.state == "idle" and status.heartbeat_at is None
+    assert status.full_sync.consecutive_failures == 1 and status.full_sync.last_result == "failed"
+    assert status.full_sync.next_retry_after == clock.now() + timedelta(seconds=30)
+    assert result.next_retry_after == clock.now() + timedelta(seconds=30)
+    assert status.full_sync.last_message == "bad \ufffd text \u4e2d\u6587 \U0001f600"
+    assert status.full_sync.failed_sources == ("approved-memory\ufffd",)
+    assert status.incremental == TrackState.initial()
+    assert len(_names(project.layout.requests_pending_dir)) == 1
+    assert _names(project.layout.processing_dir) == []
+
+
+def test_an_incremental_failure_with_a_surrogate_message_is_charged_to_the_incremental_track(project, spawner, clock, put_marker, monkeypatch, run_result):
+    from agent_context.store.sync import MarkerPathsResult
+
+    _build(project)
+    put_marker(project.layout, project.canonical("a.md"))
+    failed = run_result("failed", "transaction_failed", clean=False, message=_LONE_SURROGATE_MESSAGE)
+    monkeypatch.setattr(
+        coordinator, "index_marker_paths_locked",
+        lambda config, lease, paths: MarkerPathsResult(failed, frozenset(), frozenset(paths), {}),
+    )
+
+    result = _run(project, spawner, clock)
+
+    assert result.outcome == "failed" and result.status_write_failed is None
+    status = read_status(project.layout)
+    assert status.state == "idle"
+    assert status.incremental.consecutive_failures == 1
+    assert status.incremental.next_retry_after == clock.now() + timedelta(seconds=30)
+    assert status.incremental.last_message == "bad \ufffd text \u4e2d\u6587 \U0001f600"
+    assert len(_names(project.layout.dirty_dir)) == 1 and _names(project.layout.processing_dir) == []
