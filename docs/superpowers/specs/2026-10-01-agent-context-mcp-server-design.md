@@ -877,7 +877,7 @@ delay = min(base_delay * 2^(consecutive_failures - 1), max_delay)
 
 `source` 為 `startup`、`resume`、`clear`、`fork` 時建立 request；`fork` 比照 `resume`，因為分支出的 session 啟動時磁碟內容可能已經改變，而多筆 request 會在認領時合併，額外成本很低。`compact` 不觸發 reconcile，只清空該 session 的注入去重紀錄（見 7.6）。
 
-1. Hook 依 6.3 建立 `scope: all`、`reasons: [session_start]` 的 request 紀錄。
+1. 確保 `requests/pending/` 內有一筆 request 涵蓋這次需求：已有涵蓋全範圍 reconcile 的 pending request（`scope: all` 的 reconcile、任何 rebuild，或損壞而會被視為 rebuild 的檔案）時不再建立；否則依 6.3 建立 `scope: all`、`reasons: [session_start]` 的 request。只有 `requests/pending/` 內的檔案算數，`processing/` 內由 writer 處理中的 request 不算，避免處理期間出現的新訊號遺失。兩個 SessionStart 同時進行時，偶爾多留一筆 request 可以接受（認領時會合併）。
 2. 若退避期限已過，依 6.4 的 wake token 規則啟動 detached worker，hook 立即返回。DB 為 fatal（6.3）時仍照常建立第 1 步的 request（留待修復後處理），但不啟動 worker。
 3. Reconcile 失敗時，request 依 6.3 改名回 pending，並更新失敗狀態供 `doctor` 顯示。
 
@@ -1245,6 +1245,7 @@ eval/
   - Plan 2b Part A 審查後的補充（codex-reviewer）：6.3 明定 `dirty/`、`requests/pending/`、`processing/` 中以點開頭的項目（如 `.DS_Store`）不是協定檔案，不算 pending work；到期判定新增「`running` 且 heartbeat 未逾時時沒有任何 track 到期」；6.3 DB 狀態分類與 6.7 唯讀探測契約釐清：通過主檔身分檢查的檔案即使之後因 `meta` 版面不完整歸為 `unrecognized`，SQLite 仍可能建立 `-wal`、`-shm`，主檔內容與 mtime 不變。
   - Plan 2b Part B 審查後的補充（codex-reviewer）：6.1 `reconcile --source` 先以目前設定驗證 id、不存在時 `failed`／`config_error`（exit 2）且不留下 request，request 內已不存在的 source id 在 discovery 完整、無錯誤時略過並隨 request 刪除、寫入 log（6.3），不論 DB 狀態與執行者都不再放回重試；discovery 不完整時不略過、request 保留，手動指令在檢查之後才發現時仍回報 `failed`／`config_error`；手動 `reconcile`／`rebuild` 遇到 fatal DB 為 `failed`（exit 1），worker 與 `index --paths` 維持 `deferred`。6.6 新增 `state_io_failed`（其他狀態目錄 I/O 失敗；`state_write_failed` 只用於 status 寫入失敗），`status.json` 讀取失敗時先於放回遺留檔案結束；只有損壞 marker 或無法辨識的 `processing/` 檔案時，fatal DB 的 full-sync 階段是 `skipped_unavailable`。
   - Plan 2b 最終審查後的補充：6.6 新增 `internal_error`（同步核心丟出未預期的例外）：該階段記一次 `failed` 並設定退避、認領的工作放回、status 回到 `idle`、錯誤堆疊寫入 log，指令以 `failed`（exit 1）結束；status 寫入發生任何錯誤（不只 I/O 錯誤）都依 `state_write_failed` 處理。
+  - Plan 2b Part B 程式碼審查後的補充（codex-reviewer）：6.9 第 1 步由「建立 request」改為「確保有一筆 pending request 涵蓋這次需求」，已有涵蓋的 pending request 時不重複建立，`processing/` 內的 request 不算涵蓋，使 fatal DB 或持續部分失敗時連續的 SessionStart 不會讓 request 無限累積。
 
 - v3.6（2026-10-08）：依真實資料量測結果修正（使用者決定）。
   - 3.7：ownership resolver 指紋的拓撲部分，從「整個 slug index」縮小為「該文件自己的 `claude_slug` 對應的 slug」。每列納入 canonical 目錄字串；pre-read slug 與 `parse()` 的 hint 共用同一個 adapter 方法，每個 adapter 都要明確實作（codex-reviewer msg 993）。v3.5 的做法在真實資料上，每次執行都要對約 20,000 個目錄執行 git（約 505 秒）；這只涉及被引用的 slug，正確性不變。

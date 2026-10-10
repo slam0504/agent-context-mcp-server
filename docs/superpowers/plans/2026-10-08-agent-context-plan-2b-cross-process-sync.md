@@ -73,7 +73,7 @@
 - `older`：`SchemaMismatchError.found` 為整數且小於目前版本 → 合併結果升級為 `rebuild`（reasons 加 `schema_mismatch`）。
 - `newer`：`found` 大於目前版本 → 不降版。
 - `unrecognized`：`found is None`（外來 SQLite、損壞、無法辨識）、`JournalModeError`，或通過主檔身分檢查（有可讀的整數 `meta.schema_version`）但 `meta` 的欄位版面不完整（讀取 `meta` 失敗；SQLite 可能已替它留下 `-wal`／`-shm`，見 C19）→ 保留檔案，不 rebuild、不覆寫（沿用 Plan 2a 的 fail-closed 契約與人工移除指示）。
-- `newer`／`unrecognized` 合稱 fatal（r2 審查第 2 項）：PostToolUse launcher 與 `manual_index` 只寫 marker，不建立任何 request；`launch_session_start` 依 spec 6.9 照常建立 request（留待修復後處理）。所有 launcher、`release_and_recheck`、`wake_if_pending`、逾時 worker 的重新檢查在 fatal 時都不做 wake election，避免 worker 反覆執行必然失敗的工作。observe 回 `unavailable`（`schema_newer`／`schema_mismatch`），`doctor` 給人工處理指示。coordinator 在 fatal 時的記帳依 C22。
+- `newer`／`unrecognized` 合稱 fatal（r2 審查第 2 項）：PostToolUse launcher 與 `manual_index` 只寫 marker，不建立任何 request；`launch_session_start` 依 spec 6.9 確保 `requests/pending/` 有涵蓋全範圍 reconcile 的 request（已有就不重複建立，`processing/` 內的不算；fatal DB 照樣確保，留待修復後處理）。所有 launcher、`release_and_recheck`、`wake_if_pending`、逾時 worker 的重新檢查在 fatal 時都不做 wake election，避免 worker 反覆執行必然失敗的工作。observe 回 `unavailable`（`schema_newer`／`schema_mismatch`），`doctor` 給人工處理指示。coordinator 在 fatal 時的記帳依 C22。
 - DB `missing` 或 `older`、而 pending 只有 marker 沒有 request（launcher 在兩步之間被終止）：`worker`、`manual_reconcile`、`manual_rebuild` 的 coordinator 合成一筆 full-sync 工作（`manual_index` 不得合成或執行 full sync，見 C20）（`missing` → `reconcile`／`all`／`no_index`，走首次建置；`older` → `rebuild`／`all`／`schema_mismatch`），在同一個 lease 內先完成 full sync 再處理 marker。合成工作不落檔；失敗時照常記 `full_sync` 失敗與退避，marker 放回。
 
 **C6 lease 內的 `deferred`。** 核心在 lease 內回 `deferred` 時，只有實際認領並放回工作的 track 記一次 `failed`（保留原 `reason_code`）、設定退避；`lock_busy` 不記失敗。對外的 `CoordinatorResult.outcome` 保留 `deferred`（CLI exit 0），status track 記 `failed`；spec 6.6 明定這個對應。
@@ -789,6 +789,22 @@ DB 位於 `state_dir` 之外時，整個 `state_dir` 的檔案集合、內容與
 2. 若退避期限已過，依 6.4 的 wake token 規則啟動 detached worker，hook 立即返回。DB 為 fatal（6.3）時仍照常建立第 1 步的 request（留待修復後處理），但不啟動 worker。
 ````
 
+- [ ] **Step 21a：編輯 E12a——6.9 第 1 步改為確保有 pending request 涵蓋（codex-reviewer 程式碼審查裁決）**
+
+在 spec 中找到下列原文，整段取代為其後的新文字；並在 v3.7 修訂紀錄 Plan 2b 最終審查後的補充之後加一條「Plan 2b Part B 程式碼審查後的補充」。
+
+原文：
+
+````markdown
+1. Hook 依 6.3 建立 `scope: all`、`reasons: [session_start]` 的 request 紀錄。
+````
+
+新文字：
+
+````markdown
+1. 確保 `requests/pending/` 內有一筆 request 涵蓋這次需求：已有涵蓋全範圍 reconcile 的 pending request（`scope: all` 的 reconcile、任何 rebuild，或損壞而會被視為 rebuild 的檔案）時不再建立；否則依 6.3 建立 `scope: all`、`reasons: [session_start]` 的 request。只有 `requests/pending/` 內的檔案算數，`processing/` 內由 writer 處理中的 request 不算，避免處理期間出現的新訊號遺失。兩個 SessionStart 同時進行時，偶爾多留一筆 request 可以接受（認領時會合併）。
+````
+
 - [ ] **Step 22：編輯 E13——8.3 fault oracle：writer 被終止的三個時間點（對應 C15）**
 
 在 spec 中找到下列原文（v3.6），整段取代為其後的新文字。
@@ -828,7 +844,7 @@ DB 位於 `state_dir` 之外時，整個 `state_dir` 的檔案集合、內容與
   - 6.7：新增 heartbeat 的間隔、逾時門檻與停止順序；observed state 判定順序新增 `status_corrupt`，第 5、6 列涵蓋 `partial`；新增 UTC offset 要求（寫入端拒絕沒有時區的時間戳）與等號邊界；新增唯讀探測的檔案副作用契約。
   - 6.8：退避參數固定為常數並以飽和方式計算；手動 `--ignore-backoff` 同時略過兩條 track；新增時鐘不一致的處理。
   - 6.1：`reconcile`、`rebuild` 在退避期間回報 `deferred`／`backoff`；新增 `doctor` 的 exit code。
-  - 6.9：DB 為 fatal 時仍建立 request，但不啟動 worker。
+  - 6.9：DB 為 fatal 時仍建立 request，但不啟動 worker；第 1 步改為「確保有 pending request 涵蓋這次需求」（見 Step 21a）。
   - 8.3：補 writer 被終止的三個時間點（認領後、DB commit 後、最後的 status 寫入後）。
 ````
 
@@ -10381,7 +10397,7 @@ git commit -m "Add the detached worker" -m "spawn_detached starts agent-context 
   - `prefilter_path(config, raw_path: Path, cwd: Path) -> Path | None`：相對路徑以 `cwd` 解析並 canonical（不存在時沿用祖先規則），位於任一 `roots[].path` 或 `scan_roots[].path` 之下才回傳。
   - `record_paths(config, layout, raw_paths, *, cwd, reason, tool, clock) -> list[Path]`：對通過前置過濾的路徑各寫一個 marker，回傳寫入的 canonical 路徑。無法取 marker key 的路徑（NUL 字元、不是合法 UTF-8 的 surrogate escape）記 log 後略過，不影響其他路徑；寫入失敗（`OSError`）往外拋。
   - `launch_post_tool_use(config, paths, *, cwd, tool, spawner=None, clock=SYSTEM_CLOCK) -> LaunchOutcome | None`：`ensure_dirs` → 前置過濾＋寫 marker（沒有任何 marker 就結束）→ `classify_db`（fatal：不建 request、不喚醒；`missing`／`older`：`ensure_full_sync_request`）→ `wake_if_due`。不取 writer lock、不跑同步核心、不輸出 stdout、不拋例外。
-  - `launch_session_start(config, *, reasons=("session_start",), spawner=None, clock=SYSTEM_CLOCK)`：建立 `reconcile`／`all` request（fatal DB 照建，留待修復後）→ `wake_if_due`。
+  - `launch_session_start(config, *, reasons=("session_start",), spawner=None, clock=SYSTEM_CLOCK)`：以 `pending_request_covers(layout, "reconcile")` 檢查，`requests/pending/` 沒有涵蓋的 request 才建立 `reconcile`／`all` request（fatal DB 照樣確保，留待修復後）；只有 `requests/pending/` 內的檔案算涵蓋，`processing/` 內的不算，所以處理期間出現的新訊號不會遺失；兩個 SessionStart 同時進行時偶爾多留一筆可接受（認領時合併）→ `wake_if_due`。
   - `wake_if_pending(config, *, spawner=None, clock=SYSTEM_CLOCK)`：只做 `wake_if_due`，不寫任何檔案、不建立目錄。
 - CLI：
   - `reconcile [--source ...] [--wait N] [--ignore-backoff]`、`rebuild [--wait N] [--ignore-backoff]` → `run_writer(kind="manual_*")`；`index --paths ... [--wait N]` 寫 marker 後 `run_writer(kind="manual_index")`，沒有 `--ignore-backoff`。
@@ -10405,6 +10421,7 @@ git commit -m "Add the detached worker" -m "spawn_detached starts agent-context 
 - launcher 不取 writer lock → `test_a_launcher_never_waits_for_a_writer_that_holds_the_lock`（真實子程序持有 lock）。
 - DB 不存在／較舊／fatal 四種 → `test_without_an_index_...`、`test_with_an_older_index_the_request_is_a_rebuild`、`test_a_worker_started_this_way_builds_the_index_and_then_processes_the_marker`、`test_a_fatal_index_gets_a_marker_only_no_request_no_worker[newer|foreign_sqlite|truncated|not_wal]`（主檔 bytes 與 mtime 不變；非 `newer` 的三種不得出現 `-wal`／`-shm`，C19）。
 - `launch_session_start`／`wake_if_pending` 在 fatal DB → `test_session_start_on_a_fatal_index_keeps_its_request_...`、`test_wake_if_pending_on_a_fatal_index_wakes_nobody`。
+- SessionStart 去重 → `test_consecutive_session_starts_leave_one_pending_request`、`test_consecutive_session_starts_on_a_fatal_index_leave_one_pending_request[...]`、`test_session_starts_after_a_create_that_published_the_file_but_failed_leave_one_request`、`test_session_starts_while_every_spawn_fails_leave_one_pending_request`、`test_a_request_held_in_processing_does_not_cover_a_new_session_start`、`test_a_pending_rebuild_covers_a_session_start`。
 - CLI JSON：`test_a_final_status_write_failure_is_visible_although_the_outcome_is_succeeded`、`test_a_failed_disposition_is_visible_...`、`test_the_runtime_fields_are_present_on_every_command_...`。
 - CLI `index --paths` 四種 DB 狀態（C20）→ `test_index_on_a_usable_index_...`、`test_index_without_an_index_defers_...`、`test_index_on_an_older_index_...`、`test_index_on_a_fatal_index_only_leaves_the_marker[newer|unrecognized]`；以 monkeypatch 讓 `rebuild_locked`／`reconcile_locked` 一呼叫就失敗，斷言 `missing`／`older` 時 CLI 程序內沒有呼叫。
 - `incremental` 退避 → `test_index_inside_the_incremental_backoff_only_leaves_the_marker`。手動 `reconcile` 退避 → `test_reconcile_inside_the_backoff_leaves_its_request_and_says_when_to_come_back`、`test_reconcile_ignore_backoff_runs_and_the_marker_stage_of_the_same_lease_ignores_the_backoff_too`。
@@ -10899,6 +10916,84 @@ def test_session_start_on_a_fatal_index_keeps_its_request_for_after_the_repair_a
     assert launch_session_start(config, spawner=spawner, clock=clock) is None
 
     assert len(_requests(project)) == 1 and spawner.calls == []
+
+
+def test_consecutive_session_starts_leave_one_pending_request(config, project, spawner, clock):
+    _build(project)
+
+    for _ in range(3):
+        launch_session_start(config, spawner=spawner, clock=clock)
+
+    assert len(_requests(project)) == 1
+
+
+@pytest.mark.parametrize("kind", FATAL_KINDS)
+def test_consecutive_session_starts_on_a_fatal_index_leave_one_pending_request(config, project, spawner, clock, kind):
+    _unusable(project, kind)
+
+    for _ in range(3):
+        assert launch_session_start(config, spawner=spawner, clock=clock) is None
+
+    assert len(_requests(project)) == 1 and spawner.calls == []
+
+
+def test_session_starts_after_a_create_that_published_the_file_but_failed_leave_one_request(config, project, spawner, clock, monkeypatch):
+    from agent_context.runtime import statefiles
+
+    _build(project)
+    real_fsync_dir = statefiles.fsync_dir
+
+    def failing_fsync(directory):
+        if directory == project.layout.requests_pending_dir:
+            raise OSError(5, "simulated directory fsync failure")
+        real_fsync_dir(directory)
+
+    monkeypatch.setattr(statefiles, "fsync_dir", failing_fsync)
+
+    assert launch_session_start(config, spawner=spawner, clock=clock) is None  # swallowed after the file was published
+    for _ in range(2):
+        launch_session_start(config, spawner=spawner, clock=clock)
+
+    assert len(_requests(project)) == 1
+
+
+def test_session_starts_while_every_spawn_fails_leave_one_pending_request(config, project, spawner, clock):
+    _build(project)
+    spawner.error = OSError("cannot start a worker")
+
+    for _ in range(3):
+        launch_session_start(config, spawner=spawner, clock=clock)
+
+    assert len(_requests(project)) == 1
+
+
+def test_a_request_held_in_processing_does_not_cover_a_new_session_start(config, project, spawner, clock):
+    from agent_context.runtime.pending import create_request, new_run_id
+
+    _build(project)
+    project.layout.ensure_dirs()
+    held = create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("session_start",), clock=clock)
+    (project.layout.requests_pending_dir / f"{held.request_id}.yaml").rename(
+        project.layout.processing_dir / f"{new_run_id(clock)}--request--{held.request_id}.yaml"
+    )
+
+    launch_session_start(config, spawner=spawner, clock=clock)
+
+    assert len(_requests(project)) == 1
+    assert len(list(project.layout.processing_dir.iterdir())) == 1
+
+
+def test_a_pending_rebuild_covers_a_session_start(config, project, spawner, clock):
+    from agent_context.runtime.pending import create_request
+
+    _build(project)
+    project.layout.ensure_dirs()
+    create_request(project.layout, operation="rebuild", scope="all", sources=(), reasons=("manual",), clock=clock)
+
+    launch_session_start(config, spawner=spawner, clock=clock)
+
+    [request] = _requests(project)
+    assert request["operation"] == "rebuild"
 
 
 # --- wake_if_pending -----------------------------------------------------------------------------------
@@ -11500,7 +11595,7 @@ from typing import TYPE_CHECKING
 
 from agent_context.ownership.slug import canonical_path
 from agent_context.runtime.observe import classify_db, is_fatal
-from agent_context.runtime.pending import create_request, new_marker, write_marker
+from agent_context.runtime.pending import create_request, new_marker, pending_request_covers, write_marker
 from agent_context.runtime.statefiles import SYSTEM_CLOCK, Clock, StateLayout
 from agent_context.runtime.trigger import ensure_full_sync_request, wake_if_due
 from agent_context.runtime.wake import LaunchOutcome, Spawner
@@ -11604,13 +11699,17 @@ def launch_session_start(
     config: AppConfig, *, reasons: Sequence[str] = ("session_start",), spawner: Spawner | None = None,
     clock: Clock = SYSTEM_CLOCK,
 ) -> LaunchOutcome | None:
-    """Spec 6.9 steps 1-2: always leave a full-scope reconcile request; wake a worker if the
-    index is usable and the full-sync track is past its backoff. On a fatal index the request
-    waits for the repair, and nobody is woken."""
+    """Spec 6.9 steps 1-2: make sure a pending request covers a full-scope reconcile (create
+    one unless requests/pending/ already holds a covering request; one a writer is processing
+    does not count, so a new signal is never lost); wake a worker if the index is usable and
+    the full-sync track is past its backoff. On a fatal index the request waits for the
+    repair, and nobody is woken. Two SessionStarts racing may both create one: harmless, the
+    writer merges them."""
     layout = StateLayout.for_config(config)
     try:
         layout.ensure_dirs()
-        create_request(layout, operation="reconcile", scope="all", sources=(), reasons=tuple(reasons), clock=clock)
+        if not pending_request_covers(layout, "reconcile"):
+            create_request(layout, operation="reconcile", scope="all", sources=(), reasons=tuple(reasons), clock=clock)
         return wake_if_due(config, layout, _spawner(layout, spawner), clock=clock, log=partial(log_event, layout, clock))
     except Exception as exc:
         log_event(layout, clock, f"launch_session_start failed: {exc!r}")
@@ -12601,7 +12700,7 @@ def test_two_hooks_for_the_same_file_leave_one_marker(make_project, start_child,
     assert len(_markers(project)) == 1 and len(_lines(spawn_log)) == 1
 
 
-def test_two_session_starts_together_keep_both_requests_and_start_one_worker(make_project, start_child, finish_child, wait_for_file, tmp_path):
+def test_two_session_starts_together_leave_a_covering_request_and_start_one_worker(make_project, start_child, finish_child, wait_for_file, tmp_path):
     project = make_project(wake=RACING_LAUNCHERS)
     _build(project)
     directory, spawn_log = tmp_path / "rendezvous", tmp_path / "spawns.log"
@@ -12615,7 +12714,8 @@ def test_two_session_starts_together_keep_both_requests_and_start_one_worker(mak
     outcomes = sorted(finish_child(child).strip() for child in children)
 
     assert outcomes == ["already_pending", "spawned"]
-    assert len(_requests(project)) == 2 and len(_lines(spawn_log)) == 1
+    # Both may pass the coverage check before either creates; a duplicate is harmless (merged by the writer).
+    assert len(_requests(project)) in (1, 2) and len(_lines(spawn_log)) == 1
 
 
 def test_many_different_triggers_at_once_start_a_single_worker(make_project, start_child, finish_child, wait_for_file, tmp_path, put_marker):
@@ -12905,6 +13005,13 @@ git commit -m "Add the fault-oracle columns and the concurrency and crash matrix
 
 ### Task 10：`doctor`
 
+**Part C 驗收阻擋項（必須在 Plan 4 接上 hook 之前完成）：** 下列兩項是 Part B 程式碼審查（codex-reviewer）確認、刻意留給 Part C 的缺口，兩項都會動到 `status_generation` 與失敗記帳（failure accounting）的契約（C6／C15／C16／C22 與 spec 6.6、6.7），所以不能在 Plan 4 之後才補：
+
+1. 損壞的 `status.json` 必須在「這次執行沒有任何工作」時也被修復。目前只有 writer 真的要寫 status 時才會用初始狀態重建，沒有工作的執行會讓損壞檔案一直留著（observed state 長期是 `failed`／`status_corrupt`）。修法必須決定重建時 `status_generation` 如何接續，以及是否算一次失敗記帳。
+2. 持續發生的 `state_io_failed` 必須節流或退避。目前這個原因不會寫入任何 track 的 `next_retry_after`，狀態目錄持續不可用時，沒有任何退避能擋住下一次觸發再喚醒 worker 重試。修法必須決定它屬於哪一條 track、是否遞增 `consecutive_failures`，以及 status 本身也寫不進去時的行為。
+
+驗收：兩項各有失敗測試先紅後綠（含 hook 觸發連續多次的情境），並更新 spec 6.6／6.7 與 C 契約。
+
 **Files:**
 - Create: `src/agent_context/runtime/doctor.py`
 - Modify: `src/agent_context/cli.py`（`doctor [--json]`）
@@ -12938,6 +13045,12 @@ git commit -m "Add the fault-oracle columns and the concurrency and crash matrix
 
 ## 修訂紀錄
 
+- r7（2026-10-10）：依 codex-reviewer 對 Part B 程式碼的審查裁決修正。
+  - C2：`index_marker_paths_locked` 的逐路徑判定只用核心執行當下的分類（執行前一次取得 identity 與解析結果），核心之後不再呼叫 `_claim_raw_paths`／`_resolve_target_path`；補「symlink root 在列舉期間被改指」的迴歸測試。
+  - `status.json` 的自由文字欄位在序列化邊界把 surrogate 換成 U+FFFD（一般 Unicode 原樣保留、不改用 `ensure_ascii=True`）。
+  - SessionStart 去重：`launch_session_start` 先用 `pending_request_covers` 檢查，只有 `requests/pending/` 算涵蓋；spec 6.9 第 1 步與 Step 21a 同步。
+  - `pending.py` 註解與測試固定「有 libyaml 時請求以 C loader 語意解析」。
+  - Part C（Task 10）新增驗收阻擋項。
 - r6（2026-10-08）：依 codex-reviewer msg 1010（r5 NEEDS REVISION）修正。
   - Task 6 第 3 步改為共同前置加上三個互斥分支（A：`manual_index` 且 DB 不是 `ok`；B：DB fatal 的 C22 專用路徑；C：其餘），分支 A／B 明列不呼叫 `claim`／`merge_claimed`／`decide`／`apply_dispositions`／核心、不進入第 4–7 步；分支 B 寫明 status 的寫入時機與 R1／R2 的套用。
   - C22 四個測試案例改以 spy 斷言上述函式、heartbeat 啟動與 spawner 都沒被呼叫。
