@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 from agent_context.ownership.slug import canonical_path
 from agent_context.runtime.observe import classify_db, is_fatal
-from agent_context.runtime.pending import create_request, new_marker, write_marker
+from agent_context.runtime.pending import create_request, new_marker, pending_request_covers, write_marker
 from agent_context.runtime.statefiles import SYSTEM_CLOCK, Clock, StateLayout
 from agent_context.runtime.trigger import ensure_full_sync_request, wake_if_due
 from agent_context.runtime.wake import LaunchOutcome, Spawner
@@ -119,13 +119,17 @@ def launch_session_start(
     config: AppConfig, *, reasons: Sequence[str] = ("session_start",), spawner: Spawner | None = None,
     clock: Clock = SYSTEM_CLOCK,
 ) -> LaunchOutcome | None:
-    """Spec 6.9 steps 1-2: always leave a full-scope reconcile request; wake a worker if the
-    index is usable and the full-sync track is past its backoff. On a fatal index the request
-    waits for the repair, and nobody is woken."""
+    """Spec 6.9 steps 1-2: make sure a pending request covers a full-scope reconcile (create
+    one unless requests/pending/ already holds a covering request; one a writer is processing
+    does not count, so a new signal is never lost); wake a worker if the index is usable and
+    the full-sync track is past its backoff. On a fatal index the request waits for the
+    repair, and nobody is woken. Two SessionStarts racing may both create one: harmless, the
+    writer merges them."""
     layout = StateLayout.for_config(config)
     try:
         layout.ensure_dirs()
-        create_request(layout, operation="reconcile", scope="all", sources=(), reasons=tuple(reasons), clock=clock)
+        if not pending_request_covers(layout, "reconcile"):
+            create_request(layout, operation="reconcile", scope="all", sources=(), reasons=tuple(reasons), clock=clock)
         return wake_if_due(config, layout, _spawner(layout, spawner), clock=clock, log=partial(log_event, layout, clock))
     except Exception as exc:
         log_event(layout, clock, f"launch_session_start failed: {exc!r}")

@@ -485,6 +485,84 @@ def test_session_start_on_a_fatal_index_keeps_its_request_for_after_the_repair_a
     assert len(_requests(project)) == 1 and spawner.calls == []
 
 
+def test_consecutive_session_starts_leave_one_pending_request(config, project, spawner, clock):
+    _build(project)
+
+    for _ in range(3):
+        launch_session_start(config, spawner=spawner, clock=clock)
+
+    assert len(_requests(project)) == 1
+
+
+@pytest.mark.parametrize("kind", FATAL_KINDS)
+def test_consecutive_session_starts_on_a_fatal_index_leave_one_pending_request(config, project, spawner, clock, kind):
+    _unusable(project, kind)
+
+    for _ in range(3):
+        assert launch_session_start(config, spawner=spawner, clock=clock) is None
+
+    assert len(_requests(project)) == 1 and spawner.calls == []
+
+
+def test_session_starts_after_a_create_that_published_the_file_but_failed_leave_one_request(config, project, spawner, clock, monkeypatch):
+    from agent_context.runtime import statefiles
+
+    _build(project)
+    real_fsync_dir = statefiles.fsync_dir
+
+    def failing_fsync(directory):
+        if directory == project.layout.requests_pending_dir:
+            raise OSError(5, "simulated directory fsync failure")
+        real_fsync_dir(directory)
+
+    monkeypatch.setattr(statefiles, "fsync_dir", failing_fsync)
+
+    assert launch_session_start(config, spawner=spawner, clock=clock) is None  # swallowed after the file was published
+    for _ in range(2):
+        launch_session_start(config, spawner=spawner, clock=clock)
+
+    assert len(_requests(project)) == 1
+
+
+def test_session_starts_while_every_spawn_fails_leave_one_pending_request(config, project, spawner, clock):
+    _build(project)
+    spawner.error = OSError("cannot start a worker")
+
+    for _ in range(3):
+        launch_session_start(config, spawner=spawner, clock=clock)
+
+    assert len(_requests(project)) == 1
+
+
+def test_a_request_held_in_processing_does_not_cover_a_new_session_start(config, project, spawner, clock):
+    from agent_context.runtime.pending import create_request, new_run_id
+
+    _build(project)
+    project.layout.ensure_dirs()
+    held = create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("session_start",), clock=clock)
+    (project.layout.requests_pending_dir / f"{held.request_id}.yaml").rename(
+        project.layout.processing_dir / f"{new_run_id(clock)}--request--{held.request_id}.yaml"
+    )
+
+    launch_session_start(config, spawner=spawner, clock=clock)
+
+    assert len(_requests(project)) == 1
+    assert len(list(project.layout.processing_dir.iterdir())) == 1
+
+
+def test_a_pending_rebuild_covers_a_session_start(config, project, spawner, clock):
+    from agent_context.runtime.pending import create_request
+
+    _build(project)
+    project.layout.ensure_dirs()
+    create_request(project.layout, operation="rebuild", scope="all", sources=(), reasons=("manual",), clock=clock)
+
+    launch_session_start(config, spawner=spawner, clock=clock)
+
+    [request] = _requests(project)
+    assert request["operation"] == "rebuild"
+
+
 # --- wake_if_pending -----------------------------------------------------------------------------------
 
 def test_wake_if_pending_with_nothing_pending_does_nothing(config, project, spawner, clock):

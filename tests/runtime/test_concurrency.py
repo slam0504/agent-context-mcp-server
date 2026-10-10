@@ -189,7 +189,7 @@ def test_two_hooks_for_the_same_file_leave_one_marker(make_project, start_child,
     assert len(_markers(project)) == 1 and len(_lines(spawn_log)) == 1
 
 
-def test_two_session_starts_together_keep_both_requests_and_start_one_worker(make_project, start_child, finish_child, wait_for_file, tmp_path):
+def test_two_session_starts_together_leave_a_covering_request_and_start_one_worker(make_project, start_child, finish_child, wait_for_file, tmp_path):
     project = make_project(wake=RACING_LAUNCHERS)
     _build(project)
     directory, spawn_log = tmp_path / "rendezvous", tmp_path / "spawns.log"
@@ -203,7 +203,8 @@ def test_two_session_starts_together_keep_both_requests_and_start_one_worker(mak
     outcomes = sorted(finish_child(child).strip() for child in children)
 
     assert outcomes == ["already_pending", "spawned"]
-    assert len(_requests(project)) == 2 and len(_lines(spawn_log)) == 1
+    # Both may pass the coverage check before either creates; a duplicate is harmless (merged by the writer).
+    assert len(_requests(project)) in (1, 2) and len(_lines(spawn_log)) == 1
 
 
 def test_many_different_triggers_at_once_start_a_single_worker(make_project, start_child, finish_child, wait_for_file, tmp_path, put_marker):
