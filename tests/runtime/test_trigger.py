@@ -134,3 +134,51 @@ def test_only_oserror_from_the_launch_is_absorbed(config, project, spawner, cloc
     monkeypatch.setattr(trigger, "try_launch", boom)
     with pytest.raises(RuntimeError):
         wake_if_due(config, project.layout, spawner, clock=clock)
+
+
+@pytest.fixture
+def census_calls(monkeypatch):
+    """Counts the pending censuses (a YAML parse per request) wake_if_due takes."""
+    from agent_context.runtime import trigger
+
+    calls: list[object] = []
+    real = trigger.pending_summary
+
+    def counting(layout):
+        calls.append(layout)
+        return real(layout)
+
+    monkeypatch.setattr(trigger, "pending_summary", counting)
+    return calls
+
+
+def test_a_fatal_database_is_decided_before_the_pending_census(config, project, spawner, clock, make_db, census_calls):
+    make_db(project.db_path, schema_version=999)
+    project.layout.ensure_dirs()
+    _request(project.layout, clock)
+
+    assert wake_if_due(config, project.layout, spawner, clock=clock) is None
+    assert census_calls == []
+
+
+def test_a_fresh_running_heartbeat_is_decided_before_the_pending_census(config, project, spawner, clock, census_calls):
+    _build_index(project)
+    project.layout.ensure_dirs()
+    _request(project.layout, clock)
+    running = replace(StatusFile.initial(), state="running", heartbeat_at=clock.now(), started_at=clock.now(), run_id="r")
+    write_status(project.layout, running)
+
+    assert wake_if_due(config, project.layout, spawner, clock=clock) is None
+    assert census_calls == []
+
+    clock.advance(61)
+    assert wake_if_due(config, project.layout, spawner, clock=clock) == "spawned"
+    assert len(census_calls) == 1
+
+
+def test_a_usable_index_with_no_running_writer_still_takes_the_census(config, project, spawner, clock, census_calls):
+    _build_index(project)
+    project.layout.ensure_dirs()
+
+    assert wake_if_due(config, project.layout, spawner, clock=clock) is None
+    assert len(census_calls) == 1

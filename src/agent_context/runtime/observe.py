@@ -110,7 +110,7 @@ def due_tracks(
         return frozenset()
     # The running writer's own processing files are pending work to a census, but a worker
     # started for them could only time out on the lock. Only a stale heartbeat (recovery) lifts this.
-    if status is not None and status.state == "running" and not _heartbeat_is_stale(status, now):
+    if writer_is_running(status, now):
         return frozenset()
     full_sync = status.full_sync if status is not None else TrackState.initial()
     incremental = status.incremental if status is not None else TrackState.initial()
@@ -122,6 +122,12 @@ def due_tracks(
     if db_state == "ok" and summary.incremental_work > 0 and is_due(incremental, now):
         due.add("incremental")
     return frozenset(due)
+
+
+def writer_is_running(status: StatusFile | None, now: datetime) -> bool:
+    """A writer that says it is running and has a fresh heartbeat. A stale heartbeat means the
+    writer is gone and its leftovers are due for recovery."""
+    return status is not None and status.state == "running" and not _heartbeat_is_stale(status, now)
 
 
 def _heartbeat_is_stale(status: StatusFile, now: datetime) -> bool:

@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from agent_context.runtime.observe import DbState, classify_db, due_tracks
+from agent_context.runtime.observe import DbState, classify_db, due_tracks, is_fatal, writer_is_running
 from agent_context.runtime.pending import create_request, pending_request_covers, pending_summary
 from agent_context.runtime.statefiles import Clock, StateLayout
 from agent_context.runtime.status import read_status_lenient
@@ -25,8 +25,13 @@ def wake_if_due(
     means "nothing to do now", and so does a wake lock or token that cannot be used: the next
     trigger looks again, and a caller that has already finished a run keeps that run's outcome."""
     try:
-        summary = pending_summary(layout)
-        due = due_tracks(summary, read_status_lenient(layout), classify_db(config.local.db_path), now=clock.now())
+        status = read_status_lenient(layout)
+        db_state = classify_db(config.local.db_path)
+        now = clock.now()
+        # The census parses every pending request, so the two answers that need no census come first.
+        if is_fatal(db_state) or writer_is_running(status, now):
+            return None
+        due = due_tracks(pending_summary(layout), status, db_state, now=now)
     except OSError as exc:
         if log is not None:
             log(f"cannot inspect pending work: {exc!r}")

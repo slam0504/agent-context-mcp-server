@@ -908,3 +908,68 @@ def test_an_orphaned_marker_whose_path_cannot_be_encoded_is_recovered_and_claime
     assert report.restored_markers == (layout.dirty_dir / f"{key}.json",)
     claimed = _claim(layout, clock)
     assert [(m.key, m.marker) for m in claimed.markers] == [(key, None)]
+
+
+# --- the request loader: libyaml when there is one, the same answers either way ---------------------
+
+_VALID = (
+    b"operation: reconcile\nscope: all\nsources: []\nreasons:\n- session_start\ncreated_at: '2026-10-08T00:00:00Z'\n"
+)
+_REQUEST_CONTENTS = {
+    "valid": _VALID,
+    "valid_sources": (
+        b"operation: reconcile\nscope: sources\nsources:\n- approved-memory\nreasons:\n- manual\n"
+        b"created_at: '2026-10-08T00:00:00.123456+00:00'\n"
+    ),
+    "unquoted_timestamp": b"operation: reconcile\nscope: all\nsources: []\nreasons: [x]\ncreated_at: 2026-10-08T00:00:00Z\n",
+    "empty": b"",
+    "not_a_mapping": b"- a\n- b\n",
+    "scalar": b"just text\n",
+    "missing_key": b"operation: reconcile\nscope: all\nsources: []\nreasons: [x]\n",
+    "bad_operation": _VALID.replace(b"reconcile", b"explode"),
+    "rebuild_with_sources": b"operation: rebuild\nscope: sources\nsources: [a]\nreasons: [x]\ncreated_at: '2026-10-08T00:00:00Z'\n",
+    "non_string_reason": b"operation: reconcile\nscope: all\nsources: []\nreasons: [1]\ncreated_at: '2026-10-08T00:00:00Z'\n",
+    "bad_timestamp": _VALID.replace(b"2026-10-08T00:00:00Z", b"yesterday"),
+    "broken_syntax": b"operation: [reconcile\nscope: {\n",
+    "tab_indent": b"operation: reconcile\n\tscope: all\n",
+    "python_tag": b"operation: !!python/object/apply:os.system ['true']\n",
+    "invalid_utf8": b"operation: reconcile\nscope: \xff\xfe\n",
+    "nul_byte": b"operation: reconcile\x00\nscope: all\n",
+    "utf16": _VALID.decode().encode("utf-16"),
+    "alias_loop": b"a: &x [*x]\n",
+    "deeply_nested": b"[" * 5000 + b"]" * 5000,
+}
+
+
+@pytest.mark.parametrize("name", sorted(_REQUEST_CONTENTS))
+def test_the_c_and_pure_python_loaders_read_a_request_identically(name, monkeypatch):
+    if not hasattr(yaml, "CSafeLoader"):
+        pytest.skip("libyaml is not available, so there is no C loader to compare")
+    raw = _REQUEST_CONTENTS[name]
+    outcomes = []
+    for loader in (yaml.SafeLoader, yaml.CSafeLoader):
+        monkeypatch.setattr(pending_module, "_YAML_LOADER", loader)
+        outcomes.append(pending_module._parse_request(raw, "id"))
+    assert outcomes[0] == outcomes[1]
+    assert (outcomes[0] is not None) == (name in ("valid", "valid_sources", "utf16"))
+
+
+def test_the_request_loader_is_the_c_loader_when_libyaml_is_available():
+    expected = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    assert pending_module._YAML_LOADER is expected
+
+
+def test_the_request_loader_falls_back_to_the_pure_python_loader_without_libyaml(child_env):
+    import subprocess
+    import sys
+
+    script = (
+        "import yaml\n"
+        "if hasattr(yaml, 'CSafeLoader'):\n"
+        "    del yaml.CSafeLoader\n"
+        "from agent_context.runtime import pending\n"
+        "assert pending._YAML_LOADER is yaml.SafeLoader\n"
+        "assert pending._parse_request(" + repr(_VALID) + ", 'id') is not None\n"
+    )
+    completed = subprocess.run([sys.executable, "-c", script], env=child_env, capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr

@@ -53,6 +53,9 @@ _PROCESSING_FILE = re.compile(
     rf"(?P<run_id>{_ID})--(?:dirty--(?P<key>[0-9a-f]{{64}})\.json|request--(?P<request_id>{_ID})\.yaml)"
 )
 _ID_ATTEMPTS = 8
+# Reading every pending request is the cost of each census; libyaml is about an order of
+# magnitude faster than the pure-Python loader and reads the same documents.
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
 def _new_id(clock: Clock) -> str:
@@ -192,7 +195,7 @@ def _string_list(value: object) -> tuple[str, ...]:
 
 def _parse_request(raw: bytes, request_id: str) -> Request | None:
     try:
-        data = yaml.safe_load(raw)
+        data = yaml.load(raw, Loader=_YAML_LOADER)  # noqa: S506 -- a safe loader
         operation, scope = data["operation"], data["scope"]
         sources, reasons = _string_list(data["sources"]), _string_list(data["reasons"])
         if operation not in ("reconcile", "rebuild") or scope not in ("all", "sources"):
