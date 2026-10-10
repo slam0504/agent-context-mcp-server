@@ -213,7 +213,7 @@
 
 **C13 Plan 4 邊界。** Plan 2b 只證明一般 POSIX detached 行為；真實 Claude Code payload、`source` 過濾、stdout 汙染與 host detach 留在 Plan 4，PR 描述明列未驗證。
 
-**C14 `doctor` exit code。** `clean`／`running`／`requested` → 0；`failed`／`unavailable` → 1；`ConfigError` → 2；identity invariant → 3。JSON 與文字都明列 observed state；需要「只接受 clean」的腳本應讀 state 欄位，不只看 exit code。
+**C14 `doctor` exit code。** `clean`／`running`／`requested` → 0；`failed`／`unavailable` → 1；`ConfigError` → 2；identity invariant → 3。JSON 與文字都明列 observed state；需要「只接受 clean」的腳本應讀 state 欄位，不只看 exit code。identity invariant 由 `doctor` 自己的 discovery 發現時（`RepoIdentityCollisionError`、`DuplicateSourceRootIdError`），報告照常輸出並在 discovery 區段帶出原因，exit 3；`ConfigError` 發生在報告產生之前，只有 stderr 一行與 exit 2（Task 10）。
 
 ---
 
@@ -231,7 +231,7 @@ src/agent_context/
 │   ├── coordinator.py  # Part B：RunRequest、CoordinatorResult、run_writer、heartbeat；Part C：損壞 status 的修復、state_not_recorded
 │   ├── worker.py       # Part B：spawn_detached、worker_main、log 上限
 │   ├── launch.py       # Part B：prefilter_path、launch_post_tool_use、launch_session_start、wake_if_pending
-│   └── doctor.py       # Part C：DoctorReport、collect、render_text、render_json
+│   └── doctor.py       # Part C：DoctorReport、collect、exit_code、to_dict、render_text、render_json
 ├── store/sync.py       # Part B：路徑 marker 分類 API（Task 5）
 ├── pipeline.py         # Part B：PlannedRun.blocked_repo_paths（Task 5）
 ├── adapters/discovery.py # Part B：壞 repo 的 observed 路徑（Task 5）
@@ -13995,7 +13995,7 @@ git commit -m "Add the fault-oracle columns and the concurrency and crash matrix
 
 ### Part C 展開說明（Task 11）
 
-Part C 的 Task 11 已展開成逐步的 TDD 計畫（Task 10 `doctor` 仍是骨架，之後另行展開）。展開方式與 Part B 相同：在隔離的 git worktree（detached 於 `c7c1b7c`，即 PR #8 合併後的 main）依步驟順序重放，每個階段先套用測試、確認失敗、再套用實作、確認轉綠，最後在 Python 3.14（repo 的 `.venv`）與 3.13（`~/.cache/agent-context-py313-venv`）各跑過全套 `pytest -q -W error`；計畫中的程式碼區塊與重放用的檔案逐字相同（從本文件抽出區塊重建 worktree，再與開發時的 worktree 以 `diff -r` 比對）。閱讀方式（新檔案給完整內容、既有檔案給 unified diff、`git apply`）同 Part B 的「閱讀方式」。
+Part C 的 Task 11 已展開成逐步的 TDD 計畫（Task 10 `doctor` 的展開說明接在本節之後）。展開方式與 Part B 相同：在隔離的 git worktree（detached 於 `c7c1b7c`，即 PR #8 合併後的 main）依步驟順序重放，每個階段先套用測試、確認失敗、再套用實作、確認轉綠，最後在 Python 3.14（repo 的 `.venv`）與 3.13（`~/.cache/agent-context-py313-venv`）各跑過全套 `pytest -q -W error`；計畫中的程式碼區塊與重放用的檔案逐字相同（從本文件抽出區塊重建 worktree，再與開發時的 worktree 以 `diff -r` 比對）。閱讀方式（新檔案給完整內容、既有檔案給 unified diff、`git apply`）同 Part B 的「閱讀方式」。
 
 Task 11 的契約來自 codex-reviewer 對 Part B 程式碼審查缺口的裁決（mailroom msg 1138，已寫成 C24）：缺口 1（損壞的 `status.json`）與缺口 2（`state_io_failed` 等狀態無法被記錄時的節流）合在同一個 Task，因為兩項都動到 `status_generation` 與失敗記帳的契約，而且修復寫入失敗本身就是 cooldown 的觸發條件之一，拆成兩張票反而要在中間放一個不完整的狀態。Task 內分成兩個階段（各自先紅後綠），可以分開審查。
 
@@ -14021,13 +14021,50 @@ Task 11 的契約來自 codex-reviewer 對 Part B 程式碼審查缺口的裁決
 **偏離骨架／裁決之處（逐條，含理由）**
 1. **cooldown 取代 worker 自己的原 token**（裁決寫「已有另一個未過期的 token 時不覆蓋」，沒有談自己的 token）：`run_writer` 在取得 writer lock 之後才釋放 worker 的 token，所以建立目錄或 request、開啟 writer lock 失敗這幾條 `state_io_failed` 路徑結束時，自己的 token 還在；按字面規則 cooldown 永遠裝不上，`writer-lock` 的測試會失敗。解法是 `install_cooldown(own_token_id=...)`：自己的 token 視為可取代，其他任何未過期的 token（worker 或 cooldown）一律不動。這個細節已寫進 C24 與 spec 6.4。
 2. **改寫一個既有測試**：`test_coordinator_damaged.py::test_a_corrupt_status_file_is_rebuilt_from_the_initial_state_and_logged` 原本斷言重建後的 `status_generation == 2`，這正是 G1（從頭開始）的行為；改成 `seed + 2`，其餘斷言不變。除此之外 Part A／B 的既有測試都不需要改。
-3. **阻擋項段落留在 Task 10 底下**：骨架把兩項驗收阻擋項寫在 Task 10 的標題下面；Task 11 完成它們，但按指示保留 Task 10 的骨架文字，只在其 Interfaces 加一行 `doctor` 要分開顯示 worker token 與 cooldown。
+3. **阻擋項段落留在 Task 10 底下**：骨架把兩項驗收阻擋項寫在 Task 10 的標題下面；Task 11 完成它們，但按指示保留 Task 10 的骨架文字，只在其 Interfaces 加一行 `doctor` 要分開顯示 worker token 與 cooldown。Task 10 展開時已改寫（見「Part C 展開說明（Task 10）」的偏離第 8 點）。
 
 **未驗證項目與剩餘風險（明列）**
 - 真實檔案系統故障（EIO、磁碟已滿、唯讀掛載）只以 monkeypatch 注入，沒有在真實故障的檔案系統上驗證。`wake.token` 自己也寫不進去時，cooldown 與 launcher 的 spawn 都會失敗（launcher 要先寫 token 才 spawn），所以不會有喚醒迴圈，但也沒有 cooldown 紀錄可供 `doctor` 顯示。
 - worker 在取得 `CoordinatorResult` 之後、cooldown 寫入之前被終止（`SIGKILL`）時沒有 cooldown：下一個 hook 會再啟動一個 worker，之後由它自己的結果決定。這個窗口很短，沒有加 crash 測試。
 - seed 取決於重建當下的系統時鐘：時鐘大幅回撥後再次損壞並重建，新的 seed 可能小於先前世代的值。契約只保證同一份有效 status 內單調，且重建不從小的一般世代值重新開始（seed 極可能與舊值不同，但不保證唯一）；沒有為了這個情況加額外機制。
 - 損壞的 status 在 DB 為 fatal 時不會被自動修復（沒有 worker 被喚醒）；它會留到有手動 writer 取得 lock，或 DB 修復後的第一個 hook。這是裁決的明文結果。
+
+### Part C 展開說明（Task 10）
+
+Task 10 `doctor` 接在 Task 11 之後展開（下方 Task 10 的段落已取代骨架）。展開方式與 Task 11 相同：在隔離的 git worktree（detached 於 `faf79ca`，即 Task 11 與其文件同步之後）依步驟順序重放，兩個階段各自先紅後綠，最後在 Python 3.14（repo 的 `.venv`）與 3.13（`~/.cache/agent-context-py313-venv`）各跑過全套 `pytest -q -W error`；計畫中的程式碼區塊與重放用的檔案逐字相同（從本文件抽出區塊重建 worktree，再與開發時的 worktree 以 `diff -r` 比對）。
+
+**各階段的新增測試（pytest 項目數，含參數化）**
+
+| 階段 | 新增測試 | 其中 | 全套（Task 11 結束時為 1632 個） |
+|---|---|---|---|
+| 報告內容與唯讀 | 103 | `test_doctor_states` 29、`test_doctor_wake_and_log` 37、`test_doctor_discovery` 20、`test_doctor_readonly` 17 | 1735 |
+| CLI | 9 | `test_doctor_cli` 9 | 1744 |
+
+另以變異檢查確認關鍵斷言有效：對 `doctor.py` 的 43 處核心邏輯各植入一個錯誤，全部被測試抓到。涵蓋：exit code（失敗、`unavailable` 各一、identity invariant 不回 3、JSON 的 `exit_code` 寫死）；wake token（worker 與 cooldown 對調、存活的等號邊界、剩餘時間不用距離、過期後剩餘時間不為 0、`stat` 失敗與路徑不在目錄內的分類）；discovery（baseline 永遠成立或只看 manifest、無 baseline 仍報新增、scan root 讀不到仍判定消失、不報消失、歸屬改變忽略相對路徑或忽略 scan root 或把 `ambiguous` 算進去、`ambiguous` 受 baseline 限制）；log（尾端窗口不丟被截斷的第一行、不限筆數、取最舊的、新到舊、不截長行、整檔讀取、缺檔就拋、`repair` 或 `spawn` 分類遺失）；status（讀不到當成損壞、不存在當成有檔案、舊的 `status_corrupt` 建議、`stale_worker` 建議缺字）；pending 的 `OSError` 不攔截、設定有但 index 沒有的 root 被漏掉、時間差正負相反或未來時間被夾成 0；cooldown 建議漏掉或套到一般 token；唯讀（取得 writer lock、建立 `logs/`、建立 `state_dir`、對非 `ok` 的 DB 再開 reader）。第一輪有 3 個存活（只差 `scan_root_id` 的歸屬改變、未來時間戳、`wake.token` 的 `stat` 失敗），補了對應測試後全部被抓到。
+
+**相對骨架補上的細節（不改變任何契約）**
+- 只新增 `runtime/doctor.py`，修改 `cli.py`；沒有 sidecar 檔、沒有新設定。`doctor.py` 在頂層 import `pipeline`（為了 discovery），所以不在 `test_runtime_import_layering.py` 的清單內；`cli.py` 只在 `_run_doctor_command` 內 import 它，`test_importing_the_cli_does_not_load_doctor_or_the_sync_core` 固定這一點。
+- 報告是一組凍結的 dataclass；JSON 就是 `dataclasses.asdict` 加上 `exit_code`，時間戳以 `format_utc` 輸出，沒有第二套手寫的 schema。骨架的「建議指令」在這裡是句子（指令放在反引號內），不是結構化物件。
+- discovery 呼叫 `plan_run`，也就是 reconcile 用的同一份 discovery，不另寫一份；因此 scan root 讀不到、`ambiguous`、`git_error` 的處理與 reconcile 一致。代價是 `doctor` 也付 slug index 的成本；spec 3.3 與任務說明都接受 `doctor` 比較慢，不做快取。
+- 骨架列出的 `stale_worker` 與 `status_corrupt` 建議已改寫（見 Task 10 的設計要點）；`status_corrupt` 另外分成「無法解析」與「讀不到」兩種建議。
+- `wake` 區段把 `none`／`worker`／`cooldown`／`worker_expired`／`cooldown_expired`／`unusable` 分開；`COOLDOWN_ADVICE` 是 codex msg 1138 要求的三件事（目前沒有 worker 在處理、檢查 `state_dir` 的權限／檔案系統／I/O、期滿後再重試）。
+
+**偏離骨架／裁決之處（逐條，含理由）**
+1. **多了一個只出現在 `doctor` 的 reason：`state_unreadable`。** `observe()` 的 pending census 沒有攔截 `OSError`（`dirty/` 被換成檔案、沒有讀取權限），`doctor` 照規定不能拋出，只好報告 `failed`／`state_unreadable`（exit 1）。spec 6.7 的判定表沒有這一列。處理方式：`observe` 不動（它是 Plan 3／4 的 reader 共用，是否要在那裡處理應由那邊決定），把這個 reason 寫在 spec 6.1 並標明只出現在 `doctor`。若 codex-reviewer 寧可把它加進 6.7 的表，改動在 `observe.py` 與 `doctor.py` 各一處。
+2. **identity invariant 不是例外而是報告的一部分。** 骨架寫 exit 3，沒有說報告是否輸出。這裡讓 `collect` 回傳完整報告並在 `discovery.identity_error` 帶出原因，exit code 為 3；理由是「JSON 與文字輸出都明列 observed state」對 exit 3 也應成立（腳本只要讀取 state 欄位仍然能用）。設定檔錯誤（exit 2）發生在載入設定時，沒有報告可輸出，維持 stderr 一行。
+3. **scan root 讀不到時不判定 `vanished`。** spec 3.3 對「消失」的要求是完整且沒有錯誤的 discovery；`doctor` 照辦，只列出讀不到的 scan root，並在文字輸出說明無法判定。`new`、`ownership_changed`、`ambiguous` 不受影響（它們是實際觀察到的）。
+4. **baseline 的定義。** spec 只說「第一次盤點建立 baseline」。這裡定義：manifest 有任何一列，或 `meta.last_clean_generation` 已設定，才算有 baseline。理由：完整且乾淨的同步（rebuild 也是）一定寫下整份 manifest，所以那之後的空 manifest 是真的「沒有 repo」，之後出現的 repo 要報新增；而還沒有完成過任何一次時，空的 manifest 只代表「沒有紀錄」，不能把所有 repo 報成新增。
+5. **`ambiguous` 不依賴 baseline。** 單一 repo 沒有唯一的主要 checkout 本身就是異常，與是否有 manifest 無關；「不把所有 repo 都報成異常」指的是 `new`，不是 `ambiguous`。
+6. **`git_error` 不在 `doctor` 的四類內。** spec 3.3 要求回報新增、消失、歸屬改變與 `ambiguous`；`git_error` 的 repo 已經是失敗的 source，出現在 `full_sync.failed_sources`。如果要在 discovery 區段另外列出，是一個欄位的增加。
+7. **文字輸出用英文。** 骨架對 cooldown 建議的描述是中文，但 CLI 其他使用者可見的訊息與 log 都是英文（`_fatal_message`、worker log）；契約是語意而不是字面，測試固定語意詞。
+8. **阻擋項段落與過時的建議文字已改寫**（Task 11 保留骨架文字的指示到此為止）：Task 10 的開頭改成「已由 Task 11 完成」，`status_corrupt`／`stale_worker` 的建議改成現況。
+
+**未驗證項目與剩餘風險（明列）**
+- `doctor` 在真實來源上的耗時沒有量測（discovery 與 reconcile 的 planning 同量級；一次真實 reconcile 的 planning 曾量到數十秒）；測試只用 `tmp_path` 內的小型 git repo。
+- 各個區段是獨立的唯讀快照：writer 在 `observe` 與後面的讀取之間完成一次執行時，報告的各區段可能分屬前後兩個時間點（例如 observed state 是 `requested`，pending 區段已是 0）。沒有為它加鎖（C19 禁止）。
+- 真實檔案系統的 EIO／EACCES 只以 monkeypatch 或換掉目錄來注入（`status.json` 讀取失敗、`dirty/` 變成檔案），沒有在真實故障的檔案系統上驗證。
+- `observe()` 本身仍會讓 pending census 的 `OSError` 往外拋；Plan 3／4 的 reader（hook、MCP、search CLI）若直接呼叫它，需要自己處理（偏離第 1 點）。
+- `RepoEntry` 的 `previous_*` 欄位在 `new`／`vanished`／`ambiguous` 的 JSON 裡是 `null`；只有 `ownership_changed` 會填。腳本不應依賴它們的存在與否區分類別。
 
 ### Task 11：損壞 status 修復與 state I/O cooldown
 
@@ -15543,28 +15580,2451 @@ git commit -m "Repair a corrupt status.json and cool down wakes when state canno
 
 ### Task 10：`doctor`
 
-**Part C 驗收阻擋項（必須在 Plan 4 接上 hook 之前完成）：** 下列兩項是 Part B 程式碼審查（codex-reviewer）確認、刻意留給 Part C 的缺口，兩項都會動到 `status_generation` 與失敗記帳（failure accounting）的契約（C6／C15／C16／C22 與 spec 6.6、6.7），所以不能在 Plan 4 之後才補：
+`doctor` 把前面各 Task 留下的狀態一次呈現出來：observed state 與原因、兩條 track、pending work、wake token（worker token 與 cooldown 分開）、worker log 的近期紀錄、各 source root 的列舉時間，以及 discovery 與 DB repo manifest 的差異。它是 reader（spec 6.7）：唯讀、不取得任何 lock、不修復任何東西。展開時的依據是 spec 6.1、6.4、6.7、6.10、3.3 與 C14、C19、C24；Part C 的細節與偏離見上方「Part C 展開說明（Task 10）」。
 
-1. 損壞的 `status.json` 必須在「這次執行沒有任何工作」時也被修復。目前只有 writer 真的要寫 status 時才會用初始狀態重建，沒有工作的執行會讓損壞檔案一直留著（observed state 長期是 `failed`／`status_corrupt`）。修法必須決定重建時 `status_generation` 如何接續，以及是否算一次失敗記帳。
-2. 持續發生的 `state_io_failed` 必須節流或退避。目前這個原因不會寫入任何 track 的 `next_retry_after`，狀態目錄持續不可用時，沒有任何退避能擋住下一次觸發再喚醒 worker 重試。修法必須決定它屬於哪一條 track、是否遞增 `consecutive_failures`，以及 status 本身也寫不進去時的行為。
-
-驗收：兩項各有失敗測試先紅後綠（含 hook 觸發連續多次的情境），並更新 spec 6.6／6.7 與 C 契約。
+**Part C 驗收阻擋項已由 Task 11 完成**（契約見 C24）：損壞的 `status.json` 由下一個取得 writer lock 的程序修復（DB 不是 fatal 時，下一個 hook 會自動喚醒 repair worker），持續發生的 `state_io_failed` 由 wake cooldown 節流。骨架在這裡原本把兩項寫成未完成的阻擋項，並把 `status_corrupt` 的建議寫成「下一次 writer 會重建」；兩者都已過時。`doctor` 只負責把這些狀態與修復路徑顯示出來。
 
 **Files:**
 - Create: `src/agent_context/runtime/doctor.py`
 - Modify: `src/agent_context/cli.py`（`doctor [--json]`）
-- Test: `tests/runtime/test_doctor.py`
+- Create: `tests/runtime/test_doctor_states.py`、`tests/runtime/test_doctor_wake_and_log.py`、`tests/runtime/test_doctor_discovery.py`、`tests/runtime/test_doctor_readonly.py`、`tests/runtime/test_doctor_cli.py`
+- Modify: `docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md`（6.1、6.10 與修訂紀錄）
 
 **Interfaces:**
-- Produces: `@dataclass(frozen=True) class DoctorReport`（observed state 與 reason、兩條 track 的 `last_result`／`consecutive_failures`／`next_retry_after`／原因／`failed_sources`、pending 摘要（含損壞檔數）、wake token 狀態與年齡、log 中最近的 spawn 逾時紀錄、各 source root 距離上次列舉的時間（`source_roots.last_enum_at`）、discovery 變化、建議指令）；`collect(config, *, clock) -> DoctorReport`；`render_text(report) -> str`；`render_json(report) -> str`。
-- discovery 變化：對目前設定執行 `discover_repos`（spec 3.3：discovery 只在 reconcile 與 `doctor` 執行），與 DB `repos` 表比對，回報新增、消失、歸屬改變與 `ambiguous`；DB 沒有 manifest 時回報「尚無 baseline」，不把所有 repo 報成異常。
-- 建議指令：`unavailable`／`no_index` → `agent-context rebuild`；`unavailable`／`schema_mismatch`（外來或損壞 DB）→ 人工確認後移除的指示；`unavailable`／`schema_mismatch`（可辨識的較舊版本）→ `agent-context rebuild`；`unavailable`／`schema_newer` → 說明不可降版，請改用較新版本的 agent-context，或人工確認後移除 DB 再 rebuild；`full_sync_failed` → 檢視原因後 `agent-context reconcile --ignore-backoff`；`stale_worker` → 說明下一個 writer 會復原；`status_corrupt` → 說明下一次 writer 會重建。
-- exit code 依 C14。
-- `doctor` 必須把 wake token 的兩種身分分開顯示（Task 11 / C24）：**worker token**（有 worker 正在處理或即將啟動）與 **cooldown**（`cooldown: true`，沒有 worker 在處理）各自顯示年齡與剩餘時間（`wake.stale_seconds` 減去年齡，期滿即可被取代）；cooldown 時的建議文字固定為：目前沒有 worker 在處理；請檢查 `state_dir` 的權限、檔案系統與 I/O；cooldown 期滿後再重試。
+- Produces（`agent_context.runtime.doctor`）：
+  - `DoctorReport`（`@dataclass(frozen=True)`，欄位都是凍結的資料型別或 tuple）：`generated_at`、`state`、`reason`、`status_generation`、`state_dir`、`db_path`、`db_state`（`missing`／`ok`／`older`／`newer`／`unrecognized`）、`index_error`、`status`（`file` 為 `ok`／`absent`／`corrupt`／`unreadable`，另有 `state`／`operation`／`run_id`／`heartbeat_age_seconds`）、`full_sync`／`incremental`（`last_result`／`consecutive_failures`／`next_retry_after`／`reason`／`message`／`failed_sources`；`status.json` 讀不到時為 `None`）、`pending`（`full_sync_work`／`incremental_work`／`corrupt`／`processing`／`requests`／`oldest_created_at`；目錄無法列舉時為 `None`，原因在 `pending_error`）、`wake`（`state` 為 `none`／`worker`／`cooldown`／`worker_expired`／`cooldown_expired`／`unusable`，另有 `created_at`／`owner_pid`／`age_seconds`／`stale_seconds`／`remaining_seconds`）、`log_events`（`category` 為 `spawn`／`cooldown`／`repair`，加上 `line`）、`source_roots`（`source_root_id`／`kind`／`last_enum_status`／`last_enum_at`／`age_seconds`）、`discovery`（`baseline` 為 `present`／`none`／`unavailable`，`complete`、`observed_repos`、`new`／`vanished`／`ownership_changed`／`ambiguous`、`scan_root_errors`、`identity_error`、`error`）、`suggestions`（句子，指令放在反引號內）。
+  - `collect(config, *, clock) -> DoctorReport`；`exit_code(report) -> int`（C14）；`to_dict(report)`（欄位原樣加上 `exit_code`）；`render_json(report) -> str`（排序鍵、縮排、UTF-8、時間戳為 UTC ISO）；`render_text(report) -> str`。
+  - 常數 `LOG_TAIL_BYTES`（256 KiB）、`LOG_EVENT_LIMIT`（10）、`COOLDOWN_ADVICE`（cooldown 的固定建議文字）、`STATE_UNREADABLE`。
+  - CLI：`agent-context doctor [--config-dir D] [--local-config P] [--json]`。
+- Consumes：`observe`／`classify_db`（observed state 與 DB 狀態，原樣採用，不重新判定）、`read_status`、`pending_summary`、`read_token`／`_is_live`（與 launcher 同一個 token 存活規則）、`worklog.LOG_NAME`、`pipeline.plan_run`（與 reconcile 同一份 discovery）、`schema.open_reader`／`read_meta`。
+- 輸出的 observed state 欄位在 JSON 是 `state`／`reason`（spec 6.1：腳本讀 `state` 欄位），文字輸出的第一行是 `state: <state> (<reason>)`，第二行是 `exit code: N`。
 
-**測試要點：**
-- 唯讀（C19）：DB 位於 `state_dir` 之外時，執行前後整個 `state_dir` 的檔案集合、內容 hash、mtime 完全相同；DB 位於 `state_dir` 之內時，協定狀態檔與 DB 主檔的內容和 mtime 不變，只允許新增該 DB 自己的 `-wal`／`-shm`；DB 目錄的其餘斷言依 C19；另一程序持有 writer lock 或 guard lock 時 `doctor` 照常完成。
-- 每種 observed state（含 `status_corrupt`）各一個 JSON 快照與 exit code；discovery 新增／消失／ambiguous／無 baseline 各一例。
+**設計要點：**
+- **一次 `collect` 的讀取順序與一致性**：先 `observe`（observed state 的唯一來源），再各自讀 `status.json`、DB 狀態、pending、token、log、index 內容，最後做 discovery。各項是獨立的唯讀快照，不保證彼此之間的一致性（writer 可能在中間完成一次執行）；這是 reader 的既有性質（spec 6.7），`doctor` 不為它加鎖。
+- **observed state 完全沿用 `observe`**；唯一的例外是 `observe` 因為 pending census 的 `OSError`（例如 `dirty/` 不是目錄、沒有讀取權限）而拋出時，`doctor` 報告 `failed`／`state_unreadable`（exit 1），並在 `pending_error` 與建議中寫出原因。這一列不在 spec 6.7 的判定表裡，只出現在 `doctor`（見「偏離」第 1 點）。
+- **`status.json` 三種異常分開顯示**：`absent`（從未寫過，兩條 track 以初始狀態顯示）、`corrupt`（讀得到但無法解析）、`unreadable`（讀不到：EIO、EACCES）。後兩種在 `observe` 都是 `failed`／`status_corrupt`（`StatusUnreadableError` 是 `StatusCorruptError` 的子類別），但建議不同：損壞時說明 repair worker 會自動啟動、`agent-context reconcile` 可以立刻修復、舊的退避資訊無法保留；讀不到時說明 writer 不會覆寫它（Task 11：只有讀得到但無法解析的檔案會被重建），要檢查權限與檔案系統。兩種情況的 `full_sync`／`incremental` 都是 `None`（內容未知，不編造）。
+- **wake token 六種狀態**：`none`；`worker`／`cooldown`（未過期，存活判定是 `wake._is_live`，與 `try_launch` 同一個函式：`abs(now - created_at) <= stale_seconds`，等號仍有效，未來時間戳以距離計算）；`worker_expired`／`cooldown_expired`（下一次觸發會取代並啟動 worker）；`unusable`（檔案存在但讀不出：損壞、欄位不全、沒有 UTC offset、`cooldown` 不是布林、路徑不是檔案或 `stat` 失敗；launcher 會視為失效並取代）。`state_dir` 本身是檔案時，token 路徑不可能存在，視為 `none`（與 `observe` 對 DB 路徑的處理一致）。`remaining_seconds` 是 `stale_seconds` 減去年齡的距離，期滿或過期為 0。文字輸出把兩種身分寫成不同的句子：`a worker is responsible for the pending work` 與 `NO worker is handling the work`。cooldown 未過期時，建議固定加上 `COOLDOWN_ADVICE`（目前沒有 worker 在處理、請檢查 `state_dir` 的權限、檔案系統與 I/O、cooldown 期滿後再重試）；過期的 cooldown 與一般 token 都不加。
+- **worker log 只做有上限的尾端讀取**：開啟 `logs/worker.log`（唯讀、不建立），僅讀取最後 `LOG_TAIL_BYTES` 個位元組；窗口從行中間開始時整行丟掉（避免把被截斷的一行誤判）；以 `errors="replace"` 解碼；每行截到 300 字元；只保留最近 `LOG_EVENT_LIMIT` 筆分類為 `repair`（`status.json is corrupt`、`status.json was rebuilt`、`repaired status`）、`cooldown`（含 `cooldown`）、`spawn`（`worker start took`、`spawning the worker`）的行，依時間先後排列。檔案不存在、是目錄、讀取失敗都是「沒有紀錄」，不拋例外、不建立 `logs/`；輪替出去的 `worker.log.1` 不讀。分類字串與寫 log 的程式碼分開維護，所以測試用真正的 `worker_main`／`run_writer` 產生三類各一筆（`test_a_slow_worker_start_...`、`test_a_repair_is_reported_...`、`test_a_cooldown_is_reported_...`），log 措辭改了會在這裡失敗。
+- **各 source root 距離上次列舉的時間**：讀 `source_roots.last_enum_at`；解析不了的時間戳顯示為「未知」而不是錯誤；目前設定會列舉、但 index 還沒有紀錄的 source（例如剛出現的 repo）列為「尚未列舉」，不是 0 秒。
+- **discovery 用 `plan_run`**：和 reconcile 是同一份 discovery（`observe_repos`／`classify_repo_evidence`，含 scan root 讀不到的處理），沒有另寫一份。每次 `collect` 都重新執行，不快取；成本與一次 reconcile 的 planning 相同，在真實來源上可能要幾十秒，這對手動指令可以接受。`plan_run` 同時給出各 source 的 id，用來列出尚未列舉的 root。
+- **discovery 與 manifest 的比對**（`repos` 表）：
+  - **baseline**：manifest 有任何一列，或 `meta.last_clean_generation` 已設定（一次完整且乾淨的同步，rebuild 也算，會寫下整份 manifest，所以空的 manifest 是真的「沒有 repo」）→ `present`；否則 `none`（尚無 baseline）；DB 不可用或 index 內容讀不出來 → `unavailable`（無法比對）。只有 `present` 才會產生 `new`／`vanished`／`ownership_changed`；`none` 與 `unavailable` 只列觀察到的 repo 數與 `ambiguous`，**不把任何 repo 報成新增**。
+  - `new`：目前觀察到、manifest 沒有的 `repo_identity`。`ownership_changed`：兩邊都是 `ok`，但 `scan_root_id` 或 `main_checkout_relative` 不同（entry 帶 `previous_*`）。`ambiguous`：目前狀態為 `ambiguous` 的 repo，與 baseline 無關，永遠列出；它可以同時出現在 `new`。
+  - `vanished`：manifest 有、目前沒觀察到，**而且** `discovery_complete`（沒有任何 scan root 讀不到）；有 scan root 讀不到時一律不判定（spec 3.3：只有完整、無錯誤的 discovery 才能認定來源消失），改列出讀不到的 scan root 與原因。
+  - `git_error` 的 repo 不在這四類內（spec 3.3 只要求回報四類）；它們已經以失敗的 source 出現在 `full_sync.failed_sources`。
+  - identity invariant（`RepoIdentityCollisionError`、`DuplicateSourceRootIdError`）不丟出 `collect`：寫進 `discovery.identity_error`，報告照常輸出，`exit_code` 回 3（C14）。其他 `OSError` 寫進 `discovery.error`，不影響 exit code（沒有 observed state 以外的失敗來源）。設定檔錯誤在 `collect` 之前（`load_config`）就由 CLI 以 stderr 一行與 exit 2 結束。
+- **建議文字依狀態而定**（`_suggestions`）：
+  - `unavailable`／`no_index` → `agent-context rebuild`；`schema_mismatch` 且 DB 為 `older` → `agent-context rebuild`；`schema_mismatch` 其他（外來或損壞，`unrecognized`）→ 不會自動刪除，人工確認後移除檔案再 `rebuild`；`schema_newer` → 不降版，改用較新的版本，或確認可以丟棄後人工移除再 `rebuild`。
+  - `failed`：`full_sync_failed`／`incremental_failed` → 檢視原因後 `agent-context reconcile --ignore-backoff`；`stale_worker` → 下一個 writer 會復原，要立刻復原就執行 `agent-context reconcile`；`status_corrupt` → 見上（**取代**骨架的「下一次 writer 會重建」，Task 11 之後 repair worker 會自動啟動）；`state_unreadable` → 檢查 `state_dir` 的權限與檔案系統。
+  - `requested` → `agent-context reconcile` 立即處理，或等下一個 hook；`never_reconciled` → `agent-context reconcile`。`running` → 不需要處理。`clean` → 沒有建議。
+  - 另外：cooldown 未過期 → `COOLDOWN_ADVICE`；discovery 有新增／消失／歸屬改變 → `agent-context reconcile` 會套用；有 `ambiguous` → 說明沒有唯一的主要 checkout，在解決之前會持續出現在失敗的 source 中。
+- **唯讀**（C19）：`doctor.py` 不 import `WriterLock`、`coordinator`、`log_event`，不呼叫 `ensure_dirs`；token 以 `os.stat`＋`read_token` 無鎖讀取（不進 guard lock）；DB 只經 `classify_db`／`schema.open_reader`（`ok` 之外的狀態不再開第二次）。測試把 `fcntl.flock` 換成一個一呼叫就失敗的函式，並在另一個程序真的持有 `writer.lock` 與 `wake.lock` 時執行 `collect`。
+- **文字輸出的語言**：報告、建議與 `COOLDOWN_ADVICE` 用英文，沿用 CLI 其他使用者可見訊息與 log 的語言（`_fatal_message`、log 行）；骨架對 cooldown 建議的要求是語意（沒有 worker 在處理、檢查權限／檔案系統／I/O、期滿後重試），測試固定的是這些語意詞。若要改成中文，只改 `doctor.py` 的字串與測試中的 `needle`。
+- **CLI**：`doctor` 的 `--config-dir`／`--local-config` 與其他子指令相同，`--json` 輸出縮排的 JSON，否則輸出文字；沒有 `--wait`。`_run_doctor_command` 在函式內才 import `doctor`（它會載入 `pipeline`，不能讓 `import agent_context.cli` 付這個代價；`test_importing_the_cli_does_not_load_doctor_or_the_sync_core` 固定），沿用既有的 `ConfigError`→2 處理。
+
+**測試對照（裁決 → 測試）：**
+- 每種 observed state 一個 JSON 快照加 exit code：`clean`、`running`、`requested`（`reconcile_request`、`dirty_markers`、`never_reconciled`）、`failed`（`full_sync_failed`、`incremental_failed[failed|partial]`、`stale_worker`、`status_corrupt` 的損壞與讀不到兩種、`state_unreadable`）、`unavailable`（`no_index`、older、newer、外來／損壞／非 WAL 三種）→ `test_doctor_states.py` 中各狀態的測試與 `test_json_and_text_both_state_the_observed_state_and_agree_on_the_exit_code[6 種]`；損壞的 pending 檔案計入 `corrupt`、`requests` → `test_damaged_pending_files_are_counted_as_corrupt`；`unavailable` 仍顯示 `status_generation` 與 track → `test_an_unavailable_index_still_reports_the_status_generation_and_tracks`；index 內容讀不出來不拋例外 → `test_an_index_whose_tables_cannot_be_read_is_reported_not_raised`；`state_dir` 本身是檔案 → `test_a_state_dir_that_is_a_file_is_reported_without_raising`。
+- exit code 與 identity invariant → 上述各快照內的 `exit_code`、`test_a_discovery_identity_violation_is_exit_3_whatever_the_state`、`test_an_identity_invariant_violation_exits_3_but_still_prints_the_report`、`test_a_configuration_error_exits_2_with_one_line_on_stderr_and_nothing_on_stdout`。
+- worker token 與 cooldown 分開顯示、年齡與剩餘時間、建議文字 → `test_a_live_worker_token_says_a_worker_is_responsible_...`、`test_a_live_cooldown_says_no_worker_is_handling_the_work_and_what_to_check`；cooldown 的存活／邊界／過期（live、剛好 60 秒、60.001 秒、1 小時，兩種身分各一，並與 `try_launch` 對同一個 token 的結果比對）→ `test_the_expiry_boundary_is_the_launchers[12 組]`、`test_an_expired_token_says_the_next_trigger_replaces_it`、未來時間戳、無法使用的 token（4 種內容、路徑不是檔案、`stat` 本身失敗 → `test_a_token_that_cannot_even_be_examined_is_unusable_not_absent`；`state_dir` 是檔案時沒有 token）。
+- worker log：缺檔、是目錄、分類與順序、上限（最新的 10 筆）、尾端讀取與被截斷的第一行、長行與非文字位元組、不讀備份、真實 `worker_main`／`run_writer` 產生的三類 → `test_doctor_wake_and_log.py` 後半。
+- discovery：新增、消失、scan root 讀不到不判消失、空 manifest 加乾淨基準後出現的第一批 repo 算新增、無 baseline（不報新增）、無可用 index、ambiguous（有／無 baseline、主要 checkout 被排除後轉為 ambiguous 且不算新增）、歸屬改變（真實的兩個 scan root，以及直接改 manifest 的 `scan_root_id`／`main_checkout_relative` 各一）、identity 與 `OSError`、不快取、各 root 的列舉時間、無法解析的時間戳與未來的時間戳 → `test_doctor_discovery.py`。
+- 唯讀（C19）：DB 在 `state_dir` 之外／之內 × 三種狀態目錄內容（閒置、全部損壞、忙碌）、沒有建立 lock 檔與 log、缺少的 `state_dir` 與 DB 目錄不被建立、外來／截斷／損壞／非 WAL 的 DB 完全不留痕跡、discovery 不寫 DB、writer lock 與 guard lock 被持有（同程序，且 `fcntl.flock` 被停用；另一個程序）、不干擾之後的 launcher 與 writer → `test_doctor_readonly.py`。
+- CLI：`--json`、文字、exit 0／1／2／3、不啟動 worker、不改狀態、不在 import `cli` 時載入 `doctor` → `test_doctor_cli.py`。
+
+- [ ] **Step 1：寫狀態快照與 exit code 的測試**
+
+建立 `tests/runtime/test_doctor_states.py`：
+
+```python
+"""doctor's report per observed state (spec 6.1, 6.7, C14): one JSON snapshot and one exit
+code for every state, including the odd ones (a damaged or unreadable status.json, a state
+directory that cannot be listed, a missing, older, newer or foreign index)."""
+import copy
+import errno
+import json
+import shutil
+import sqlite3
+from dataclasses import replace
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+from agent_context.runtime.doctor import collect, exit_code, render_json, render_text
+from agent_context.runtime.pending import create_request, new_marker, write_marker
+from agent_context.runtime.statefiles import format_utc
+from agent_context.runtime.status import StatusFile, TrackState, write_status
+from agent_context.store import schema, sync
+
+ENUM_AGE = 90
+NO_TRACK = {
+    "last_result": None, "consecutive_failures": 0, "next_retry_after": None, "reason": None, "message": None,
+    "failed_sources": [],
+}
+
+
+def _build(project, clock):
+    """A clean index whose only source root was enumerated ENUM_AGE seconds before the clock."""
+    project.write_doc("a.md")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+    conn = sqlite3.connect(project.db_path)
+    conn.execute("UPDATE source_roots SET last_enum_at = ?", (format_utc(clock.now() - timedelta(seconds=ENUM_AGE)),))
+    conn.commit()
+    conn.close()
+
+
+def _merge(base, changes):
+    merged = copy.deepcopy(base)
+    for key, value in changes.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _expected(project, clock, **changes):
+    """The report of a clean index with nothing going on; every scenario states only what differs."""
+    base = {
+        "state": "clean", "reason": None, "exit_code": 0, "status_generation": None,
+        "generated_at": format_utc(clock.now()), "state_dir": str(project.state_dir), "db_path": str(project.db_path),
+        "db_state": "ok", "index_error": None,
+        "status": {"file": "absent", "state": None, "operation": None, "run_id": None, "heartbeat_age_seconds": None},
+        "full_sync": dict(NO_TRACK), "incremental": dict(NO_TRACK),
+        "pending": {
+            "full_sync_work": 0, "incremental_work": 0, "corrupt": 0, "processing": 0, "requests": 0,
+            "oldest_created_at": None,
+        },
+        "pending_error": None,
+        "wake": {
+            "state": "none", "created_at": None, "owner_pid": None, "age_seconds": None, "stale_seconds": 60,
+            "remaining_seconds": None,
+        },
+        "log_events": [],
+        "source_roots": [{
+            "source_root_id": "approved-memory", "kind": "approved_memory", "last_enum_status": "ok",
+            "last_enum_at": format_utc(clock.now() - timedelta(seconds=ENUM_AGE)), "age_seconds": float(ENUM_AGE),
+        }],
+        "discovery": {
+            "baseline": "present", "complete": True, "observed_repos": 0, "new": [], "vanished": [],
+            "ownership_changed": [], "ambiguous": [], "scan_root_errors": [], "identity_error": None, "error": None,
+        },
+    }
+    return _merge(base, changes)
+
+
+def _snapshot(project, clock):
+    """(report as JSON without its suggestions, suggestions, exit code)."""
+    report = collect(project.load(), clock=clock)
+    data = json.loads(render_json(report))
+    suggestions = data.pop("suggestions")
+    assert data["exit_code"] == exit_code(report)
+    return data, suggestions, exit_code(report)
+
+
+def _idle(**fields):
+    return replace(StatusFile.initial(), **fields)
+
+
+def _running(clock, *, heartbeat_age, generation=7):
+    return _idle(
+        run_id="r1", state="running", operation="reconcile", started_at=clock.now() - timedelta(seconds=120),
+        heartbeat_at=clock.now() - timedelta(seconds=heartbeat_age), status_generation=generation,
+    )
+
+
+def _failed_track(clock, *, result="failed", failures=2):
+    return TrackState(
+        result, failures, clock.now() + timedelta(seconds=30), "transaction_failed", "boom", ("src-a", "src-b"),
+    )
+
+
+def _track_json(clock, *, result="failed", failures=2):
+    return {
+        "last_result": result, "consecutive_failures": failures,
+        "next_retry_after": format_utc(clock.now() + timedelta(seconds=30)), "reason": "transaction_failed",
+        "message": "boom", "failed_sources": ["src-a", "src-b"],
+    }
+
+
+def _status_json(*, state="idle", operation=None, run_id=None, heartbeat_age=None):
+    return {
+        "file": "ok", "state": state, "operation": operation, "run_id": run_id, "heartbeat_age_seconds": heartbeat_age,
+    }
+
+
+# --- an index that works ----------------------------------------------------------------------------
+
+def test_a_clean_index_is_reported_clean_with_nothing_to_suggest(project, clock):
+    _build(project, clock)
+
+    data, suggestions, code = _snapshot(project, clock)
+
+    assert data == _expected(project, clock)
+    assert suggestions == [] and code == 0
+
+
+def test_a_running_writer_with_a_fresh_heartbeat_is_running(project, clock):
+    _build(project, clock)
+    write_status(project.layout, _running(clock, heartbeat_age=10))
+
+    data, suggestions, code = _snapshot(project, clock)
+
+    assert data == _expected(
+        project, clock, state="running", status_generation=7,
+        status=_status_json(state="running", operation="reconcile", run_id="r1", heartbeat_age=10.0),
+    )
+    assert code == 0 and len(suggestions) == 1 and "no action is needed" in suggestions[0]
+
+
+def test_a_pending_request_is_requested_and_counted(project, clock):
+    _build(project, clock)
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("x",), clock=clock)
+
+    data, suggestions, code = _snapshot(project, clock)
+
+    assert data == _expected(
+        project, clock, state="requested", reason="reconcile_request",
+        pending={"full_sync_work": 1, "requests": 1, "oldest_created_at": format_utc(clock.now())},
+    )
+    assert code == 0 and any("`agent-context reconcile`" in text for text in suggestions)
+
+
+def test_a_dirty_marker_is_requested_as_dirty_markers(project, clock, put_marker):
+    _build(project, clock)
+    put_marker(project.layout, project.canonical("a.md"))
+
+    data, suggestions, code = _snapshot(project, clock)
+
+    assert data == _expected(
+        project, clock, state="requested", reason="dirty_markers",
+        pending={"incremental_work": 1, "oldest_created_at": format_utc(clock.now())},
+    )
+    assert code == 0 and any("`agent-context reconcile`" in text for text in suggestions)
+
+
+def test_an_index_that_never_completed_a_reconcile_is_requested_as_never_reconciled(project, clock, make_db):
+    make_db(project.db_path, last_clean_generation=None)
+
+    data, suggestions, code = _snapshot(project, clock)
+
+    assert data == _expected(
+        project, clock, state="requested", reason="never_reconciled",
+        source_roots=[{
+            "source_root_id": "approved-memory", "kind": "approved_memory", "last_enum_status": None,
+            "last_enum_at": None, "age_seconds": None,
+        }],
+        discovery={"baseline": "none"},
+    )
+    assert code == 0 and any("No reconcile has completed yet" in text for text in suggestions)
+
+
+def test_damaged_pending_files_are_counted_as_corrupt(project, clock):
+    _build(project, clock)
+    (project.layout.dirty_dir / f"{'a' * 64}.json").write_text("{", encoding="utf-8")
+    (project.layout.requests_pending_dir / "20261008T000000000000Z-0123456789abcdef.yaml").write_text(": [", encoding="utf-8")
+
+    data, _, code = _snapshot(project, clock)
+
+    assert data["state"] == "requested" and data["reason"] == "reconcile_request" and code == 0
+    assert {key: data["pending"][key] for key in ("full_sync_work", "incremental_work", "corrupt", "requests")} == {
+        "full_sync_work": 2, "incremental_work": 0, "corrupt": 2, "requests": 1,
+    }
+    assert data["pending"]["oldest_created_at"] is not None
+
+
+# --- an index with a problem -------------------------------------------------------------------------
+
+def test_a_failed_full_sync_is_failed_with_its_backoff_and_sources(project, clock):
+    _build(project, clock)
+    write_status(project.layout, _idle(status_generation=4, full_sync=_failed_track(clock)))
+
+    data, suggestions, code = _snapshot(project, clock)
+
+    assert data == _expected(
+        project, clock, state="failed", reason="full_sync_failed", exit_code=1, status_generation=4,
+        status=_status_json(), full_sync=_track_json(clock),
+    )
+    assert code == 1 and any("reconcile --ignore-backoff" in text for text in suggestions)
+
+
+@pytest.mark.parametrize("result", ["failed", "partial"])
+def test_a_failed_or_partial_incremental_track_is_incremental_failed(project, clock, result):
+    _build(project, clock)
+    write_status(project.layout, _idle(status_generation=5, incremental=_failed_track(clock, result=result, failures=1)))
+
+    data, suggestions, code = _snapshot(project, clock)
+
+    assert data == _expected(
+        project, clock, state="failed", reason="incremental_failed", exit_code=1, status_generation=5,
+        status=_status_json(), incremental=_track_json(clock, result=result, failures=1),
+    )
+    assert code == 1 and any("reconcile --ignore-backoff" in text for text in suggestions)
+
+
+def test_a_writer_without_a_heartbeat_is_a_stale_worker_and_the_next_writer_recovers_it(project, clock):
+    _build(project, clock)
+    write_status(project.layout, _running(clock, heartbeat_age=61))
+
+    data, suggestions, code = _snapshot(project, clock)
+
+    assert data == _expected(
+        project, clock, state="failed", reason="stale_worker", exit_code=1, status_generation=7,
+        status=_status_json(state="running", operation="reconcile", run_id="r1", heartbeat_age=61.0),
+    )
+    assert code == 1
+    assert len(suggestions) == 1
+    assert "The next writer recovers its leftover work" in suggestions[0] and "`agent-context reconcile`" in suggestions[0]
+
+
+def test_a_status_that_cannot_be_parsed_is_corrupt_and_a_writer_repairs_it(project, clock):
+    _build(project, clock)
+    project.layout.status.write_text("{broken", encoding="utf-8")
+
+    data, suggestions, code = _snapshot(project, clock)
+
+    assert data == _expected(
+        project, clock, state="failed", reason="status_corrupt", exit_code=1,
+        status={"file": "corrupt"}, full_sync=None, incremental=None,
+    )
+    assert code == 1
+    assert len(suggestions) == 1
+    assert "repair worker" in suggestions[0] and "`agent-context reconcile` repairs it now" in suggestions[0]
+    assert "next writer will rebuild" not in suggestions[0]
+
+
+def test_a_status_that_cannot_be_read_is_not_repaired_and_the_advice_says_so(project, clock, monkeypatch):
+    _build(project, clock)
+    write_status(project.layout, _idle(status_generation=4))
+    real = Path.read_bytes
+
+    def read_bytes(self):
+        if self.name == "status.json":
+            raise OSError(errno.EIO, "I/O error")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+
+    data, suggestions, code = _snapshot(project, clock)
+
+    assert data == _expected(
+        project, clock, state="failed", reason="status_corrupt", exit_code=1,
+        status={"file": "unreadable"}, full_sync=None, incremental=None,
+    )
+    assert code == 1
+    assert len(suggestions) == 1
+    assert "cannot be read" in suggestions[0] and "no writer will overwrite it" in suggestions[0]
+    assert str(project.state_dir) in suggestions[0]
+
+
+def test_a_state_directory_that_cannot_be_listed_is_reported_instead_of_raised(project, clock):
+    _build(project, clock)
+    shutil.rmtree(project.layout.dirty_dir)
+    project.layout.dirty_dir.write_text("not a directory", encoding="utf-8")
+
+    data, suggestions, code = _snapshot(project, clock)
+
+    error = data["pending_error"]
+    assert error is not None and "Not a directory" in error
+    assert data == _expected(
+        project, clock, state="failed", reason="state_unreadable", exit_code=1, pending=None, pending_error=error,
+    )
+    assert code == 1 and len(suggestions) == 1 and "cannot be read" in suggestions[0]
+
+
+def test_a_state_dir_that_is_a_file_is_reported_without_raising(project, clock, make_db, tmp_path):
+    base = project.load()
+    db_path = make_db(tmp_path / "db" / "index.db", last_clean_generation=1)
+    config = replace(base, local=replace(base.local, db_path=db_path))
+    project.state_dir.write_text("not a directory", encoding="utf-8")
+
+    report = collect(config, clock=clock)
+
+    assert (report.state, report.reason, exit_code(report)) == ("failed", "status_corrupt", 1)
+    assert report.status.file == "unreadable" and report.full_sync is None and report.incremental is None
+    assert report.pending is None and "Not a directory" in report.pending_error
+    assert report.wake.state == "none" and report.log_events == ()
+    assert project.state_dir.read_text(encoding="utf-8") == "not a directory"
+
+
+# --- an index that cannot be used --------------------------------------------------------------------
+
+def _unavailable(project, clock, *, reason, db_state, **changes):
+    return _expected(
+        project, clock, state="unavailable", reason=reason, exit_code=1, db_state=db_state,
+        source_roots=[{
+            "source_root_id": "approved-memory", "kind": "approved_memory", "last_enum_status": None,
+            "last_enum_at": None, "age_seconds": None,
+        }],
+        discovery={"baseline": "unavailable"}, **changes,
+    )
+
+
+def test_a_missing_index_asks_for_a_rebuild_and_creates_nothing(project, clock):
+    data, suggestions, code = _snapshot(project, clock)
+
+    assert data == _unavailable(project, clock, reason="no_index", db_state="missing")
+    assert code == 1
+    assert suggestions == ["There is no index yet: build it with `agent-context rebuild`."]
+    assert not project.state_dir.exists()
+
+
+def test_an_older_index_asks_for_a_rebuild(project, clock, make_db):
+    make_db(project.db_path, schema_version=schema.SCHEMA_VERSION - 1)
+
+    data, suggestions, code = _snapshot(project, clock)
+
+    assert data == _unavailable(project, clock, reason="schema_mismatch", db_state="older")
+    assert code == 1
+    assert suggestions == ["The index was written by an older schema: `agent-context rebuild` recreates it."]
+
+
+def test_a_newer_index_is_never_downgraded(project, clock, make_db):
+    make_db(project.db_path, schema_version=schema.SCHEMA_VERSION + 1)
+
+    data, suggestions, code = _snapshot(project, clock)
+
+    assert data == _unavailable(project, clock, reason="schema_newer", db_state="newer")
+    assert code == 1 and len(suggestions) == 1
+    assert "never downgraded" in suggestions[0] and "remove it by hand" in suggestions[0]
+
+
+@pytest.mark.parametrize("kind", ["garbage", "foreign_sqlite", "non_wal"])
+def test_a_file_that_may_not_be_our_index_is_left_for_a_human(project, clock, make_db, kind):
+    project.db_path.parent.mkdir(parents=True)
+    if kind == "garbage":
+        project.db_path.write_bytes(b"this is not an sqlite database" * 20)
+    elif kind == "foreign_sqlite":
+        conn = sqlite3.connect(str(project.db_path))
+        conn.execute("CREATE TABLE unrelated (x INTEGER)")
+        conn.commit()
+        conn.close()
+    else:
+        make_db(project.db_path, journal_mode="DELETE")
+
+    data, suggestions, code = _snapshot(project, clock)
+
+    assert data == _unavailable(project, clock, reason="schema_mismatch", db_state="unrecognized")
+    assert code == 1 and len(suggestions) == 1
+    assert "Nothing is deleted automatically" in suggestions[0] and "remove it by hand" in suggestions[0]
+    assert str(project.db_path) in suggestions[0]
+
+
+def test_an_unavailable_index_still_reports_the_status_generation_and_tracks(project, clock):
+    project.layout.ensure_dirs()
+    write_status(project.layout, _idle(status_generation=9, full_sync=_failed_track(clock)))
+
+    data, _, code = _snapshot(project, clock)
+
+    assert data["state"] == "unavailable" and data["reason"] == "no_index" and code == 1
+    assert data["status_generation"] == 9 and data["full_sync"] == _track_json(clock)
+
+
+def test_an_index_whose_tables_cannot_be_read_is_reported_not_raised(project, clock):
+    _build(project, clock)
+    conn = sqlite3.connect(project.db_path)
+    conn.execute("DROP TABLE source_roots")
+    conn.commit()
+    conn.close()
+
+    data, _, code = _snapshot(project, clock)
+
+    assert "no such table" in data["index_error"]
+    assert data["state"] == "clean" and code == 0 and data["db_state"] == "ok"
+    assert data["source_roots"] == [{
+        "source_root_id": "approved-memory", "kind": "approved_memory", "last_enum_status": None,
+        "last_enum_at": None, "age_seconds": None,
+    }]
+    assert data["discovery"]["baseline"] == "unavailable"
+
+
+# --- the same facts in every shape ---------------------------------------------------------------------
+
+def _arrange_clean(project, clock, monkeypatch):
+    _build(project, clock)
+
+
+def _arrange_running(project, clock, monkeypatch):
+    _build(project, clock)
+    write_status(project.layout, _running(clock, heartbeat_age=1))
+
+
+def _arrange_requested(project, clock, monkeypatch):
+    _build(project, clock)
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("x",), clock=clock)
+
+
+def _arrange_failed(project, clock, monkeypatch):
+    _build(project, clock)
+    write_status(project.layout, _idle(full_sync=_failed_track(clock)))
+
+
+def _arrange_corrupt(project, clock, monkeypatch):
+    _build(project, clock)
+    project.layout.status.write_text("{broken", encoding="utf-8")
+
+
+def _arrange_unavailable(project, clock, monkeypatch):
+    pass
+
+
+SCENARIOS = [
+    (_arrange_clean, "clean", None, 0),
+    (_arrange_running, "running", None, 0),
+    (_arrange_requested, "requested", "reconcile_request", 0),
+    (_arrange_failed, "failed", "full_sync_failed", 1),
+    (_arrange_corrupt, "failed", "status_corrupt", 1),
+    (_arrange_unavailable, "unavailable", "no_index", 1),
+]
+
+
+@pytest.mark.parametrize(("arrange", "state", "reason", "code"), SCENARIOS)
+def test_json_and_text_both_state_the_observed_state_and_agree_on_the_exit_code(
+    project, clock, monkeypatch, arrange, state, reason, code,
+):
+    arrange(project, clock, monkeypatch)
+
+    report = collect(project.load(), clock=clock)
+    as_json = json.loads(render_json(report))
+    as_text = render_text(report)
+
+    assert (as_json["state"], as_json["reason"], as_json["exit_code"], exit_code(report)) == (state, reason, code, code)
+    expected_line = f"state: {state}" + (f" ({reason})" if reason else "")
+    assert as_text.splitlines()[0] == expected_line
+    assert as_text.splitlines()[1] == f"exit code: {code}"
+    assert not as_text.endswith("\n") and not render_json(report).endswith("\n")
+
+
+def test_a_discovery_identity_violation_is_exit_3_whatever_the_state(project, clock):
+    _build(project, clock)
+    report = collect(project.load(), clock=clock)
+    assert exit_code(report) == 0
+
+    violated = replace(report, discovery=replace(report.discovery, identity_error="two locations hash alike"))
+
+    assert exit_code(violated) == 3
+    assert json.loads(render_json(violated))["exit_code"] == 3
+    assert "identity invariant violated: two locations hash alike" in render_text(violated)
+    assert render_text(violated).splitlines()[0] == "state: clean"
+```
+
+- [ ] **Step 2：寫 wake token 與 worker log 的測試**
+
+建立 `tests/runtime/test_doctor_wake_and_log.py`：
+
+```python
+"""doctor's wake token and worker log sections (spec 6.4, C24): a worker token means somebody
+is responsible, a cooldown token means nobody is, and the log lines come from the capped
+worker.log with a bounded read."""
+import errno
+import json
+import os
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+from agent_context.runtime import coordinator
+from agent_context.runtime.coordinator import RunRequest, run_writer
+from agent_context.runtime.doctor import COOLDOWN_ADVICE, LOG_EVENT_LIMIT, LOG_TAIL_BYTES, collect, render_text
+from agent_context.runtime.statefiles import format_utc
+from agent_context.runtime.wake import try_launch
+from agent_context.runtime.worker import worker_main
+from agent_context.runtime.worklog import LOG_NAME
+
+
+def _write_token(project, clock, *, age, cooldown=None, token_id="t-1"):
+    payload = {"token_id": token_id, "owner_pid": 1234, "created_at": format_utc(clock.now() - timedelta(seconds=age))}
+    if cooldown is not None:
+        payload["cooldown"] = cooldown
+    project.state_dir.mkdir(parents=True, exist_ok=True)
+    (project.state_dir / "wake.token").write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _wake(project, clock):
+    return collect(project.load(), clock=clock).wake
+
+
+# --- the two kinds of token ----------------------------------------------------------------------------
+
+def test_no_token_means_no_worker_is_on_its_way(project, clock):
+    wake = _wake(project, clock)
+
+    assert wake.state == "none" and wake.created_at is None and wake.remaining_seconds is None
+    assert "wake token: none" in render_text(collect(project.load(), clock=clock))
+
+
+def test_a_live_worker_token_says_a_worker_is_responsible_and_shows_age_and_remaining_time(project, clock):
+    _write_token(project, clock, age=10)
+
+    report = collect(project.load(), clock=clock)
+
+    assert (report.wake.state, report.wake.age_seconds, report.wake.remaining_seconds) == ("worker", 10.0, 50.0)
+    assert report.wake.owner_pid == 1234 and report.wake.stale_seconds == 60
+    text = render_text(report)
+    assert "a worker is responsible for the pending work" in text
+    assert "age=10s" in text and "remaining 50s of 60s" in text
+    assert "NO worker" not in text
+    assert not any("cooldown" in suggestion for suggestion in report.suggestions)
+
+
+def test_a_live_cooldown_says_no_worker_is_handling_the_work_and_what_to_check(project, clock):
+    _write_token(project, clock, age=10, cooldown=True)
+
+    report = collect(project.load(), clock=clock)
+
+    assert (report.wake.state, report.wake.age_seconds, report.wake.remaining_seconds) == ("cooldown", 10.0, 50.0)
+    text = render_text(report)
+    assert "NO worker is handling the work" in text
+    assert "age=10s" in text and "remaining 50s of 60s" in text
+    assert "a worker is responsible" not in text
+    advice = COOLDOWN_ADVICE.format(state_dir=project.state_dir)
+    assert advice in report.suggestions
+    for needle in ("No worker is handling the pending work", "permissions", "filesystem", "I/O", "retry after the cooldown expires"):
+        assert needle in advice
+    assert str(project.state_dir) in advice
+
+
+@pytest.mark.parametrize("cooldown", [None, False])
+def test_a_token_without_the_cooldown_flag_or_with_it_false_is_a_worker_token(project, clock, cooldown):
+    _write_token(project, clock, age=1, cooldown=cooldown)
+
+    assert _wake(project, clock).state == "worker"
+
+
+@pytest.mark.parametrize("cooldown", [False, True])
+@pytest.mark.parametrize(
+    ("age", "live", "remaining"),
+    [(0, True, 60.0), (59, True, 1.0), (60, True, 0.0), (60.001, False, 0.0), (61, False, 0.0), (3600, False, 0.0)],
+)
+def test_the_expiry_boundary_is_the_launchers(project, clock, spawner, cooldown, age, live, remaining):
+    _write_token(project, clock, age=age, cooldown=cooldown)
+
+    wake = _wake(project, clock)
+    launched = try_launch(project.layout, project.load().local.wake, spawner, clock=clock)
+
+    kind = "cooldown" if cooldown else "worker"
+    assert wake.state == (kind if live else f"{kind}_expired")
+    assert wake.remaining_seconds == remaining
+    # What the launcher does with the same token is the definition of "live".
+    assert launched == (("cooldown" if cooldown else "already_pending") if live else "spawned")
+
+
+def test_an_expired_token_says_the_next_trigger_replaces_it(project, clock):
+    _write_token(project, clock, age=75, cooldown=True)
+
+    report = collect(project.load(), clock=clock)
+
+    text = render_text(report)
+    assert "expired cooldown" in text and "the next trigger replaces it and starts a worker" in text
+    assert "NO worker" not in text
+    assert COOLDOWN_ADVICE.format(state_dir=project.state_dir) not in report.suggestions
+
+
+def test_a_token_stamped_in_the_future_is_live_by_distance_like_the_launcher_judges_it(project, clock):
+    _write_token(project, clock, age=-30)
+
+    wake = _wake(project, clock)
+
+    assert wake.state == "worker" and wake.age_seconds == -30.0 and wake.remaining_seconds == 30.0
+
+
+def test_a_token_stamped_far_in_the_future_is_expired(project, clock):
+    _write_token(project, clock, age=-61)
+
+    assert _wake(project, clock).state == "worker_expired"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{broken",
+        json.dumps({"token_id": "t", "owner_pid": 1}),
+        json.dumps({"token_id": "t", "owner_pid": 1, "created_at": "2026-10-08T00:00:00"}),
+        json.dumps({"token_id": "t", "owner_pid": 1, "created_at": "2026-10-08T00:00:00+00:00", "cooldown": "yes"}),
+    ],
+)
+def test_a_token_a_launcher_would_replace_is_unusable(project, clock, content):
+    project.state_dir.mkdir(parents=True)
+    (project.state_dir / "wake.token").write_text(content, encoding="utf-8")
+
+    report = collect(project.load(), clock=clock)
+
+    assert report.wake.state == "unusable" and report.wake.created_at is None
+    assert "the next launcher replaces it" in render_text(report)
+
+
+def test_a_token_that_is_not_a_file_is_unusable_not_an_error(project, clock):
+    (project.state_dir / "wake.token").mkdir(parents=True)
+
+    assert _wake(project, clock).state == "unusable"
+
+
+def test_a_token_that_cannot_even_be_examined_is_unusable_not_absent(project, clock, monkeypatch):
+    project.state_dir.mkdir(parents=True)
+    real = os.stat
+
+    def stat(path, *args, **kwargs):
+        if Path(path).name == "wake.token":
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+
+    assert _wake(project, clock).state == "unusable"
+
+
+# --- worker.log ------------------------------------------------------------------------------------------
+
+def _write_log(project, text, *, raw=None):
+    project.layout.logs_dir.mkdir(parents=True, exist_ok=True)
+    (project.layout.logs_dir / LOG_NAME).write_bytes(raw if raw is not None else text.encode("utf-8"))
+
+
+def _events(project, clock):
+    return [(event.category, event.line) for event in collect(project.load(), clock=clock).log_events]
+
+
+def test_a_missing_log_is_no_events_and_creates_no_directory(project, clock):
+    assert _events(project, clock) == []
+    assert not project.layout.logs_dir.exists()
+
+
+def test_a_log_that_cannot_be_opened_as_a_file_is_no_events(project, clock):
+    (project.layout.logs_dir / LOG_NAME).mkdir(parents=True)
+
+    assert _events(project, clock) == []
+
+
+def test_only_spawn_cooldown_and_repair_lines_are_reported_in_order(project, clock):
+    _write_log(
+        project,
+        "t pid=1 worker started token=a sid=2\n"
+        "t pid=1 worker start took 6.0s, over wake.spawn_timeout_seconds=5\n"
+        "t pid=1 heartbeat write failed: OSError()\n"
+        "t pid=2 status.json is corrupt, attempting to rebuild it from the initial state: x\n"
+        "t pid=2 wake cooldown of 60s installed\n"
+        "t pid=3 spawning the worker for token b failed: OSError()\n"
+        "t pid=3 status.json was rebuilt from the initial state; its previous backoff information could not be kept\n"
+        "t pid=3 cannot write the repaired status, nothing was run: OSError()\n",
+    )
+
+    assert [category for category, _ in _events(project, clock)] == [
+        "spawn", "repair", "cooldown", "spawn", "repair", "repair",
+    ]
+
+
+def test_the_newest_lines_win_when_there_are_more_than_the_limit(project, clock):
+    _write_log(project, "".join(f"t pid=1 wake cooldown of 60s installed #{n}\n" for n in range(LOG_EVENT_LIMIT + 5)))
+
+    events = _events(project, clock)
+
+    assert len(events) == LOG_EVENT_LIMIT
+    assert events[0][1].endswith("#5") and events[-1][1].endswith(f"#{LOG_EVENT_LIMIT + 4}")
+
+
+def test_only_the_tail_of_a_large_log_is_read_and_a_cut_first_line_is_dropped(project, clock):
+    filler = "x" * 200 + "\n"
+    head = "t pid=1 wake cooldown of 60s installed #old\n"
+    tail = "t pid=1 wake cooldown of 60s installed #new\n"
+    _write_log(project, head + filler * (LOG_TAIL_BYTES // len(filler) + 50) + tail)
+
+    assert _events(project, clock) == [("cooldown", tail.rstrip("\n"))]
+
+
+def test_a_first_line_cut_by_the_tail_window_is_dropped_even_when_its_rest_looks_like_an_event(project, clock):
+    phrase = " wake cooldown of 60s installed\n"
+    first = "p" * 500 + phrase
+    second = "q" * (LOG_TAIL_BYTES - 99) + "\n"
+    _write_log(project, first + second)
+    window_start = len(first) + len(second) - LOG_TAIL_BYTES
+    assert 0 < window_start < 500, "the window must begin inside the first line, before the phrase"
+
+    assert _events(project, clock) == []
+
+
+def test_a_long_line_is_shortened_and_bytes_that_are_not_text_do_not_matter(project, clock):
+    _write_log(
+        project, "", raw=b"\xff\xfe t pid=1 wake cooldown " + b"c" * 1000 + b"\n\x00\x01 repaired status \xc3\n",
+    )
+
+    events = _events(project, clock)
+
+    assert [category for category, _ in events] == ["cooldown", "repair"]
+    assert len(events[0][1]) == 300
+
+
+def test_the_rotated_backup_is_not_read(project, clock):
+    _write_log(project, "")
+    (project.layout.logs_dir / "worker.log.1").write_text("t pid=1 wake cooldown of 60s installed\n", encoding="utf-8")
+
+    assert _events(project, clock) == []
+
+
+# --- the lines the real code writes (so a reworded log line breaks a test here) ---------------------------
+
+def _worker(project, token_id, spawner, clock):
+    return worker_main(project.config_dir, project.local_config, token_id, project.state_dir, clock=clock, spawner=spawner)
+
+
+def _launch(project, spawner, clock):
+    project.layout.ensure_dirs()
+    assert try_launch(project.layout, project.load().local.wake, spawner, clock=clock) == "spawned"
+    return spawner.calls[-1]
+
+
+def test_a_slow_worker_start_is_reported_as_a_spawn_line(project, clock, spawner):
+    token_id = _launch(project, spawner, clock)
+    clock.advance(6)
+
+    _worker(project, token_id, spawner, clock)
+
+    events = _events(project, clock)
+    assert [category for category, _ in events if category == "spawn"] == ["spawn"]
+    assert any("over wake.spawn_timeout_seconds=5" in line for _, line in events)
+
+
+def test_a_repair_is_reported_as_repair_lines(project, clock, spawner):
+    project.layout.ensure_dirs()
+    project.layout.status.write_text("{broken", encoding="utf-8")
+
+    run_writer(project.load(), RunRequest("worker"), spawner=spawner, clock=clock)
+
+    events = _events(project, clock)
+    assert [category for category, _ in events] == ["repair", "repair"]
+    assert "attempting to rebuild" in events[0][1] and "was rebuilt" in events[1][1]
+
+
+def test_a_cooldown_is_reported_as_cooldown_lines_and_as_a_live_cooldown_token(project, clock, spawner, monkeypatch):
+    class BrokenLock:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            raise OSError(errno.EIO, "I/O error")
+
+        def __exit__(self, *exc_info):
+            return None
+
+    monkeypatch.setattr(coordinator, "WriterLock", BrokenLock)
+    token_id = _launch(project, spawner, clock)
+
+    _worker(project, token_id, spawner, clock)
+
+    report = collect(project.load(), clock=clock)
+    assert [event.category for event in report.log_events] == ["cooldown", "cooldown"]
+    assert "attempting a wake cooldown" in report.log_events[0].line and "installed" in report.log_events[1].line
+    assert report.wake.state == "cooldown" and report.wake.remaining_seconds == 60.0
+    assert COOLDOWN_ADVICE.format(state_dir=project.state_dir) in report.suggestions
+```
+
+- [ ] **Step 3：寫 discovery 的測試**
+
+建立 `tests/runtime/test_doctor_discovery.py`：
+
+```python
+"""doctor's discovery section (spec 3.3, 6.10): what discovery finds now, compared with the repo
+manifest the index recorded. The first inventory is a baseline, not an alarm."""
+import json
+import shutil
+import sqlite3
+from dataclasses import replace
+from datetime import timedelta
+
+import pytest
+
+from agent_context.config.models import DiscoveredSource, ScanRoot, SourceKindPolicy
+from agent_context.metadata.enums import Authority, RetrievalPolicy, Scope
+from agent_context.ownership.identity import RepoIdentityCollisionError
+from agent_context.pipeline import DuplicateSourceRootIdError
+from agent_context.runtime import doctor
+from agent_context.runtime.doctor import collect, exit_code, render_json, render_text
+from agent_context.runtime.statefiles import format_utc
+from agent_context.store import sync
+
+SUPERPOWERS = SourceKindPolicy(
+    source_kind="superpowers_docs", authority_ceiling=Authority.ARTIFACT, default_authority=Authority.ARTIFACT,
+    default_scope=Scope.PROJECT, default_policy=RetrievalPolicy.MANUAL_ONLY,
+    include_globs=("docs/superpowers/plans/*.md",), exclude_globs=(), status_map={}, max_file_bytes=1_000_000,
+    chunked=False,
+)
+
+
+def _scan_config(project, tmp_path, *scan_roots, discovered=("scan",)):
+    base = project.load()
+    return replace(
+        base,
+        policies={**base.policies, "superpowers_docs": SUPERPOWERS},
+        local=replace(
+            base.local, scan_roots=tuple(scan_roots),
+            discovered_sources=tuple(DiscoveredSource(kind="superpowers_docs", scan_root_id=item) for item in discovered),
+        ),
+    )
+
+
+def _scan(tmp_path, scan_root_id="scan", sub="scan"):
+    return ScanRoot(scan_root_id=scan_root_id, path=tmp_path / sub, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+
+
+def _repo(gitutil, tmp_path, name, sub="scan"):
+    repo = tmp_path / sub / name
+    gitutil.init_repo(repo)
+    plan = repo / "docs" / "superpowers" / "plans" / "p.md"
+    plan.parent.mkdir(parents=True)
+    plan.write_text("---\nname: p\n---\nA plan.\n", encoding="utf-8")
+    return repo
+
+
+def _built(project, config):
+    project.write_doc("a.md")
+    assert sync.rebuild(config).outcome == "succeeded"
+    project.layout.ensure_dirs()
+
+
+def _discovery(config, clock):
+    return collect(config, clock=clock).discovery
+
+
+def _ids(entries):
+    return [entry.main_checkout_relative for entry in entries]
+
+
+@pytest.fixture
+def world(project, gitutil, tmp_path):
+    """An index built over the approved-memory root and one repo, `repo-a`, under the scan root `scan`."""
+    config = _scan_config(project, tmp_path, _scan(tmp_path))
+    _repo(gitutil, tmp_path, "repo-a")
+    _built(project, config)
+    return config
+
+
+# --- nothing changed ---------------------------------------------------------------------------------------
+
+def test_a_discovery_that_matches_the_manifest_reports_nothing(world, clock):
+    discovery = _discovery(world, clock)
+
+    assert discovery.baseline == "present" and discovery.complete is True and discovery.observed_repos == 1
+    assert (discovery.new, discovery.vanished, discovery.ownership_changed, discovery.ambiguous) == ((), (), (), ())
+    assert discovery.scan_root_errors == () and discovery.identity_error is None and discovery.error is None
+    assert "discovery: 1 repos observed (complete)" in render_text(collect(world, clock=clock))
+
+
+# --- new, vanished -----------------------------------------------------------------------------------------
+
+def test_a_repo_that_appeared_after_the_baseline_is_new_and_its_source_was_never_enumerated(world, gitutil, tmp_path, clock):
+    _repo(gitutil, tmp_path, "repo-b")
+
+    report = collect(world, clock=clock)
+
+    [entry] = report.discovery.new
+    assert entry.main_checkout_relative == "repo-b" and entry.scan_root_id == "scan" and entry.status == "ok"
+    assert entry.repo_identity.startswith("repo-local:") and entry.common_dir.endswith("repo-b/.git")
+    assert (report.discovery.vanished, report.discovery.ownership_changed) == ((), ())
+    [never] = [root for root in report.source_roots if root.source_root_id.endswith(entry.repo_identity)]
+    assert never.last_enum_at is None and never.age_seconds is None
+    assert json.loads(render_json(report))["discovery"]["new"] == [{
+        "repo_identity": entry.repo_identity, "common_dir": entry.common_dir, "scan_root_id": "scan",
+        "main_checkout_relative": "repo-b", "status": "ok", "previous_scan_root_id": None,
+        "previous_main_checkout_relative": None,
+    }]
+    assert any(f"new: {entry.repo_identity}" in line for line in render_text(report).splitlines())
+    assert any("`agent-context reconcile`" in suggestion for suggestion in report.suggestions)
+
+
+def test_a_repo_that_disappeared_from_a_complete_discovery_is_vanished_with_the_manifest_values(world, tmp_path, clock):
+    shutil.rmtree(tmp_path / "scan" / "repo-a")
+
+    discovery = _discovery(world, clock)
+
+    [entry] = discovery.vanished
+    assert entry.main_checkout_relative == "repo-a" and entry.scan_root_id == "scan"
+    assert discovery.complete is True and discovery.observed_repos == 0
+    assert (discovery.new, discovery.ownership_changed) == ((), ())
+
+
+def test_a_repo_that_cannot_be_seen_because_its_scan_root_is_unreadable_is_not_called_vanished(world, tmp_path, clock):
+    (tmp_path / "scan").rename(tmp_path / "scan-away")
+
+    report = collect(world, clock=clock)
+
+    discovery = report.discovery
+    assert discovery.complete is False and discovery.vanished == ()
+    [(scan_root_id, message)] = discovery.scan_root_errors
+    assert scan_root_id == "scan" and message
+    text = render_text(report)
+    assert "INCOMPLETE" in text and "vanished repos cannot be determined while a scan root is unreadable" in text
+    assert f"scan root scan unreadable: {message}" in text
+    assert json.loads(render_json(report))["discovery"]["scan_root_errors"] == [["scan", message]]
+
+
+def test_the_first_repos_after_a_baseline_without_any_are_new(project, gitutil, tmp_path, clock):
+    config = _scan_config(project, tmp_path, _scan(tmp_path))
+    (tmp_path / "scan").mkdir()
+    _built(project, config)
+    _repo(gitutil, tmp_path, "repo-a")
+
+    discovery = _discovery(config, clock)
+
+    assert discovery.baseline == "present" and _ids(discovery.new) == ["repo-a"]
+
+
+# --- the baseline -----------------------------------------------------------------------------------------
+
+def test_an_index_with_no_manifest_yet_is_a_baseline_and_reports_nothing_as_new(project, gitutil, tmp_path, clock, make_db):
+    config = _scan_config(project, tmp_path, _scan(tmp_path))
+    _repo(gitutil, tmp_path, "repo-a")
+    _repo(gitutil, tmp_path, "repo-b")
+    make_db(project.db_path, last_clean_generation=None)
+
+    report = collect(config, clock=clock)
+
+    discovery = report.discovery
+    assert discovery.baseline == "none" and discovery.observed_repos == 2
+    assert (discovery.new, discovery.vanished, discovery.ownership_changed, discovery.ambiguous) == ((), (), (), ())
+    text = render_text(report)
+    assert "no baseline yet" in text and "nothing is reported as new" in text
+    assert not any("Discovery found changes" in suggestion for suggestion in report.suggestions)
+    assert exit_code(report) == 0
+
+
+def test_without_a_usable_index_there_is_nothing_to_compare_with(project, gitutil, tmp_path, clock):
+    config = _scan_config(project, tmp_path, _scan(tmp_path))
+    _repo(gitutil, tmp_path, "repo-a")
+
+    report = collect(config, clock=clock)
+
+    assert report.discovery.baseline == "unavailable" and report.discovery.observed_repos == 1
+    assert (report.discovery.new, report.discovery.vanished) == ((), ())
+    assert "no baseline available: the index cannot be read" in render_text(report)
+
+
+# --- ambiguous --------------------------------------------------------------------------------------------
+
+def test_a_repo_seen_only_through_a_worktree_is_ambiguous_with_or_without_a_baseline(project, gitutil, tmp_path, clock, make_db):
+    outside = tmp_path / "outside" / "main-repo"
+    gitutil.init_repo(outside)
+    gitutil.add_worktree(outside, tmp_path / "scan" / "wt", "wt-branch")
+    config = _scan_config(project, tmp_path, _scan(tmp_path))
+    make_db(project.db_path, last_clean_generation=None)
+
+    without_baseline = _discovery(config, clock)
+
+    assert without_baseline.baseline == "none" and without_baseline.new == ()
+    [entry] = without_baseline.ambiguous
+    assert entry.status == "ambiguous" and entry.main_checkout_relative is None
+
+    plain = replace(config, local=replace(config.local, scan_roots=(), discovered_sources=()))
+    _built(project, plain)
+    report = collect(config, clock=clock)
+
+    assert report.discovery.baseline == "present"
+    assert [item.repo_identity for item in report.discovery.ambiguous] == [entry.repo_identity]
+    assert [item.repo_identity for item in report.discovery.new] == [entry.repo_identity]
+    assert any(f"ambiguous: {entry.repo_identity}" in line for line in render_text(report).splitlines())
+    assert any("no unique main checkout" in suggestion for suggestion in report.suggestions)
+
+
+def test_a_repo_whose_main_checkout_is_no_longer_seen_turns_ambiguous_and_is_not_called_new(world, gitutil, tmp_path, clock):
+    gitutil.add_worktree(tmp_path / "scan" / "repo-a", tmp_path / "scan" / "wt-a", "wt-branch")
+    [hidden] = [replace(root, exclude_dirs=("repo-a",)) for root in world.local.scan_roots]
+    hiding = replace(world, local=replace(world.local, scan_roots=(hidden,)))
+
+    discovery = _discovery(hiding, clock)
+
+    [entry] = discovery.ambiguous
+    assert entry.status == "ambiguous" and entry.main_checkout_relative is None
+    assert (discovery.new, discovery.vanished, discovery.ownership_changed) == ((), (), ())
+
+
+# --- ownership changed -------------------------------------------------------------------------------------
+
+def test_a_repo_now_observed_through_another_scan_root_is_ownership_changed_with_its_previous_owner(
+    project, gitutil, tmp_path, clock,
+):
+    config = _scan_config(project, tmp_path, _scan(tmp_path, "z-scan", "scan"), discovered=("z-scan",))
+    _repo(gitutil, tmp_path, "repo-a")
+    _built(project, config)
+    above = ScanRoot(scan_root_id="a-scan", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    wider = replace(config, local=replace(config.local, scan_roots=(*config.local.scan_roots, above)))
+
+    discovery = _discovery(wider, clock)
+
+    [entry] = discovery.ownership_changed
+    assert (entry.scan_root_id, entry.main_checkout_relative) == ("a-scan", "scan/repo-a")
+    assert (entry.previous_scan_root_id, entry.previous_main_checkout_relative) == ("z-scan", "repo-a")
+    [as_json] = json.loads(render_json(collect(wider, clock=clock)))["discovery"]["ownership_changed"]
+    assert (as_json["previous_scan_root_id"], as_json["previous_main_checkout_relative"]) == ("z-scan", "repo-a")
+    assert (discovery.new, discovery.vanished) == ((), ())
+
+
+@pytest.mark.parametrize(
+    ("column", "recorded"), [("main_checkout_relative", "old/place"), ("scan_root_id", "elsewhere")],
+)
+def test_a_manifest_row_that_differs_in_either_owner_field_is_ownership_changed(world, clock, column, recorded):
+    conn = sqlite3.connect(world.local.db_path)
+    conn.execute(f"UPDATE repos SET {column} = ?", (recorded,))
+    conn.commit()
+    conn.close()
+
+    [entry] = _discovery(world, clock).ownership_changed
+
+    assert (entry.scan_root_id, entry.main_checkout_relative) == ("scan", "repo-a")
+    previous = {"main_checkout_relative": "repo-a", "scan_root_id": "scan", column: recorded}
+    assert (entry.previous_scan_root_id, entry.previous_main_checkout_relative) == (
+        previous["scan_root_id"], previous["main_checkout_relative"],
+    )
+
+
+def test_a_manifest_row_that_matches_is_not_ownership_changed(world, clock):
+    assert _discovery(world, clock).ownership_changed == ()
+
+
+# --- failures of discovery itself --------------------------------------------------------------------------
+
+def test_an_identity_invariant_violation_is_reported_with_the_state_and_makes_exit_code_3(world, clock, monkeypatch):
+    def collision(config):
+        raise RepoIdentityCollisionError("repo-local:abc", [world.local.scan_roots[0].path / "x", world.local.scan_roots[0].path / "y"])
+
+    monkeypatch.setattr(doctor, "plan_run", collision)
+
+    report = collect(world, clock=clock)
+
+    assert report.discovery.identity_error is not None and "repo-local:abc" in report.discovery.identity_error
+    assert report.state == "clean" and exit_code(report) == 3
+    data = json.loads(render_json(report))
+    assert data["state"] == "clean" and data["exit_code"] == 3 and data["discovery"]["identity_error"]
+
+
+def test_a_duplicate_source_root_id_is_also_exit_code_3(world, clock, monkeypatch):
+    def duplicate(config):
+        raise DuplicateSourceRootIdError(["approved-memory"])
+
+    monkeypatch.setattr(doctor, "plan_run", duplicate)
+
+    report = collect(world, clock=clock)
+
+    assert "approved-memory" in report.discovery.identity_error and exit_code(report) == 3
+
+
+def test_a_discovery_that_fails_with_an_os_error_is_reported_and_does_not_change_the_exit_code(world, clock, monkeypatch):
+    def broken(config):
+        raise PermissionError("scan root denied")
+
+    monkeypatch.setattr(doctor, "plan_run", broken)
+
+    report = collect(world, clock=clock)
+
+    assert report.discovery.error == "scan root denied" and report.discovery.complete is None
+    assert exit_code(report) == 0
+    assert "discovery: failed: scan root denied" in render_text(report)
+
+
+def test_discovery_runs_on_every_call_and_is_never_cached(world, gitutil, tmp_path, clock):
+    assert _discovery(world, clock).new == ()
+    _repo(gitutil, tmp_path, "repo-b")
+    assert _ids(_discovery(world, clock).new) == ["repo-b"]
+    shutil.rmtree(tmp_path / "scan" / "repo-b")
+    assert _discovery(world, clock).new == ()
+
+
+# --- time since the last enumeration (spec 6.10) -----------------------------------------------------------
+
+def test_every_source_root_shows_the_time_since_its_last_enumeration(world, tmp_path, clock):
+    conn = sqlite3.connect(world.local.db_path)
+    conn.execute("UPDATE source_roots SET last_enum_at = ? WHERE kind = 'approved_memory'", (format_utc(clock.now() - timedelta(hours=3)),))
+    conn.execute("UPDATE source_roots SET last_enum_at = ?, last_enum_status = 'error' WHERE kind = 'superpowers_docs'", (format_utc(clock.now() - timedelta(seconds=45)),))
+    conn.commit()
+    conn.close()
+
+    report = collect(world, clock=clock)
+
+    by_kind = {root.kind: root for root in report.source_roots}
+    assert by_kind["approved_memory"].age_seconds == 10800.0 and by_kind["approved_memory"].last_enum_status == "ok"
+    assert by_kind["superpowers_docs"].age_seconds == 45.0 and by_kind["superpowers_docs"].last_enum_status == "error"
+    text = render_text(report)
+    assert "approved-memory: 3.0h ago (ok)" in text
+    assert "45s ago (error)" in text
+
+
+def test_a_timestamp_that_cannot_be_read_is_unknown_not_an_error(world, clock):
+    conn = sqlite3.connect(world.local.db_path)
+    conn.execute("UPDATE source_roots SET last_enum_at = 'yesterday-ish'")
+    conn.commit()
+    conn.close()
+
+    report = collect(world, clock=clock)
+
+    assert all(root.last_enum_at is None and root.age_seconds is None for root in report.source_roots)
+    assert "never enumerated" in render_text(report)
+
+
+def test_a_timestamp_in_the_future_is_shown_as_such_not_as_zero(world, clock):
+    conn = sqlite3.connect(world.local.db_path)
+    conn.execute("UPDATE source_roots SET last_enum_at = ?", (format_utc(clock.now() + timedelta(seconds=30)),))
+    conn.commit()
+    conn.close()
+
+    report = collect(world, clock=clock)
+
+    assert all(root.age_seconds == -30.0 for root in report.source_roots)
+    assert "30s in the future" in render_text(report)
+```
+
+- [ ] **Step 4：寫唯讀的測試**
+
+建立 `tests/runtime/test_doctor_readonly.py`：
+
+```python
+"""doctor is a reader (C19, spec 6.7): it never takes the writer lock or the wake guard, never
+creates or changes a state file, and touches the database only the way every reader does.
+Everything here compares directory snapshots (names, SHA-256, mtime) before and after."""
+import fcntl
+import sqlite3
+from dataclasses import replace
+from datetime import timedelta
+
+import pytest
+
+from agent_context.config.models import DiscoveredSource, ScanRoot, SourceKindPolicy
+from agent_context.metadata.enums import Authority, RetrievalPolicy, Scope
+from agent_context.runtime.doctor import collect, render_json, render_text
+from agent_context.runtime.pending import create_request, new_marker, write_marker
+from agent_context.runtime.statefiles import format_utc
+from agent_context.runtime.status import StatusFile, TrackState, write_status
+from agent_context.runtime.wake import try_launch
+from agent_context.store import sync
+from agent_context.store.lock import WriterLock
+
+SIDECARS = {"index.db-wal", "index.db-shm"}
+
+
+def _assert_only_sidecars_differ(before, after):
+    """Every earlier entry still exists and, sidecars aside, is byte- and mtime-identical; the only new
+    entries are the database's own -wal/-shm (SQLite manages those, and may touch ones that exist)."""
+    assert set(before) <= set(after)
+    assert {name: after[name] for name in before if name not in SIDECARS} == {
+        name: value for name, value in before.items() if name not in SIDECARS
+    }
+    assert set(after) - set(before) <= SIDECARS
+
+
+def _run(config, clock):
+    report = collect(config, clock=clock)
+    render_text(report)
+    render_json(report)
+    return report
+
+
+def _with_db_at(project, db_path):
+    base = project.load()
+    return replace(base, local=replace(base.local, db_path=db_path))
+
+
+def _populate_state(project, clock, scenario):
+    """Protocol files in every shape doctor reads: status, markers, requests, a token, a log."""
+    layout = project.layout
+    layout.ensure_dirs()
+    if scenario == "idle":
+        write_status(layout, replace(StatusFile.initial(), status_generation=3))
+    elif scenario == "damaged":
+        layout.status.write_text("{broken", encoding="utf-8")
+        (layout.dirty_dir / f"{'a' * 64}.json").write_text("{", encoding="utf-8")
+        (layout.requests_pending_dir / "20261008T000000000000Z-0123456789abcdef.yaml").write_text(": [", encoding="utf-8")
+        layout.wake_token.write_text("{broken", encoding="utf-8")
+    else:
+        failing = TrackState("failed", 3, clock.now() + timedelta(seconds=90), "transaction_failed", "boom", ("src-a",))
+        write_status(layout, replace(StatusFile.initial(), status_generation=9, full_sync=failing))
+        write_marker(layout, new_marker(project.canonical("a.md"), reason="test", tool=None, clock=clock))
+        create_request(layout, operation="reconcile", scope="all", sources=(), reasons=("x",), clock=clock)
+        layout.wake_token.write_text(
+            '{"cooldown": true, "created_at": "%s", "owner_pid": 1, "token_id": "t"}' % format_utc(clock.now()),
+            encoding="utf-8",
+        )
+        (layout.logs_dir / "worker.log").write_text("t pid=1 wake cooldown of 60s installed\n", encoding="utf-8")
+
+
+SCENARIOS = ["idle", "damaged", "busy"]
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_a_database_outside_the_state_dir_leaves_the_whole_state_dir_exactly_as_it_was(
+    project, clock, make_db, dir_snapshot, tmp_path, scenario,
+):
+    db_path = make_db(tmp_path / "db" / "index.db", last_clean_generation=1)
+    config = _with_db_at(project, db_path)
+    _populate_state(project, clock, scenario)
+    before_state, before_db = dir_snapshot(project.state_dir), dir_snapshot(db_path.parent)
+
+    _run(config, clock)
+    _run(config, clock)
+
+    assert dir_snapshot(project.state_dir) == before_state
+    _assert_only_sidecars_differ(before_db, dir_snapshot(db_path.parent))
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_a_database_inside_the_state_dir_changes_only_its_own_sidecars(
+    project, clock, make_db, dir_snapshot, scenario,
+):
+    make_db(project.db_path, last_clean_generation=1)
+    _populate_state(project, clock, scenario)
+    before = dir_snapshot(project.state_dir)
+
+    _run(project.load(), clock)
+    _run(project.load(), clock)
+
+    _assert_only_sidecars_differ(before, dir_snapshot(project.state_dir))
+    assert not (project.state_dir / "writer.lock").exists() and not (project.state_dir / "wake.lock").exists()
+
+
+def test_no_lock_file_is_created_and_no_log_line_is_written(project, clock, make_db, dir_snapshot):
+    make_db(project.db_path, last_clean_generation=1)
+    project.layout.ensure_dirs()
+    logs_before = dir_snapshot(project.layout.logs_dir)
+
+    _run(project.load(), clock)
+
+    assert dir_snapshot(project.layout.logs_dir) == logs_before == {}
+    assert {path.name for path in project.state_dir.iterdir() if path.is_file()} <= {"index.db"} | SIDECARS
+
+
+def test_a_missing_state_dir_is_not_created_by_any_report(project, clock, tmp_path):
+    before = sorted(path.name for path in tmp_path.iterdir())
+
+    report = _run(project.load(), clock)
+
+    assert report.state == "unavailable" and report.reason == "no_index"
+    assert not project.state_dir.exists()
+    assert sorted(path.name for path in tmp_path.iterdir()) == before
+
+
+def test_a_missing_database_directory_outside_the_state_dir_is_not_created_either(project, clock, tmp_path):
+    config = _with_db_at(project, tmp_path / "not-yet" / "db" / "index.db")
+
+    report = _run(config, clock)
+
+    assert report.db_state == "missing"
+    assert not (tmp_path / "not-yet").exists() and not project.state_dir.exists()
+
+
+def _foreign_sqlite(path):
+    conn = sqlite3.connect(str(path))
+    conn.execute("CREATE TABLE unrelated (x INTEGER)")
+    conn.commit()
+    conn.close()
+
+
+@pytest.mark.parametrize("kind", ["foreign_sqlite", "garbage", "truncated", "non_wal"])
+def test_a_database_that_may_not_be_ours_leaves_not_a_single_byte_or_file_behind(project, clock, make_db, dir_snapshot, kind):
+    project.db_path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "foreign_sqlite":
+        _foreign_sqlite(project.db_path)
+    elif kind == "garbage":
+        project.db_path.write_bytes(b"this is not an sqlite database" * 20)
+    elif kind == "truncated":
+        make_db(project.db_path)
+        project.db_path.write_bytes(project.db_path.read_bytes()[:100])
+    else:
+        make_db(project.db_path, journal_mode="DELETE")
+    for stray in (project.db_path.with_name("index.db-wal"), project.db_path.with_name("index.db-shm")):
+        stray.unlink(missing_ok=True)
+    _populate_state(project, clock, "idle")
+    before = dir_snapshot(project.state_dir)
+
+    report = _run(project.load(), clock)
+
+    assert report.db_state == "unrecognized"
+    assert dir_snapshot(project.state_dir) == before
+
+
+def test_discovery_and_the_manifest_read_do_not_write_the_database(project, gitutil, clock, tmp_path, dir_snapshot):
+    policy = SourceKindPolicy(
+        source_kind="superpowers_docs", authority_ceiling=Authority.ARTIFACT, default_authority=Authority.ARTIFACT,
+        default_scope=Scope.PROJECT, default_policy=RetrievalPolicy.MANUAL_ONLY,
+        include_globs=("docs/superpowers/plans/*.md",), exclude_globs=(), status_map={}, max_file_bytes=1_000_000,
+        chunked=False,
+    )
+    base = project.load()
+    config = replace(
+        base, policies={**base.policies, "superpowers_docs": policy},
+        local=replace(
+            base.local, scan_roots=(ScanRoot("scan", tmp_path / "scan", 5, (), False),),
+            discovered_sources=(DiscoveredSource(kind="superpowers_docs", scan_root_id="scan"),),
+        ),
+    )
+    gitutil.init_repo(tmp_path / "scan" / "repo-a")
+    project.write_doc("a.md")
+    assert sync.rebuild(config).outcome == "succeeded"
+    gitutil.init_repo(tmp_path / "scan" / "repo-b")
+    before = dir_snapshot(project.state_dir)
+
+    report = _run(config, clock)
+
+    assert len(report.discovery.new) == 1 and report.discovery.observed_repos == 2
+    _assert_only_sidecars_differ(before, dir_snapshot(project.state_dir))
+
+
+# --- locks ---------------------------------------------------------------------------------------------
+
+def _forbid_flock(monkeypatch):
+    def flock(*args, **kwargs):
+        raise AssertionError("doctor must not take any lock")
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+
+
+def test_doctor_completes_while_the_writer_lock_and_the_wake_guard_are_held_and_never_asks_for_either(
+    project, clock, make_db, monkeypatch, dir_snapshot,
+):
+    make_db(project.db_path, last_clean_generation=1)
+    _populate_state(project, clock, "idle")
+
+    with WriterLock(project.layout.writer_lock), open(project.layout.wake_lock, "a+") as guard:
+        fcntl.flock(guard.fileno(), fcntl.LOCK_EX)
+        before = dir_snapshot(project.state_dir)
+        with monkeypatch.context() as patched:
+            _forbid_flock(patched)
+            report = _run(project.load(), clock)
+        after = dir_snapshot(project.state_dir)
+
+    assert report.state == "clean"
+    _assert_only_sidecars_differ(before, after)
+
+
+def test_doctor_does_not_disturb_a_launcher_or_a_writer_that_runs_around_it(project, clock, make_db, spawner):
+    make_db(project.db_path, last_clean_generation=1)
+    project.layout.ensure_dirs()
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("x",), clock=clock)
+
+    _run(project.load(), clock)
+
+    assert try_launch(project.layout, project.load().local.wake, spawner, clock=clock) == "spawned"
+    with WriterLock(project.layout.writer_lock):
+        pass
+
+
+_HOLD = """
+import fcntl
+state = Path(sys.argv[1])
+held = [open(state / name, "a+") for name in ("writer.lock", "wake.lock")]
+for handle in held:
+    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+signals = Path(sys.argv[2])
+touch(signals / "held")
+wait_for(signals / "release")
+"""
+
+
+def test_doctor_completes_while_another_process_holds_the_writer_lock_and_the_wake_guard(
+    project, clock, make_db, start_child, finish_child, wait_for_file, tmp_path,
+):
+    make_db(project.db_path, last_clean_generation=1)
+    project.layout.ensure_dirs()
+    signals = tmp_path / "signals"
+    signals.mkdir()
+    child = start_child(_HOLD, project.state_dir, signals)
+    try:
+        wait_for_file(signals / "held")
+
+        report = _run(project.load(), clock)
+
+        assert report.state == "clean" and report.wake.state == "none"
+    finally:
+        (signals / "release").write_text("1")
+        finish_child(child)
+```
+
+- [ ] **Step 5：執行並確認失敗**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest tests/runtime/test_doctor_states.py tests/runtime/test_doctor_wake_and_log.py tests/runtime/test_doctor_discovery.py tests/runtime/test_doctor_readonly.py -q -W error --tb=no
+```
+
+實際輸出（節錄）。`agent_context.runtime.doctor` 還不存在，四個檔案都在收集階段就失敗，沒有任何測試被執行：
+
+```text
+=========================== short test summary info ============================
+ERROR tests/runtime/test_doctor_states.py
+ERROR tests/runtime/test_doctor_wake_and_log.py
+ERROR tests/runtime/test_doctor_discovery.py
+ERROR tests/runtime/test_doctor_readonly.py
+4 errors
+```
+
+- [ ] **Step 6：實作 `doctor.py`**
+
+建立 `src/agent_context/runtime/doctor.py`：
+
+```python
+"""doctor: the read-only health report (spec 6.1, 6.7, 6.10, 3.3).
+
+It reads the same files a reader may read and nothing else: it never takes the writer lock or
+the wake guard, never creates a directory or a state file, never writes a log line, and opens
+the database only through schema.open_reader (C19). The one thing it does that no other reader
+does is discovery (spec 3.3: only reconcile and doctor run it); that is slow on real sources and
+is not cached.
+
+Odd state is reported, not raised: an unreadable state directory, a damaged status.json, wake
+token or request, a missing, foreign or newer database. The two exceptions are the C14 exit
+codes: a configuration error never gets this far (the CLI turns it into exit 2), and an identity
+invariant violation found by discovery is part of the report and makes the exit code 3.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal
+
+from agent_context.adapters.discovery import RepoRecord
+from agent_context.ownership.identity import RepoIdentityCollisionError
+from agent_context.pipeline import DuplicateSourceRootIdError, PlannedRun, plan_run
+from agent_context.runtime.observe import DbState, Observation, classify_db, observe
+from agent_context.runtime.pending import PendingSummary, pending_summary
+from agent_context.runtime.statefiles import Clock, StateLayout, format_utc, parse_utc
+from agent_context.runtime.status import (
+    HEARTBEAT_STALE_SECONDS,
+    StatusCorruptError,
+    StatusFile,
+    StatusUnreadableError,
+    TrackState,
+    read_status,
+)
+from agent_context.runtime.wake import WakeToken, _is_live, read_token
+from agent_context.runtime.worklog import LOG_NAME
+from agent_context.store import schema
+
+if TYPE_CHECKING:
+    from agent_context.config.models import AppConfig
+
+StatusFileState = Literal["ok", "absent", "corrupt", "unreadable"]
+WakeState = Literal["none", "worker", "cooldown", "worker_expired", "cooldown_expired", "unusable"]
+LogCategory = Literal["spawn", "cooldown", "repair"]
+Baseline = Literal["present", "none", "unavailable"]
+
+# observe() lets an OSError from the pending census escape; a doctor that cannot read the state
+# directory has nothing better to say than this, and it is not a row of the spec 6.7 table.
+STATE_UNREADABLE = "state_unreadable"
+
+# Only the tail of the capped log is read, so a log at its cap costs a bounded read.
+LOG_TAIL_BYTES = 256 * 1024
+LOG_EVENT_LIMIT = 10
+_LOG_LINE_LIMIT = 300
+
+COOLDOWN_ADVICE = (
+    "No worker is handling the pending work right now: the wake cooldown is holding launchers back "
+    "because the state directory could not record the last run. Check the permissions, the filesystem "
+    "and the I/O health of {state_dir}, then retry after the cooldown expires."
+)
+
+
+@dataclass(frozen=True)
+class StatusReport:
+    file: StatusFileState
+    state: str | None
+    operation: str | None
+    run_id: str | None
+    heartbeat_age_seconds: float | None
+
+
+@dataclass(frozen=True)
+class TrackReport:
+    last_result: str | None
+    consecutive_failures: int
+    next_retry_after: datetime | None
+    reason: str | None
+    message: str | None
+    failed_sources: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PendingReport:
+    full_sync_work: int
+    incremental_work: int
+    corrupt: int
+    processing: int
+    requests: int
+    oldest_created_at: datetime | None
+
+
+@dataclass(frozen=True)
+class WakeReport:
+    state: WakeState
+    created_at: datetime | None
+    owner_pid: int | None
+    age_seconds: float | None
+    stale_seconds: int
+    remaining_seconds: float | None
+
+
+@dataclass(frozen=True)
+class LogEvent:
+    category: LogCategory
+    line: str
+
+
+@dataclass(frozen=True)
+class RootEnumeration:
+    source_root_id: str
+    kind: str | None
+    last_enum_status: str | None
+    last_enum_at: datetime | None
+    age_seconds: float | None
+
+
+@dataclass(frozen=True)
+class RepoEntry:
+    repo_identity: str
+    common_dir: str
+    scan_root_id: str
+    main_checkout_relative: str | None
+    status: str
+    previous_scan_root_id: str | None = None
+    previous_main_checkout_relative: str | None = None
+
+
+@dataclass(frozen=True)
+class DiscoveryReport:
+    baseline: Baseline
+    complete: bool | None
+    observed_repos: int
+    new: tuple[RepoEntry, ...]
+    vanished: tuple[RepoEntry, ...]
+    ownership_changed: tuple[RepoEntry, ...]
+    ambiguous: tuple[RepoEntry, ...]
+    scan_root_errors: tuple[tuple[str, str], ...]
+    identity_error: str | None
+    error: str | None
+
+
+@dataclass(frozen=True)
+class DoctorReport:
+    generated_at: datetime
+    state: str
+    reason: str | None
+    status_generation: int | None
+    state_dir: str
+    db_path: str
+    db_state: DbState
+    index_error: str | None
+    status: StatusReport
+    full_sync: TrackReport | None
+    incremental: TrackReport | None
+    pending: PendingReport | None
+    pending_error: str | None
+    wake: WakeReport
+    log_events: tuple[LogEvent, ...]
+    source_roots: tuple[RootEnumeration, ...]
+    discovery: DiscoveryReport
+    suggestions: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _Index:
+    roots: tuple[RootEnumeration, ...]
+    manifest: dict[str, RepoEntry]
+    has_baseline: bool
+
+
+def exit_code(report: DoctorReport) -> int:
+    """C14. A configuration error (2) is raised before a report exists."""
+    if report.discovery.identity_error is not None:
+        return 3
+    return 1 if report.state in ("failed", "unavailable") else 0
+
+
+def collect(config: AppConfig, *, clock: Clock) -> DoctorReport:
+    layout = StateLayout.for_config(config)
+    now = clock.now()
+    db_path = config.local.db_path
+
+    try:
+        observation = observe(config, layout, clock=clock)
+    except OSError as exc:
+        observation = Observation("failed", STATE_UNREADABLE, None)
+        unreadable_detail: str | None = str(exc)
+    else:
+        unreadable_detail = None
+
+    status_state, status = _read_status(layout)
+    db_state = classify_db(db_path)
+    index, index_error = _read_index(db_path, now) if db_state == "ok" else (None, None)
+    pending, pending_error = _read_pending(layout)
+    wake = _wake_report(layout, config.local.wake.stale_seconds, now)
+    discovery, planned_ids = _discover(config, index, now)
+    roots = _source_roots(index, planned_ids, now)
+
+    report = DoctorReport(
+        generated_at=now,
+        state=observation.state,
+        reason=observation.reason,
+        status_generation=observation.status_generation,
+        state_dir=str(layout.root),
+        db_path=str(db_path),
+        db_state=db_state,
+        index_error=index_error,
+        status=_status_report(status_state, status, now),
+        full_sync=_track_report(status.full_sync) if status is not None else None,
+        incremental=_track_report(status.incremental) if status is not None else None,
+        pending=pending,
+        pending_error=pending_error or unreadable_detail,
+        wake=wake,
+        log_events=_log_events(layout),
+        source_roots=roots,
+        discovery=discovery,
+        suggestions=(),
+    )
+    return replace(report, suggestions=tuple(_suggestions(report)))
+
+
+# --- status.json, pending work, wake token --------------------------------------------------------
+
+def _read_status(layout: StateLayout) -> tuple[StatusFileState, StatusFile | None]:
+    """An absent status.json is the initial state, which is what a writer would start from."""
+    try:
+        status = read_status(layout)
+    except StatusUnreadableError:
+        return "unreadable", None
+    except StatusCorruptError:
+        return "corrupt", None
+    if status is None:
+        return "absent", StatusFile.initial()
+    return "ok", status
+
+
+def _status_report(state: StatusFileState, status: StatusFile | None, now: datetime) -> StatusReport:
+    if state != "ok" or status is None:
+        return StatusReport(state, None, None, None, None)
+    heartbeat_age = (now - status.heartbeat_at).total_seconds() if status.heartbeat_at is not None else None
+    return StatusReport("ok", status.state, status.operation, status.run_id, _rounded(heartbeat_age))
+
+
+def _track_report(track: TrackState) -> TrackReport:
+    return TrackReport(
+        track.last_result, track.consecutive_failures, track.next_retry_after, track.last_reason_code,
+        track.last_message, track.failed_sources,
+    )
+
+
+def _read_pending(layout: StateLayout) -> tuple[PendingReport | None, str | None]:
+    try:
+        summary: PendingSummary = pending_summary(layout)
+    except OSError as exc:
+        return None, str(exc)
+    return PendingReport(
+        summary.full_sync_work, summary.incremental_work, summary.corrupt, summary.processing, summary.requests,
+        summary.oldest_created_at,
+    ), None
+
+
+def _wake_report(layout: StateLayout, stale_seconds: int, now: datetime) -> WakeReport:
+    """The token as an unlocked reader sees it. A live worker token means a worker is
+    responsible; a live cooldown token means nobody is."""
+    try:
+        os.stat(layout.wake_token)
+    except (FileNotFoundError, NotADirectoryError):
+        return WakeReport("none", None, None, None, stale_seconds, None)
+    except OSError:
+        return WakeReport("unusable", None, None, None, stale_seconds, None)
+    token: WakeToken | None = read_token(layout)
+    if token is None:
+        return WakeReport("unusable", None, None, None, stale_seconds, None)
+    age = (now - token.created_at).total_seconds()
+    if _is_live(token, now, stale_seconds):
+        state: WakeState = "cooldown" if token.cooldown else "worker"
+        remaining: float | None = max(0.0, stale_seconds - abs(age))
+    else:
+        state = "cooldown_expired" if token.cooldown else "worker_expired"
+        remaining = 0.0
+    return WakeReport(state, token.created_at, token.owner_pid, _rounded(age), stale_seconds, _rounded(remaining))
+
+
+# --- worker.log -----------------------------------------------------------------------------------
+
+def _log_category(line: str) -> LogCategory | None:
+    if "status.json is corrupt" in line or "status.json was rebuilt" in line or "repaired status" in line:
+        return "repair"
+    if "cooldown" in line:
+        return "cooldown"
+    if "worker start took" in line or "spawning the worker" in line:
+        return "spawn"
+    return None
+
+
+def _log_events(layout: StateLayout) -> tuple[LogEvent, ...]:
+    """The newest spawn-timeout, cooldown and repair lines of the capped worker log. A bounded
+    read of its tail; a log that is missing, unreadable or not text is simply no lines."""
+    path = layout.logs_dir / LOG_NAME
+    try:
+        with open(path, "rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            start = max(0, size - LOG_TAIL_BYTES)
+            handle.seek(start)
+            raw = handle.read(LOG_TAIL_BYTES)
+    except OSError:
+        return ()
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    if start > 0:
+        lines = lines[1:]
+    events = [
+        LogEvent(category, line[:_LOG_LINE_LIMIT]) for line in lines if (category := _log_category(line)) is not None
+    ]
+    return tuple(events[-LOG_EVENT_LIMIT:])
+
+
+# --- the index: manifest and per-root enumeration times -------------------------------------------
+
+def _read_index(db_path: Path, now: datetime) -> tuple[_Index | None, str | None]:
+    try:
+        conn = schema.open_reader(db_path)
+    except (schema.SchemaMismatchError, schema.JournalModeError, sqlite3.Error, OSError) as exc:
+        return None, str(exc)
+    try:
+        meta = schema.read_meta(conn)
+        root_rows = conn.execute(
+            "SELECT source_root_id, kind, last_enum_status, last_enum_at FROM source_roots ORDER BY source_root_id"
+        ).fetchall()
+        repo_rows = conn.execute(
+            "SELECT repo_identity, common_dir, scan_root_id, main_checkout_relative, status FROM repos "
+            "ORDER BY repo_identity"
+        ).fetchall()
+    except (sqlite3.Error, TypeError, KeyError) as exc:
+        return None, str(exc)
+    finally:
+        conn.close()
+    manifest = {row[0]: RepoEntry(row[0], row[1], row[2], row[3], row[4]) for row in repo_rows}
+    # A clean full sync (rebuild included) writes the whole manifest, so an empty manifest after
+    # one is a real "no repos" baseline; before the first one it is "nothing recorded yet".
+    has_baseline = bool(manifest) or meta["last_clean_generation"] is not None
+    roots = tuple(
+        RootEnumeration(row[0], row[1], row[2], _parse_time(row[3]), _age(row[3], now)) for row in root_rows
+    )
+    return _Index(roots, manifest, has_baseline), None
+
+
+def _parse_time(value: object) -> datetime | None:
+    try:
+        return parse_utc(value)
+    except ValueError:
+        return None
+
+
+def _age(value: object, now: datetime) -> float | None:
+    parsed = _parse_time(value)
+    return None if parsed is None else _rounded((now - parsed).total_seconds())
+
+
+def _source_roots(
+    index: _Index | None, planned: dict[str, str], now: datetime,
+) -> tuple[RootEnumeration, ...]:
+    """Every source root the index knows, plus every one the current configuration would
+    enumerate that the index has never seen (spec 6.10)."""
+    known = {root.source_root_id: root for root in index.roots} if index is not None else {}
+    missing = [
+        RootEnumeration(source_root_id, kind, None, None, None)
+        for source_root_id, kind in sorted(planned.items()) if source_root_id not in known
+    ]
+    return tuple(sorted([*known.values(), *missing], key=lambda root: root.source_root_id))
+
+
+# --- discovery (spec 3.3) -------------------------------------------------------------------------
+
+def _entry(repo: RepoRecord) -> RepoEntry:
+    return RepoEntry(repo.repo_identity, str(repo.common_dir), repo.scan_root_id, repo.main_checkout_relative, repo.status)
+
+
+def _discover(config: AppConfig, index: _Index | None, now: datetime) -> tuple[DiscoveryReport, dict[str, str]]:
+    """What reconcile would see right now, compared with the manifest the index recorded.
+    Returns the report and {source_root_id: kind} of the planned sources."""
+    baseline: Baseline = "unavailable" if index is None else ("present" if index.has_baseline else "none")
+    try:
+        run: PlannedRun = plan_run(config)
+    except (DuplicateSourceRootIdError, RepoIdentityCollisionError) as exc:
+        return _discovery_failure(baseline, identity_error=str(exc)), {}
+    except OSError as exc:
+        return _discovery_failure(baseline, error=str(exc)), {}
+
+    complete = run.discovery_complete
+    current = {repo.repo_identity: _entry(repo) for repo in run.repos}
+    manifest = index.manifest if index is not None else {}
+    new: list[RepoEntry] = []
+    changed: list[RepoEntry] = []
+    vanished: list[RepoEntry] = []
+    if baseline == "present":
+        for identity, entry in sorted(current.items()):
+            previous = manifest.get(identity)
+            if previous is None:
+                new.append(entry)
+            elif previous.status == "ok" and entry.status == "ok" and (
+                previous.scan_root_id, previous.main_checkout_relative,
+            ) != (entry.scan_root_id, entry.main_checkout_relative):
+                changed.append(
+                    RepoEntry(
+                        entry.repo_identity, entry.common_dir, entry.scan_root_id, entry.main_checkout_relative,
+                        entry.status, previous.scan_root_id, previous.main_checkout_relative,
+                    )
+                )
+        # A repo that is merely not seen is only gone when every scan root could be read.
+        if complete:
+            vanished = [entry for identity, entry in sorted(manifest.items()) if identity not in current]
+    ambiguous = [entry for _, entry in sorted(current.items()) if entry.status == "ambiguous"]
+    report = DiscoveryReport(
+        baseline=baseline, complete=complete, observed_repos=len(current), new=tuple(new), vanished=tuple(vanished),
+        ownership_changed=tuple(changed), ambiguous=tuple(ambiguous),
+        scan_root_errors=tuple(sorted(run.scan_root_errors.items())), identity_error=None, error=None,
+    )
+    return report, {plan.source_root_id: plan.kind for plan in run.sources}
+
+
+def _discovery_failure(baseline: Baseline, *, identity_error: str | None = None, error: str | None = None) -> DiscoveryReport:
+    return DiscoveryReport(baseline, None, 0, (), (), (), (), (), identity_error, error)
+
+
+# --- suggestions ----------------------------------------------------------------------------------
+
+def _suggestions(report: DoctorReport) -> list[str]:
+    state, reason = report.state, report.reason
+    out: list[str] = []
+    if state == "unavailable":
+        if reason == "no_index":
+            out.append("There is no index yet: build it with `agent-context rebuild`.")
+        elif reason == "schema_newer":
+            out.append(
+                f"{report.db_path} was written by a newer agent-context and is never downgraded: use the newer "
+                "version, or once you have confirmed the file can go, remove it by hand and run "
+                "`agent-context rebuild`."
+            )
+        elif report.db_state == "older":
+            out.append("The index was written by an older schema: `agent-context rebuild` recreates it.")
+        else:
+            out.append(
+                f"Cannot confirm that {report.db_path} is an index created by this tool (its schema version "
+                "cannot be read, or it is not in WAL journal mode). Nothing is deleted automatically: once you "
+                "have confirmed the file can go, remove it by hand and run `agent-context rebuild`."
+            )
+    elif state == "failed":
+        if reason in ("full_sync_failed", "incremental_failed"):
+            out.append(
+                "Check the reason and the failed sources above, then run `agent-context reconcile "
+                "--ignore-backoff` to retry now; otherwise the retry waits for next_retry_after and the next hook."
+            )
+        elif reason == "stale_worker":
+            out.append(
+                f"A writer stopped without finishing (no heartbeat for over {HEARTBEAT_STALE_SECONDS}s). The next "
+                "writer recovers its leftover work and rewrites status.json; run `agent-context reconcile` to "
+                "recover now."
+            )
+        elif reason == "status_corrupt" and report.status.file == "unreadable":
+            out.append(
+                f"status.json cannot be read (I/O error or permission), so no writer will overwrite it. Check the "
+                f"permissions and the filesystem of {report.state_dir}."
+            )
+        elif reason == "status_corrupt":
+            out.append(
+                "status.json cannot be parsed. A writer repairs it: the next hook wakes a repair worker "
+                "automatically, and `agent-context reconcile` repairs it now. The backoff information it held "
+                "cannot be recovered."
+            )
+        elif reason == STATE_UNREADABLE:
+            out.append(
+                f"The state directory cannot be read ({report.pending_error}). Check the permissions and the "
+                f"filesystem of {report.state_dir}."
+            )
+    elif state == "requested":
+        if reason == "never_reconciled":
+            out.append("No reconcile has completed yet: run `agent-context reconcile`.")
+        else:
+            out.append(
+                "Pending work is waiting. The next hook wakes a worker for it; run `agent-context reconcile` "
+                "to process it now."
+            )
+    elif state == "running":
+        out.append(
+            f"A writer is running; no action is needed. If its heartbeat stops for more than "
+            f"{HEARTBEAT_STALE_SECONDS}s doctor reports stale_worker."
+        )
+    if report.wake.state == "cooldown":
+        out.append(COOLDOWN_ADVICE.format(state_dir=report.state_dir))
+    discovery = report.discovery
+    if discovery.new or discovery.vanished or discovery.ownership_changed:
+        out.append("Discovery found changes: `agent-context reconcile` applies them.")
+    if discovery.ambiguous:
+        out.append(
+            "Ambiguous repos have no unique main checkout (only worktrees were seen, or several main "
+            "checkouts): reconcile keeps reporting them as failed sources until that is resolved."
+        )
+    return out
+
+
+# --- rendering ------------------------------------------------------------------------------------
+
+def _rounded(value: float | None) -> float | None:
+    return None if value is None else round(value, 3)
+
+
+def _json_default(value: object) -> str:
+    if isinstance(value, datetime):
+        return format_utc(value)
+    raise TypeError(f"cannot serialize {type(value).__name__}")
+
+
+def to_dict(report: DoctorReport) -> dict[str, object]:
+    """The report's fields as plain data, plus the exit code; datetimes are left for render_json."""
+    return {**asdict(report), "exit_code": exit_code(report)}
+
+
+def render_json(report: DoctorReport) -> str:
+    return json.dumps(to_dict(report), sort_keys=True, ensure_ascii=False, indent=2, default=_json_default)
+
+
+def _span(seconds: float | None) -> str:
+    if seconds is None:
+        return "unknown"
+    if seconds < 0:
+        return f"{-seconds:.0f}s in the future"
+    if seconds < 120:
+        return f"{seconds:.0f}s"
+    if seconds < 7200:
+        return f"{seconds / 60:.0f}min"
+    if seconds < 172800:
+        return f"{seconds / 3600:.1f}h"
+    return f"{seconds / 86400:.1f}d"
+
+
+def _track_lines(name: str, track: TrackReport | None, status_file: StatusFileState) -> list[str]:
+    if track is None:
+        return [f"{name}: unknown (status.json is {status_file})"]
+    line = f"{name}: last_result={track.last_result or 'none'} consecutive_failures={track.consecutive_failures}"
+    if track.next_retry_after is not None:
+        line += f" next_retry_after={format_utc(track.next_retry_after)}"
+    lines = [line]
+    if track.reason is not None or track.message is not None:
+        lines.append(f"  reason: {track.reason or '-'}" + (f" ({track.message})" if track.message else ""))
+    if track.failed_sources:
+        lines.append(f"  failed_sources: {', '.join(track.failed_sources)}")
+    return lines
+
+
+def _wake_lines(wake: WakeReport) -> list[str]:
+    if wake.state == "none":
+        return ["wake token: none (no worker is on its way)"]
+    if wake.state == "unusable":
+        return ["wake token: present but unusable (unreadable, incomplete or no UTC offset); the next launcher replaces it"]
+    age, remaining = _span(wake.age_seconds), _span(wake.remaining_seconds)
+    detail = f"pid={wake.owner_pid} age={age}"
+    if wake.state == "worker":
+        return [f"wake token: worker token, a worker is responsible for the pending work ({detail}, remaining {remaining} of {wake.stale_seconds}s)"]
+    if wake.state == "cooldown":
+        return [
+            f"wake cooldown: NO worker is handling the work ({detail}, remaining {remaining} of {wake.stale_seconds}s)",
+            "  the cooldown holds launchers back after a run whose outcome could not be recorded",
+        ]
+    kind = "cooldown" if wake.state == "cooldown_expired" else "worker token"
+    return [f"wake token: expired {kind} ({detail}); the next trigger replaces it and starts a worker"]
+
+
+def _entry_text(entry: RepoEntry) -> str:
+    where = f"{entry.scan_root_id}:{entry.main_checkout_relative}" if entry.main_checkout_relative else entry.scan_root_id
+    text = f"{entry.repo_identity} ({entry.common_dir}; {where})"
+    if entry.previous_scan_root_id is not None or entry.previous_main_checkout_relative is not None:
+        before = f"{entry.previous_scan_root_id}:{entry.previous_main_checkout_relative}"
+        text += f" was {before}"
+    return text
+
+
+def _discovery_lines(discovery: DiscoveryReport) -> list[str]:
+    if discovery.identity_error is not None:
+        return [f"discovery: identity invariant violated: {discovery.identity_error}"]
+    if discovery.error is not None:
+        return [f"discovery: failed: {discovery.error}"]
+    lines = [f"discovery: {discovery.observed_repos} repos observed ({'complete' if discovery.complete else 'INCOMPLETE'})"]
+    if discovery.baseline == "none":
+        lines.append("  no baseline yet: the index has no repo manifest, so nothing is reported as new")
+    elif discovery.baseline == "unavailable":
+        lines.append("  no baseline available: the index cannot be read, so changes cannot be compared")
+    for label, entries in (
+        ("new", discovery.new), ("vanished", discovery.vanished), ("ownership changed", discovery.ownership_changed),
+        ("ambiguous", discovery.ambiguous),
+    ):
+        lines.extend(f"  {label}: {_entry_text(entry)}" for entry in entries)
+    if not discovery.complete:
+        lines.append("  vanished repos cannot be determined while a scan root is unreadable")
+    lines.extend(f"  scan root {scan_root_id} unreadable: {message}" for scan_root_id, message in discovery.scan_root_errors)
+    return lines
+
+
+def render_text(report: DoctorReport) -> str:
+    lines = [f"state: {report.state}" + (f" ({report.reason})" if report.reason else "")]
+    lines.append(f"exit code: {exit_code(report)}")
+    lines.append(f"status_generation: {report.status_generation if report.status_generation is not None else '-'}")
+    lines.append(f"state_dir: {report.state_dir}")
+    lines.append(f"index: {report.db_path} ({report.db_state})" + (f" error: {report.index_error}" if report.index_error else ""))
+    status = report.status
+    status_line = f"status.json: {status.file}"
+    if status.state is not None:
+        status_line += f" state={status.state}"
+        if status.state == "running":
+            status_line += f" operation={status.operation} heartbeat {_span(status.heartbeat_age_seconds)} ago"
+    lines.append(status_line)
+    lines.extend(_track_lines("full_sync", report.full_sync, status.file))
+    lines.extend(_track_lines("incremental", report.incremental, status.file))
+    pending = report.pending
+    if pending is None:
+        lines.append(f"pending: unreadable ({report.pending_error})")
+    else:
+        lines.append(
+            f"pending: full_sync_work={pending.full_sync_work} incremental_work={pending.incremental_work} "
+            f"requests={pending.requests} processing={pending.processing} corrupt={pending.corrupt}"
+        )
+    lines.extend(_wake_lines(report.wake))
+    if report.log_events:
+        lines.append("recent worker log events:")
+        lines.extend(f"  [{event.category}] {event.line}" for event in report.log_events)
+    if report.source_roots:
+        lines.append("source roots (time since last enumeration):")
+        for root in report.source_roots:
+            when = "never enumerated" if root.last_enum_at is None else f"{_span(root.age_seconds)} ago"
+            lines.append(f"  {root.source_root_id}: {when} ({root.last_enum_status or '-'})")
+    lines.extend(_discovery_lines(report.discovery))
+    if report.suggestions:
+        lines.append("suggestions:")
+        lines.extend(f"  - {suggestion}" for suggestion in report.suggestions)
+    else:
+        lines.append("suggestions: none")
+    return "\n".join(lines)
+```
+
+- [ ] **Step 7：執行並確認通過**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest tests/runtime/test_doctor_states.py tests/runtime/test_doctor_wake_and_log.py tests/runtime/test_doctor_discovery.py tests/runtime/test_doctor_readonly.py -q -W error
+PYTHONPATH=src .venv/bin/pytest tests -q -W error
+```
+
+預期：第一行 `103 passed`；全套 `1735 passed`（Task 11 結束時 1632 個，本階段新增 98 個）。
+
+- [ ] **Step 8：寫 CLI 的測試**
+
+建立 `tests/runtime/test_doctor_cli.py`：
+
+```python
+"""`agent-context doctor [--json]` (spec 6.1, C14): one report on stdout, the observed state in both
+formats, and the exit codes 0 / 1 / 2 / 3."""
+import json
+import subprocess
+import sys
+
+import pytest
+
+from agent_context.cli import build_parser, main
+from agent_context.ownership.identity import RepoIdentityCollisionError
+from agent_context.runtime import doctor, worker
+from agent_context.store import sync
+
+
+@pytest.fixture(autouse=True)
+def no_worker(monkeypatch):
+    """doctor never starts anything; if it ever tried, the test would see it here."""
+    calls: list[str] = []
+    monkeypatch.setattr(worker, "spawn_detached", lambda config_args, layout: calls.append)
+    return calls
+
+
+def _doctor(project, capsys, *extra):
+    code = main(["doctor", "--config-dir", str(project.config_dir), "--local-config", str(project.local_config), *extra])
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def _build(project):
+    project.write_doc("a.md")
+    assert sync.rebuild(project.load()).outcome == "succeeded"
+    project.layout.ensure_dirs()
+
+
+def test_json_is_one_object_that_states_the_observed_state(project, capsys):
+    _build(project)
+
+    code, out, err = _doctor(project, capsys, "--json")
+
+    assert code == 0 and err == ""
+    report = json.loads(out)
+    assert out.count("\n") > 1 and out.endswith("}\n"), "indented JSON, one object, one trailing newline"
+    assert (report["state"], report["reason"], report["exit_code"]) == ("clean", None, 0)
+    assert report["state_dir"] == str(project.state_dir)
+
+
+def test_text_is_the_default_and_starts_with_the_observed_state(project, capsys):
+    _build(project)
+
+    code, out, err = _doctor(project, capsys)
+
+    assert code == 0 and err == ""
+    assert out.splitlines()[0] == "state: clean"
+    assert out.splitlines()[1] == "exit code: 0"
+    assert "suggestions: none" in out
+
+
+def test_a_missing_index_exits_1_in_both_formats_and_names_the_command_to_run(project, capsys):
+    code_json, out_json, _ = _doctor(project, capsys, "--json")
+    code_text, out_text, _ = _doctor(project, capsys)
+
+    assert code_json == code_text == 1
+    assert json.loads(out_json)["state"] == "unavailable" and json.loads(out_json)["reason"] == "no_index"
+    assert out_text.splitlines()[0] == "state: unavailable (no_index)"
+    assert "`agent-context rebuild`" in out_text
+    assert not project.state_dir.exists()
+
+
+def test_a_corrupt_status_exits_1(project, capsys):
+    _build(project)
+    project.layout.status.write_text("{broken", encoding="utf-8")
+
+    code, out, _ = _doctor(project, capsys, "--json")
+
+    assert code == 1
+    assert (json.loads(out)["state"], json.loads(out)["reason"]) == ("failed", "status_corrupt")
+    assert project.layout.status.read_text(encoding="utf-8") == "{broken", "doctor repairs nothing"
+
+
+def test_a_configuration_error_exits_2_with_one_line_on_stderr_and_nothing_on_stdout(project, capsys):
+    project.local_config.unlink()
+
+    code, out, err = _doctor(project, capsys, "--json")
+
+    assert code == 2 and out == ""
+    assert err.startswith("agent-context: ") and err.count("\n") == 1
+
+
+def test_an_identity_invariant_violation_exits_3_but_still_prints_the_report(project, capsys, monkeypatch):
+    _build(project)
+
+    def collision(config):
+        raise RepoIdentityCollisionError("repo-local:abc", [project.root / "x", project.root / "y"])
+
+    monkeypatch.setattr(doctor, "plan_run", collision)
+
+    code_json, out_json, err = _doctor(project, capsys, "--json")
+    code_text, out_text, _ = _doctor(project, capsys)
+
+    assert code_json == code_text == 3 and err == ""
+    report = json.loads(out_json)
+    assert report["state"] == "clean" and report["exit_code"] == 3
+    assert "repo-local:abc" in report["discovery"]["identity_error"]
+    assert out_text.splitlines()[0] == "state: clean" and out_text.splitlines()[1] == "exit code: 3"
+
+
+def test_doctor_is_a_subcommand_with_only_the_config_options_and_json():
+    args = build_parser().parse_args(["doctor"])
+    assert args.command == "doctor" and args.json is False
+    assert build_parser().parse_args(["doctor", "--json"]).json is True
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["doctor", "--wait", "1"])
+
+
+def test_doctor_starts_no_worker_and_leaves_the_state_alone(project, capsys, no_worker, dir_snapshot):
+    _build(project)
+    before = {name: value for name, value in dir_snapshot(project.state_dir).items() if not name.startswith("index.db-")}
+
+    _doctor(project, capsys, "--json")
+
+    after = {name: value for name, value in dir_snapshot(project.state_dir).items() if not name.startswith("index.db-")}
+    assert after == before and no_worker == []
+
+
+def test_importing_the_cli_does_not_load_doctor_or_the_sync_core(child_env):
+    probe = (
+        "import sys, agent_context.cli\n"
+        "print(sorted(m for m in sys.modules if m in ('agent_context.runtime.doctor', 'agent_context.pipeline')))\n"
+    )
+
+    completed = subprocess.run([sys.executable, "-c", probe], env=child_env, capture_output=True, text=True, check=False)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "[]"
+```
+
+- [ ] **Step 9：執行並確認失敗**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest tests/runtime/test_doctor_cli.py -q -W error --tb=no
+```
+
+實際輸出（節錄）。`agent-context doctor` 還不存在，argparse 以 `SystemExit` 結束；`doctor` 本身已存在，所以最後一個測試（`import cli` 不載入 `doctor`）本來就通過，它固定的是下一步不能破壞的性質：
+
+```text
+=========================== short test summary info ============================
+FAILED tests/runtime/test_doctor_cli.py::test_json_is_one_object_that_states_the_observed_state
+FAILED tests/runtime/test_doctor_cli.py::test_text_is_the_default_and_starts_with_the_observed_state
+FAILED tests/runtime/test_doctor_cli.py::test_a_missing_index_exits_1_in_both_formats_and_names_the_command_to_run
+FAILED tests/runtime/test_doctor_cli.py::test_a_corrupt_status_exits_1
+FAILED tests/runtime/test_doctor_cli.py::test_a_configuration_error_exits_2_with_one_line_on_stderr_and_nothing_on_stdout
+FAILED tests/runtime/test_doctor_cli.py::test_an_identity_invariant_violation_exits_3_but_still_prints_the_report
+FAILED tests/runtime/test_doctor_cli.py::test_doctor_is_a_subcommand_with_only_the_config_options_and_json
+FAILED tests/runtime/test_doctor_cli.py::test_doctor_starts_no_worker_and_leaves_the_state_alone
+8 failed, 1 passed
+```
+
+- [ ] **Step 10：接上 CLI**
+
+`src/agent_context/cli.py`：
+
+```diff
+diff --git a/src/agent_context/cli.py b/src/agent_context/cli.py
+--- a/src/agent_context/cli.py
++++ b/src/agent_context/cli.py
+@@ -62,6 +62,11 @@ def build_parser() -> argparse.ArgumentParser:
+         "(manual use only -- hooks pass their payload cwd).",
+     )
+ 
++    doctor_parser = subparsers.add_parser("doctor", help="Read-only health check (spec 6.1)")
++    doctor_parser.add_argument("--config-dir", type=Path, default=_default_config_dir())
++    doctor_parser.add_argument("--local-config", type=Path, default=_default_local_config_path())
++    doctor_parser.add_argument("--json", action="store_true", help="Print the report as JSON instead of text")
++
+     return parser
+ 
+ 
+@@ -118,6 +123,17 @@ def _run_inventory_command(args: argparse.Namespace) -> int:
+     return 1 if has_enumeration_error or report.slug_index_errors else 0
+ 
+ 
++def _run_doctor_command(args: argparse.Namespace) -> int:
++    from agent_context.config.loader import load_config
++    from agent_context.runtime import doctor
++    from agent_context.runtime.statefiles import SYSTEM_CLOCK
++
++    config = load_config(args.config_dir, args.local_config)
++    report = doctor.collect(config, clock=SYSTEM_CLOCK)
++    print(doctor.render_json(report) if args.json else doctor.render_text(report))
++    return doctor.exit_code(report)
++
++
+ def _exit_code(outcome: str, reason_code: str | None) -> int:
+     if reason_code == "identity_collision":
+         return 3
+@@ -203,10 +219,12 @@ def main(argv: Sequence[str] | None = None) -> int:
+     parser = build_parser()
+     args = parser.parse_args(arguments)
+ 
+-    if args.command in ("inventory", "rebuild", "reconcile", "index"):
++    if args.command in ("inventory", "rebuild", "reconcile", "index", "doctor"):
+         try:
+             if args.command == "inventory":
+                 return _run_inventory_command(args)
++            if args.command == "doctor":
++                return _run_doctor_command(args)
+             return _run_sync_command(args)
+         except ConfigError as exc:
+             # M1: every config problem (missing file, bad YAML, unknown key, ...) is a
+```
+
+- [ ] **Step 11：執行並確認通過**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest tests/runtime/test_doctor_cli.py -q -W error
+PYTHONPATH=src .venv/bin/pytest tests -q -W error
+```
+
+預期：第一行 `9 passed`；全套 `1744 passed`。
+
+- [ ] **Step 12：全套測試與重複執行**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest -q -W error
+PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
+```
+
+預期：兩個環境都是 `1744 passed`。
+
+`doctor` 的測試在每個環境各重複 3 次：
+
+```bash
+for i in 1 2 3; do
+  PYTHONPATH=src .venv/bin/pytest tests/runtime/test_doctor_states.py tests/runtime/test_doctor_wake_and_log.py tests/runtime/test_doctor_discovery.py tests/runtime/test_doctor_readonly.py tests/runtime/test_doctor_cli.py -q -W error
+  PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest tests/runtime/test_doctor_states.py tests/runtime/test_doctor_wake_and_log.py tests/runtime/test_doctor_discovery.py tests/runtime/test_doctor_readonly.py tests/runtime/test_doctor_cli.py -q -W error
+done
+```
+
+預期：六次執行每次都是 `112 passed`。
+
+另外確認變更範圍：
+
+```bash
+git status --short
+git diff --stat -- src
+```
+
+預期：`src` 的變更只有新檔 `runtime/doctor.py` 與 `cli.py`；測試是上述 5 個新檔；沒有改動任何既有測試。
+
+- [ ] **Step 13：更新 spec v3.7**
+
+行為寫法，不寫實作名稱：6.1 的 `doctor` 列補上內容，並新增一段說明 `doctor` 是 reader、異常狀態寫進報告而不是拋出錯誤、wake token 與 cooldown 的顯示、`status.json` 損壞與讀不到的區別、`state_unreadable`、discovery 比對的規則；6.10 改成各 source root 距離上次列舉的時間；修訂紀錄補一行。
+
+```diff
+diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md b/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md
+--- a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md
++++ b/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md
+@@ -543,7 +543,7 @@ Golden test 使用正規化後的 logical identity。同一台機器上的等價
+ | `reconcile [--source <id>...] [--ignore-backoff] [--wait N]` | 是 | 列舉來源並補齊差異；`--ignore-backoff` 只能手動使用 |
+ | `rebuild [--ignore-backoff] [--wait N]` | 是 | 全量重建（5.5） |
+ | `inventory` | 否 | metadata 盤點（2.8） |
+-| `doctor` | 否 | 唯讀健康檢查：observed state 與原因、兩條 track 的狀態、下次重試時間、pending work 摘要（含損壞的 pending 檔案）、建議指令、discovery 變化；輸出明列 observed state，exit code 見下方 |
++| `doctor` | 否 | 唯讀健康檢查：observed state 與原因、兩條 track 的狀態、下次重試時間、pending work 摘要（含損壞的 pending 檔案）、建議指令、discovery 變化；另顯示 `status_generation`、wake token 與冷卻 token、worker log 的近期紀錄，以及各 source root 的列舉時間；輸出明列 observed state，exit code 見下方 |
+ | `search` | 否 | 與 MCP 相同的查詢 |
+ | `get` | 否 | 與 MCP 相同的取得正文 |
+ 
+@@ -555,6 +555,13 @@ DB 為 fatal（6.3）時，手動 `reconcile`／`rebuild` 不執行，以 `outco
+ 
+ `doctor` 的 exit code：observed state（6.7）為 `clean`、`running`、`requested` 時為 0；`failed`、`unavailable` 時為 1；設定檔錯誤為 2；identity invariant 違反為 3。JSON 與文字輸出都明列 observed state；需要「只接受 clean」的腳本應讀輸出中的 state 欄位，不能只看 exit code。
+ 
++`doctor` 是 reader（6.7）：不取得 writer lock 與 wake guard lock，不建立也不修改任何狀態檔，不寫 log，也不建立不存在的 `state_dir`；DB 只以 6.7 規定的方式探測。其他程序持有任一 lock 時 `doctor` 照常完成。狀態檔或 DB 有問題（`status.json` 損壞或讀不到、wake token 損壞、request 損壞、DB 不存在、外來或較新的 DB）時，一律寫進報告，指令不會因此中斷。報告包含：
++
++- wake token：標明年齡與剩餘時間。未過期的一般 token 表示有 worker 負責處理；未過期的冷卻 token（6.4）表示沒有 worker 在處理，剩餘時間是 `wake.stale_seconds` 減去年齡，並建議檢查 `state_dir` 的權限、檔案系統與 I/O，待冷卻期滿後再重試。已過期的 token 標為過期，下一次觸發會取代它。
++- `status.json`：無法解析與讀不到內容都觀察為 `failed`／`status_corrupt`（6.7），報告另外標明是哪一種。無法解析時，建議等待自動啟動的 repair worker，或執行 `agent-context reconcile` 立即修復；讀不到時，說明 writer 不會覆寫它，應檢查權限與檔案系統。
++- 狀態目錄本身無法列舉（例如 pending 目錄不是目錄，或沒有讀取權限）時，報告 `failed`，原因為 `state_unreadable`，exit 1；這個原因只出現在 `doctor`。
++- discovery（3.3）：`doctor` 每次執行都重新做 discovery，不快取，並與 DB 的 repo manifest 比對，列出新增、消失、歸屬改變（所屬的 scan root 或相對路徑不同）與 `ambiguous` 的 repo。DB 還沒有 manifest（尚未完成過一次完整且乾淨的同步）時回報「尚無 baseline」，不把任何 repo 報成新增；DB 不可用時回報無法比對。任何 scan root 讀不到時不判定消失（3.3），並列出讀不到的 scan root。`ambiguous` 的 repo 不依賴 baseline，一律列出。discovery 違反 identity invariant 時報告仍然輸出，exit code 為 3。
++
+ ### 6.2 `index --paths`（PostToolUse 路徑）
+ 
+ 1. 以**每種工具各自的 decoder** 從 hook payload 取得路徑，不假設所有 payload 都使用 `tool_input.file_path`。MVP matcher 為 `Write|Edit|MultiEdit|NotebookEdit`；各工具的真實 payload 存成 fixture。
+@@ -906,7 +913,7 @@ Detached process 的要求：
+ 
+ ### 6.10 已知限制
+ 
+-Codex 這側沒有 hook，Codex 來源只會在 Claude 觸發 SessionStart 或手動執行 reconcile 時更新。`doctor` 顯示各 root 距離上次 reconcile 的時間。
++Codex 這側沒有 hook，Codex 來源只會在 Claude 觸發 SessionStart 或手動執行 reconcile 時更新。`doctor` 顯示各 source root 距離上次列舉的時間（尚未列舉過的 root 標示為尚未列舉）。
+ 
+ ---
+ 
+@@ -1265,6 +1272,7 @@ eval/
+   - Plan 2b Part B 程式碼審查後的補充（codex-reviewer）：6.9 第 1 步由「建立 request」改為「確保有一筆 pending request 涵蓋這次需求」，已有涵蓋的 pending request 時不重複建立，`processing/` 內的 request 不算涵蓋，使 fatal DB 或持續部分失敗時連續的 SessionStart 不會讓 request 無限累積。
+   - Plan 2b Part B 文件同步後的補充：6.7 規定寫入 `status.json` 的每個自由文字欄位，其中的 lone surrogate code point 在序列化時一律替換為 U+FFFD，其他 Unicode 原樣保留；原本只在 `internal_error` 的訊息上處理，現在涵蓋所有自由文字欄位。
+   - Plan 2b Part C 審查後的補充（codex-reviewer）：6.7 規定無法解析的 `status.json` 由下一次取得 writer lock 的執行在做任何其他事之前修復，不論有沒有工作；兩條 track 回到初始狀態且不算失敗，重建後的 `status_generation` 以 UTC Unix epoch 微秒數作為 seed 而不是從 1 重新開始；讀不到內容不是損壞，不得重建，也不會單獨喚醒 worker；無法解析且 DB 不是 fatal 時，沒有 pending work 也會啟動一個 worker 修復。6.4、6.6、6.8 新增喚醒冷卻：detached worker 的執行因狀態目錄 I/O 失敗、status 寫入失敗或處置套用失敗而無法持久記錄結果時，留下帶 `cooldown` 標記的 token，期間內 launcher 不啟動 worker，不改變任何 track；冷卻期間沒有 worker 在處理 pending work，6.4 因此把冷卻與退避並列為 pending work 可以有期限地等待的兩種情況。
++  - Plan 2b Part C（`doctor`）的補充：6.1 明定 `doctor` 的內容（`status_generation`、wake token 與冷卻分開顯示、worker log 中最近的 spawn 逾時、冷卻與修復紀錄、各 source root 距離上次列舉的時間），以及 `doctor` 作為 reader 不取得 lock、不寫任何檔案，狀態有問題時寫進報告而不是讓指令中斷；discovery 變化的判定（新增、消失、歸屬改變、`ambiguous`；沒有 manifest 時是 baseline，scan root 讀不到時不判定消失）；狀態目錄無法列舉時的 `state_unreadable`。6.10 改為各 source root 距離上次列舉的時間。
+ 
+ - v3.6（2026-10-08）：依真實資料量測結果修正（使用者決定）。
+   - 3.7：ownership resolver 指紋的拓撲部分，從「整個 slug index」縮小為「該文件自己的 `claude_slug` 對應的 slug」。每列納入 canonical 目錄字串；pre-read slug 與 `parse()` 的 hint 共用同一個 adapter 方法，每個 adapter 都要明確實作（codex-reviewer msg 993）。v3.5 的做法在真實資料上，每次執行都要對約 20,000 個目錄執行 git（約 505 秒）；這只涉及被引用的 slug，正確性不變。
+```
+
+```bash
+spec=docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md
+grep -nE 'plan_run|observe\(|StatusFile|_is_live|asdict|coordinator|DoctorReport|collect\(' $spec
+zhtw-mcp lint $spec | tail -4
+```
+
+預期：`grep` 沒有輸出；`zhtw-mcp lint` 的 issue 數與修改前相同（88，皆為既有的用詞慣例與提示）。
+
+- [ ] **Step 14：commit**
+
+```bash
+git add src/agent_context/runtime/doctor.py src/agent_context/cli.py tests/runtime docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md
+git commit -m "Add a read-only doctor report with wake cooldown, log events and discovery changes" -m "doctor reports the observed state, both tracks, pending work, the wake token (a worker token and a cooldown are shown apart), recent spawn, cooldown and repair log lines, the time since each source root was enumerated and the discovery changes against the repo manifest. It takes no lock, writes nothing and reports odd state instead of raising."
+```
 
 ---
 
@@ -15584,6 +18044,11 @@ git commit -m "Repair a corrupt status.json and cool down wakes when state canno
 
 ## 修訂紀錄
 
+- r10（2026-10-10）：Part C 展開 Task 10 `doctor`。
+  - Task 10 由骨架展開成逐步的 TDD 計畫（兩個階段各自先紅後綠，112 個新測試）：新增 `runtime/doctor.py`（報告內容、worker token 與 cooldown 分開顯示、worker log 近期紀錄、各 source root 的列舉時間、discovery 與 repo manifest 比對、唯讀）與 CLI `doctor [--json]`。
+  - 阻擋項段落與 `status_corrupt`／`stale_worker` 的建議文字改寫為 Task 11 之後的現況；C14 補一句：identity invariant 由 `doctor` 的 discovery 發現時報告仍輸出、exit 3。
+  - spec 6.1（`doctor` 的內容、reader 保證、`state_unreadable`、discovery 比對規則）、6.10 與修訂紀錄由 Task 10 Step 13 的 patch 更新。
+  - 新的決定（待 codex-reviewer 確認）：見「Part C 展開說明（Task 10）」的偏離第 1–6 點。
 - r9（2026-10-10）：Part C 展開 Task 11（codex-reviewer msg 1138 的兩項裁決）。
   - 新增 C24：損壞 `status.json` 的修復（取得 lease 後、任何其他步驟之前；不算失敗；`status_generation` 以 UTC epoch 微秒數作為 seed；讀取失敗不重建，且本身不單獨喚醒（另有到期工作時照既有判定）；`wake_if_due` 對解析失敗的 status 在沒有 pending work 時也啟動一個 repair worker，fatal DB 不喚醒），以及 detached worker 在狀態無法被記錄時留下 wake cooldown（新的 `token_id`、`cooldown: true`、不覆蓋他人的有效 token、`LaunchOutcome` 新增 `cooldown`、不寫任何 track）。C7、C16 R1／R3 同步改寫引用 C24。
   - 新增 Task 11（排在 Task 10 之前，分兩個階段各自先紅後綠）；Task 10 的 Interfaces 補一行：`doctor` 要分開顯示 worker token 與 cooldown。
