@@ -785,6 +785,7 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關�
 - 開始時寫入 `running` status 失敗：不執行任何同步核心，outcome 為 `failed`、`reason_code: state_write_failed`，回報中標明是開始時的 status 寫入失敗，本次結束後不做 6.4 的喚醒。
 - 最後的 status 寫入失敗，或套用處置中途失敗：outcome 仍依下方的合併規則由同步核心的結果決定（不把已 commit 的 DB 變更改報成失敗），但本次結束後不做喚醒，等下一次外部觸發復原；已套用的處置不回退，其餘檔案留在 `processing/`，並寫入 log。
 - 其他狀態目錄的 I/O 失敗（建立目錄或 request、開啟 lock、讀取 `status.json`、列舉 pending、放回遺留檔案、認領）：不執行任何同步核心，outcome 為 `failed`、`reason_code: state_io_failed`，回報中不標示 status 寫入失敗（沒有任何 status 寫入失敗），本次結束後不做喚醒。`status.json` 讀取失敗（讀不到，而不是解析失敗）時，必須在動任何 pending 或 `processing/` 檔案之前結束，包括不放回上一個 writer 遺留的 `processing/` 檔案。
+- 同步核心丟出它沒有轉成結果的未預期例外（例如 `db_path` 的上層目錄不存在或不可寫）：該階段視為已執行且 `failed`，`reason_code: internal_error`。依 6.8 對該階段所屬的 track 記一次失敗並設定退避，認領的工作放回 pending，status 回到 `idle`（不停在 `running`），完整的錯誤堆疊寫入 log。指令以 `failed`（exit 1）結束並印出 JSON，不輸出錯誤堆疊。結束後的重新檢查照一般規則：該 track 已在退避期限內，不會立刻再喚醒 worker。
 
 **合併 outcome**：一次執行可能包含 full-sync 與 marker 兩個階段，每個階段的狀態為「已執行」（帶有上方的結果分類）、`skipped_backoff`（仍在退避期限內）、`skipped_unavailable`（因 DB 狀態而不能執行，原因為 `no_index`、`schema_mismatch` 或 `schema_newer`），或 `not_needed`（沒有工作）。「主要階段」：手動 `reconcile`／`rebuild` 為 full-sync 階段，手動 `index --paths` 為 marker 階段，detached worker 沒有主要階段。對外 outcome 依序套用第一條成立的規則：
 
@@ -801,7 +802,7 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關�
 | 9 | 所有需要執行的階段都 `skipped_backoff` | `deferred` | `backoff` |
 | 10 | 兩段都 `not_needed` | `succeeded` | 無 |
 
-`backoff`、`state_write_failed` 與 `state_io_failed` 是這張表新增的 `reason_code`，只用於對外回報，不寫入 DB。回報的 `next_retry_after` 是執行後仍在退避期限內的 track 中最早的期限，沒有則為空。`deferred` 一律以 exit 0 結束。
+`backoff`、`state_write_failed`、`state_io_failed` 與 `internal_error` 是這張表新增的 `reason_code`，只用於對外回報，不寫入 DB。回報的 `next_retry_after` 是執行後仍在退避期限內的 track 中最早的期限，沒有則為空。`deferred` 一律以 exit 0 結束。
 
 手動 `reconcile`／`rebuild` 遇到 fatal DB（6.3）時不套用第 4、5 列：不論這次是否記帳、是否仍在退避期限內，對外一律是 `failed`，`reason_code` 為 `schema_newer` 或 `schema_mismatch`，exit 1。detached worker 與手動 `index --paths` 維持上表的 `deferred`。
 
@@ -1243,6 +1244,7 @@ eval/
   - 一致性校正：6.2 第 2 步改為只做輕量前置過濾、第 5 步釐清 `UserPromptSubmit`；6.4 與 4.1 的敘述改為 launcher 不取得 writer lock；8.2 第一個 PostToolUse 的測試改為 hook 不輸出任何內容（`deferred` 只屬於手動 `index --paths`）。
   - Plan 2b Part A 審查後的補充（codex-reviewer）：6.3 明定 `dirty/`、`requests/pending/`、`processing/` 中以點開頭的項目（如 `.DS_Store`）不是協定檔案，不算 pending work；到期判定新增「`running` 且 heartbeat 未逾時時沒有任何 track 到期」；6.3 DB 狀態分類與 6.7 唯讀探測契約釐清：通過主檔身分檢查的檔案即使之後因 `meta` 版面不完整歸為 `unrecognized`，SQLite 仍可能建立 `-wal`、`-shm`，主檔內容與 mtime 不變。
   - Plan 2b Part B 審查後的補充（codex-reviewer）：6.1 `reconcile --source` 先以目前設定驗證 id、不存在時 `failed`／`config_error`（exit 2）且不留下 request，request 內已不存在的 source id 在 discovery 完整、無錯誤時略過並隨 request 刪除、寫入 log（6.3），不論 DB 狀態與執行者都不再放回重試；discovery 不完整時不略過、request 保留，手動指令在檢查之後才發現時仍回報 `failed`／`config_error`；手動 `reconcile`／`rebuild` 遇到 fatal DB 為 `failed`（exit 1），worker 與 `index --paths` 維持 `deferred`。6.6 新增 `state_io_failed`（其他狀態目錄 I/O 失敗；`state_write_failed` 只用於 status 寫入失敗），`status.json` 讀取失敗時先於放回遺留檔案結束；只有損壞 marker 或無法辨識的 `processing/` 檔案時，fatal DB 的 full-sync 階段是 `skipped_unavailable`。
+  - Plan 2b 最終審查後的補充：6.6 新增 `internal_error`（同步核心丟出未預期的例外）：該階段記一次 `failed` 並設定退避、認領的工作放回、status 回到 `idle`、錯誤堆疊寫入 log，指令以 `failed`（exit 1）結束；status 寫入發生任何錯誤（不只 I/O 錯誤）都依 `state_write_failed` 處理。
 
 - v3.6（2026-10-08）：依真實資料量測結果修正（使用者決定）。
   - 3.7：ownership resolver 指紋的拓撲部分，從「整個 slug index」縮小為「該文件自己的 `claude_slug` 對應的 slug」。每列納入 canonical 目錄字串；pre-read slug 與 `parse()` 的 hint 共用同一個 adapter 方法，每個 adapter 都要明確實作（codex-reviewer msg 993）。v3.5 的做法在真實資料上，每次執行都要對約 20,000 個目錄執行 git（約 505 秒）；這只涉及被引用的 slug，正確性不變。

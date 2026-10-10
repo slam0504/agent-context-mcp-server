@@ -102,6 +102,7 @@
 - **R2** final status 寫入失敗（`status_write_failed` 為 `"final"`），或 `apply_dispositions` 中途失敗（`disposition_failed`）→ outcome 依下表由核心結果決定（不把已 commit 的 DB 變更改報成失敗），但本次 release 後不做 wake election，`CoordinatorResult.launch = None`，等下一次外部觸發復原；已套用的處置不回滾，其餘留在 `processing/`，寫 log。
 - **R3** 其他 state dir I/O 失敗（`ensure_dirs`、建立 request、開啟 writer lock、讀取 `status.json`、列舉 pending、`recover_orphans`／`claim`、分支 A 建立 request、CLI 寫 marker）→ `failed`／`state_io_failed`，`status_write_failed` 為 `null`（沒有任何 status 寫入失敗），不呼叫核心，本次 release 後不做 wake election。`status.json` 讀取失敗（讀不到，不是解析失敗）必須先於 `recover_orphans` 判定，且不移動任何 pending 或 `processing/` 檔案；只有「可用」或「讀得到但無法解析」才繼續做遺留檔案的復原。
 - **R4** 手動 `reconcile`／`rebuild` 遇到 fatal DB（C5）→ 對外一律 `failed`／`schema_newer` 或 `schema_mismatch`（exit 1，沿用 Plan 2a），不論有沒有記帳、`full_sync` 是否仍在退避；JSON 帶人工處理指示。理由：指令沒有完成使用者要求的事，而且需要人工處理，exit 0 會讓腳本把沒執行的指令當成成功。detached worker 與手動 `index --paths`（C20）維持下表的 `deferred`。
+- **R5** 同步核心（`_run_full_sync`、`index_marker_paths_locked`）丟出 `Exception`（Plan 2b 最終審查 I1；`BaseException` 不攔）→ 該階段視為 `ran(failed)`，`reason` 為 runtime 專用的 `internal_error`（不擴充 `store.sync.ReasonCode`）；記帳依 C6／C7（該階段所屬 track +1 並設定退避），`decide()` 照一般失敗放回認領的工作，錯誤堆疊寫入 worker log。heartbeat 照常停止並 join，final idle status 與處置的順序不變（C15），對外 outcome 由下表第 1 列決定為 `failed`／`internal_error`（CLI 印 JSON、exit 1，不丟錯誤堆疊）；釋放後的重新檢查照既有規則，失敗的 track 已在退避期限內，所以不會立刻再喚醒。例外訊息先轉成可編碼的字串再寫進 status。所有 `write_status` 的處理（R1、R2、分支 B）攔的是 `Exception`，不只 `OSError`，非 I/O 的錯誤（例如編碼錯誤）同樣依 R1／R2 的 `state_write_failed` 語意處理。
 
 下表依序套用第一條成立的規則：
 
@@ -118,7 +119,7 @@
 | 9 | 所有需要執行的階段都 `skipped_backoff` | `deferred` | `backoff` |
 | 10 | 兩段都 `not_needed` | `succeeded` | `None` |
 
-`CoordinatorReason = ReasonCode | Literal["backoff", "state_write_failed", "state_io_failed"]`，定義在 `runtime/coordinator.py`，不擴充 `store.sync.ReasonCode`。`next_retry_after`：執行後仍在退避期限內的 track 中最早的 `next_retry_after`；沒有則為 `None`。CLI exit code 依 outcome 沿用 Plan 2a 的對應（`failed` 與 `partial` 為 1；`state_write_failed`、`state_io_failed` 比照 `transaction_failed`；`config_error` 為 2；`identity_collision` 為 3；`deferred` 為 0）。
+`CoordinatorReason = ReasonCode | Literal["backoff", "state_write_failed", "state_io_failed", "internal_error"]`，定義在 `runtime/coordinator.py`，不擴充 `store.sync.ReasonCode`。`next_retry_after`：執行後仍在退避期限內的 track 中最早的 `next_retry_after`；沒有則為 `None`。CLI exit code 依 outcome 沿用 Plan 2a 的對應（`failed` 與 `partial` 為 1；`state_write_failed`、`state_io_failed`、`internal_error` 比照 `transaction_failed`；`config_error` 為 2；`identity_collision` 為 3；`deferred` 為 0）。
 
 **C9 request 發布。** 暫存檔 → `fsync` → `os.link(tmp, final)`（不覆蓋）→ 刪暫存檔 → `fsync` 目錄。
 
@@ -4856,7 +4857,7 @@ git commit -m "Add wake token and guard lock" -m "try_launch elects at most one 
   - `index_marker_paths_locked(config, lease, paths: Sequence[Path]) -> MarkerPathsResult`：`paths` 是 marker 內的 canonical 絕對路徑（相對路徑 `ValueError`）；與 `index_paths_locked` 共用同一個核心與同一次 `plan_run`；`completed_paths ∪ unresolved_paths` 恰為輸入集合且互斥；`result.outcome` 為 `failed`／`deferred` 時 `completed_paths` 為空；有任何 unresolved 時 `succeeded` 升為 `partial`。
   - `reconcile_locked(config, lease, *, sources=None, skip_unknown_sources=False, requested_sources=None)`：預設行為（不存在的 id → `failed`／`config_error`）完全不變。`skip_unknown_sources` 為真**且 discovery 與 ownership 完整**（`not _run_incomplete(run)`，與移除消失 source 同一個判斷，spec 3.3）時，不存在的 id 被略過並記在 `RunResult.skipped_sources`（排序、去重，預設 `()`，只增不改），其餘 id 照常 reconcile；全部都不存在時不 reconcile、`succeeded`、`clean=False`、`index_generation` 不動、訊息列出這些 id。discovery 不完整時**不略過**：不存在的 id 進 `failed_sources`，已知的 id 照常 reconcile，outcome 為 `partial`（全部未知時什麼都不 reconcile，同樣 `partial`）。`requested_sources` 給完整範圍的 run 用（`sources=None`）：乾淨的 run 之後把其中不在規劃中的 id 記在 `skipped_sources`。
   - `rebuild_locked(config, lease, *, requested_sources=None)`：預設不變；成功的 rebuild 必然是 discovery 與 ownership 完整，所以 `requested_sources` 中不在規劃中的 id 記在 `skipped_sources`；失敗時什麼都不回報。
-- 不修改 `ReasonCode`；`backoff`／`state_write_failed`／`state_io_failed` 屬於 runtime 的 `CoordinatorReason`（C16）。
+- 不修改 `ReasonCode`；`backoff`／`state_write_failed`／`state_io_failed`／`internal_error` 屬於 runtime 的 `CoordinatorReason`（C16）。
 
 **設計要點：**
 - `RepoRecord` 在 `ambiguous`／`git_error` 時沒有可用的路徑，`plan_run` 也沒有保留 evidence，所以 `blocked_repo_paths` 由同一份 evidence 與 `classify_repo_evidence` 的結果推導（不重做分類）：ambiguous 取每個 observed checkout 的 toplevel，git_error 取 `common_dir`（就是被 git 拒絕的目錄本身）。同一個 scan root 內與壞 repo 無關的路徑不受影響。
@@ -5923,7 +5924,7 @@ git commit -m "Add per-path marker verdicts to the sync core" -m "index_marker_p
 **Interfaces:**
 - Consumes: Task 1–5；Plan 2a 的 `WriterLock`／`WriterLease`／`WriterLockBusy`、`rebuild_locked`、`reconcile_locked`、`RunResult`。以 Part A 的**現行程式碼**為準（`create_request` 驗證輸入、pending 忽略 `.` 開頭項目、`PendingSummary.requests`、`due_tracks` 在 heartbeat 未逾時的 `running` 下回空集合、`classify_db` 不拋例外），不是 Part A 計畫文字中的舊版片段。
 - Produces（`coordinator.py`）:
-  - `RunKind = Literal["worker", "manual_reconcile", "manual_rebuild", "manual_index"]`；`CoordinatorReason = ReasonCode | Literal["backoff", "state_write_failed", "state_io_failed"]`。
+  - `RunKind = Literal["worker", "manual_reconcile", "manual_rebuild", "manual_index"]`；`CoordinatorReason = ReasonCode | Literal["backoff", "state_write_failed", "state_io_failed", "internal_error"]`。
   - `@dataclass(frozen=True) class RunRequest: kind; sources: tuple[str, ...] | None = None; ignore_backoff: bool = False; wait_seconds: float = 0.0; token_id: str | None = None`（建構時驗證）。
   - `@dataclass(frozen=True) class CoordinatorResult: outcome; reason_code; full_sync: RunResult | None; incremental: RunResult | None; next_retry_after: datetime | None; launch: LaunchOutcome | None; status_write_failed: Literal["initial", "final"] | None; disposition_failed: bool; message: str | None = None`。
   - `Eligibility(full_sync: bool, incremental: bool)`、`ClaimArgs(claim_requests, full_scope, sources, allow_rebuild, claim_markers)`、`eligibility(kind, db_state, status, summary, *, sources, ignore_backoff, now) -> tuple[Eligibility, ClaimArgs]`：C21 認領矩陣的唯一實作。
@@ -9084,7 +9085,7 @@ from agent_context.store.sync import (
 )
 
 RunKind = Literal["worker", "manual_reconcile", "manual_rebuild", "manual_index"]
-CoordinatorReason = ReasonCode | Literal["backoff", "state_write_failed", "state_io_failed"]
+CoordinatorReason = ReasonCode | Literal["backoff", "state_write_failed", "state_io_failed", "internal_error"]
 StageState = Literal["ran", "skipped_backoff", "skipped_unavailable", "not_needed"]
 Log = Callable[[str], None]
 
@@ -10384,7 +10385,7 @@ git commit -m "Add the detached worker" -m "spawn_detached starts agent-context 
   - `wake_if_pending(config, *, spawner=None, clock=SYSTEM_CLOCK)`：只做 `wake_if_due`，不寫任何檔案、不建立目錄。
 - CLI：
   - `reconcile [--source ...] [--wait N] [--ignore-backoff]`、`rebuild [--wait N] [--ignore-backoff]` → `run_writer(kind="manual_*")`；`index --paths ... [--wait N]` 寫 marker 後 `run_writer(kind="manual_index")`，沒有 `--ignore-backoff`。
-  - exit code 沿用 Plan 2a（`_exit_code(outcome, reason_code)`：`identity_collision` 3、`config_error` 2、`failed`／`partial` 1、其餘 0；`state_write_failed`、`state_io_failed` 比照 `transaction_failed` 為 1）；JSON 為單行，Plan 2a 欄位保留原意，另一律加上 `next_retry_after`、`launch`、`status_write_failed`（只有真的 status 寫入失敗才是 `"initial"`／`"final"`）、`disposition_failed`；`skipped_sources`（各階段略過的過期 source id，排序去重）沿用 Task 5 起的 `RunResult` 欄位。手動 `reconcile`／`rebuild` 遇到 fatal DB 是 `failed`／`schema_*`、exit 1（C16 R4）；`reconcile --source` 的不存在 id 是 `failed`／`config_error`、exit 2，且不留下 request。
+  - exit code 沿用 Plan 2a（`_exit_code(outcome, reason_code)`：`identity_collision` 3、`config_error` 2、`failed`／`partial` 1、其餘 0；`state_write_failed`、`state_io_failed`、`internal_error` 比照 `transaction_failed` 為 1）；JSON 為單行，Plan 2a 欄位保留原意，另一律加上 `next_retry_after`、`launch`、`status_write_failed`（只有真的 status 寫入失敗才是 `"initial"`／`"final"`）、`disposition_failed`；`skipped_sources`（各階段略過的過期 source id，排序去重）沿用 Task 5 起的 `RunResult` 欄位。手動 `reconcile`／`rebuild` 遇到 fatal DB 是 `failed`／`schema_*`、exit 1（C16 R4）；`reconcile --source` 的不存在 id 是 `failed`／`config_error`、exit 2，且不留下 request。
 
 **設計要點：**
 - launcher 模組只 import `ownership.slug`、`runtime` 內的輕量模組與 `worker`（輕量）；`test_launch_import_weight.py` 在子程序裡 import 並執行三個入口，斷言 `store.sync`、`pipeline`、`adapters`、`runtime.coordinator`、`inventory` 都沒被載入、stdout 為空。
