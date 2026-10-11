@@ -23,7 +23,15 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Literal, Protocol
 
-from agent_context.runtime.statefiles import Clock, StateLayout, atomic_write_json, format_utc, parse_utc, synced_dirs
+from agent_context.runtime.statefiles import (
+    Clock,
+    StateLayout,
+    atomic_write_json,
+    format_utc,
+    parse_utc,
+    read_regular_file,
+    synced_dirs,
+)
 
 if TYPE_CHECKING:
     from agent_context.config.models import WakeSettings
@@ -77,7 +85,7 @@ def read_token(layout: StateLayout) -> WakeToken | None:
     timestamp is None: all of them mean "no worker is responsible". `cooldown` is optional:
     absent or false is an ordinary worker token, and anything but a boolean is damage."""
     try:
-        data = json.loads(layout.wake_token.read_bytes())
+        data = json.loads(read_regular_file(layout.wake_token))
         token_id, owner_pid = data["token_id"], data["owner_pid"]
         if not isinstance(token_id, str) or not token_id or isinstance(owner_pid, bool) or not isinstance(owner_pid, int):
             return None

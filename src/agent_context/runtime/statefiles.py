@@ -6,9 +6,11 @@ crash leaves at most a `.tmp-*` leftover, which list_entries() never reports.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import secrets
+import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -104,6 +106,22 @@ class StateLayout:
     def ensure_dirs(self) -> None:
         for directory in (self.dirty_dir, self.requests_pending_dir, self.processing_dir, self.logs_dir):
             directory.mkdir(parents=True, exist_ok=True)
+
+
+def read_regular_file(path: Path) -> bytes:
+    """Read a state file without ever blocking on a special file. Opening a FIFO for reading
+    waits for a writer, so the file is opened non-blocking, the SAME descriptor is checked to be
+    a regular file (a symlink to a FIFO or a device is judged by what it points to), and only
+    then read. A file that is not regular is an OSError, exactly like one that cannot be read."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as handle:
+        return handle.read()
 
 
 def fsync_dir(directory: Path) -> None:

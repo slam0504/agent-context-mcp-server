@@ -4,11 +4,11 @@ anything else and without charging a track; one that cannot be read at all is ne
 import errno
 from dataclasses import replace
 from datetime import timedelta
-from pathlib import Path
 
 import pytest
 
 from agent_context.runtime import coordinator
+from agent_context.runtime import status as status_module
 from agent_context.runtime.coordinator import RunRequest, run_writer
 from agent_context.runtime.observe import notice_key, observe
 from agent_context.runtime.pending import claim, create_request, new_run_id
@@ -35,14 +35,10 @@ def _log(project):
 
 
 def _fail_status_reads(monkeypatch, code):
-    real = Path.read_bytes
+    def read(path):
+        raise OSError(code, "injected")
 
-    def read_bytes(self):
-        if self.name == "status.json":
-            raise OSError(code, "injected")
-        return real(self)
-
-    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(status_module, "read_regular_file", read)
 
 
 @pytest.fixture

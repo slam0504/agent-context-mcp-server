@@ -2,10 +2,10 @@
 started even with nothing pending; a fatal index never wakes; a status that cannot even be
 read is not repair work: it never wakes by itself, but other due pending work still does."""
 import errno
-from pathlib import Path
 
 import pytest
 
+from agent_context.runtime import status as status_module
 from agent_context.runtime import trigger
 from agent_context.runtime.launch import wake_if_pending
 from agent_context.runtime.pending import create_request
@@ -14,6 +14,13 @@ from agent_context.runtime.trigger import wake_if_due
 from agent_context.runtime.wake import read_token
 from agent_context.runtime.worker import worker_main
 from agent_context.store import sync
+
+
+def _fail_status_reads(monkeypatch, code):
+    def read(path):
+        raise OSError(code, "injected")
+
+    monkeypatch.setattr(status_module, "read_regular_file", read)
 
 
 @pytest.fixture
@@ -80,14 +87,7 @@ def test_a_status_that_cannot_be_read_does_not_wake_a_worker_when_nothing_is_pen
 ):
     _build_index(project)
     project.layout.status.write_text("{}", encoding="utf-8")
-    real = Path.read_bytes
-
-    def read_bytes(self):
-        if self.name == "status.json":
-            raise OSError(code, "injected")
-        return real(self)
-
-    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    _fail_status_reads(monkeypatch, code)
 
     assert wake_if_due(config, project.layout, spawner, clock=clock) is None
     assert spawner.calls == []
@@ -107,20 +107,14 @@ def test_a_status_that_cannot_be_read_still_wakes_a_worker_for_other_due_pending
     _build_index(project)
     project.layout.status.write_text("{}", encoding="utf-8")
     create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("x",), clock=clock)
-    real = Path.read_bytes
     censuses = []
     real_summary = trigger.pending_summary
-
-    def read_bytes(self):
-        if self.name == "status.json":
-            raise OSError(code, "injected")
-        return real(self)
 
     def counting_summary(layout):
         censuses.append(layout)
         return real_summary(layout)
 
-    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    _fail_status_reads(monkeypatch, code)
     monkeypatch.setattr(trigger, "pending_summary", counting_summary)
 
     assert wake_if_due(config, project.layout, spawner, clock=clock) == "spawned"

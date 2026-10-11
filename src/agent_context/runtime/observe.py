@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -60,12 +61,15 @@ def _path_state(db_path: Path) -> Literal["missing", "present", "unreadable"]:
     # os.stat rather than Path.exists(): exists() swallows PermissionError on 3.14 but raises
     # it on 3.13, and an unreadable path must never be mistaken for "no index yet".
     try:
-        os.stat(db_path)
+        mode = os.stat(db_path).st_mode
     except (FileNotFoundError, NotADirectoryError):
         return "missing"
     except OSError:
         return "unreadable"
-    return "present"
+    # Opening a FIFO with sqlite would wait for a writer; anything that is not a regular file
+    # cannot be our index and must not be opened. The check and the later open by path are two
+    # steps: a regular file swapped for a FIFO in between still blocks (documented residual risk).
+    return "present" if stat.S_ISREG(mode) else "unreadable"
 
 
 def _probe_db(db_path: Path) -> tuple[DbState, int | None]:

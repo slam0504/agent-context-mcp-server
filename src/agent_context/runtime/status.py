@@ -16,6 +16,7 @@ from agent_context.runtime.statefiles import (
     atomic_write_json,
     format_utc,
     parse_utc,
+    read_regular_file,
     require_utc,
 )
 
@@ -230,7 +231,7 @@ def _status_from_dict(data: object) -> StatusFile:
 
 def read_status(layout: StateLayout) -> StatusFile | None:
     try:
-        raw = layout.status.read_bytes()
+        raw = read_regular_file(layout.status)
     except FileNotFoundError:
         return None
     except OSError as exc:

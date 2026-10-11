@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from agent_context.runtime import coordinator
+from agent_context.runtime import status as status_module
 from agent_context.runtime.coordinator import CoordinatorResult, RunRequest, run_writer, state_not_recorded
 from agent_context.runtime.launch import wake_if_pending
 from agent_context.runtime.pending import create_request, pending_summary
@@ -70,14 +71,10 @@ def _fault_writer_lock(monkeypatch, project):
 
 
 def _fault_status_read(monkeypatch, project):
-    real = Path.read_bytes
+    def read(path):
+        raise OSError(errno.EIO, "I/O error")
 
-    def read_bytes(self):
-        if self.name == "status.json":
-            raise OSError(errno.EIO, "I/O error")
-        return real(self)
-
-    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(status_module, "read_regular_file", read)
 
 
 def _fault_claim(monkeypatch, project):
