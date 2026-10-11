@@ -14067,7 +14067,7 @@ Part C 的順序是 Task 11 → Task 12 → Task 10。Task 12（狀態檔特殊�
 
 12. **輸出邊界把 lone surrogate 換成 U+FFFD**（Minor 3，裁決 M3）。可解析的 `status.json` 可以帶 lone surrogate（`last_message` 的 JSON 跳脫 `\ud800`；本工具自己的寫入會先換成 U+FFFD，只有手動編輯或外來寫入者會產生），原本 `doctor` 在嚴格 UTF-8 的 stdout 以 `UnicodeEncodeError` 中斷，兩種格式都是。`render_text` 與 `render_json` 對最終字串把 U+D800 到 U+DFFF 換成 U+FFFD，其他 Unicode 原樣保留；沒有改用 `ensure_ascii=True` 或 `errors="backslashreplace"`，因為前者讓非 ASCII 的路徑與訊息變得難讀，後者要改 CLI 的 stdout 設定而且只救一個出口。Linux 上不是 UTF-8 的目錄名稱是否也會走到這條路徑沒有驗證（macOS 的 APFS 拒絕這種名稱）。
 
-13. **index 欄位型別在讀取時檢查**（Minor 4，裁決 M4；原本是殘餘風險，裁決改為修正）。手動改過的 index 仍會被分類為 `ok`，其中 `source_roots` 或 `repos` 的欄位若是 BLOB，會在排序（`source_root_id`）或 JSON 序列化（`last_enum_status`）才以 `TypeError` 中斷。`_read_index` 現在在轉成報告值時逐欄檢查（9 個欄位），不符就收斂成 `index_error`，baseline 為 `unavailable`，兩種輸出照常完整。行為改變：`last_enum_at` 是 BLOB 時原本顯示「尚未列舉」，現在是 `index_error`；文字內容無法解析的時間戳仍然是「未知」。
+13. **index 欄位型別在讀取時檢查**（Minor 4，裁決 M4；原本是殘餘風險，裁決改為修正）。手動改過的 index 仍會被分類為 `ok`，其中 `source_roots` 或 `repos` 的欄位若是 BLOB，會在排序（`source_root_id`）或 JSON 序列化（`last_enum_status`）才以 `TypeError` 中斷。`_read_index` 現在在轉成報告值時逐欄檢查（9 個欄位），不符就收斂成 `index_error`，baseline 為 `unavailable`，兩種輸出照常完整。行為改變：`last_enum_at` 是 BLOB 時原本顯示 `never enumerated`，現在是 `index_error`；文字內容無法解析的時間戳照舊顯示 `never enumerated`（`last_enum_at` 與 `age_seconds` 為 `null`）。
 
 14. **其餘修正輪的測試調整**（Minor 5、6、7，裁決 M5–M7）。`test_doctor_cli.py` 的 `no_worker` fixture 原本是 `lambda config_args, layout: calls.append`，回傳綁定方法卻不呼叫，`no_worker == []` 不可能失敗；現在記錄工廠與 spawner 兩種呼叫，並以變異確認（只呼叫工廠、連 spawner 一起呼叫都會失敗）。變異檢查找到的 6 個存活者中，5 個補了測試（事件上限在分類之後、不再設定的 root 仍列出、`vanished` 與 `ownership_changed` 的 discovery 建議、`failed_sources` 文字行、非 UTF-8 的 log 位元組變成 U+FFFD）；第 6 個 `sort_keys` 依裁決不補。未來的 heartbeat 與列舉時間原本寫成「in the future ago」，現在寫成 `Ns in the future`，測試比對整行；未來的時間跨度仍不換算成分、時、日（純外觀，沒有裁決要求）。
 
@@ -16276,8 +16276,8 @@ git commit -m "Stop state-file readers from blocking on special files" -m "A FIF
 - **`worker.log` 不是一般檔案**（裁決 A2，見偏離第 10 點）：Task 12 之後這種 `worker.log` 讓 `spawn_detached` 失敗，每個 hook 都再試一次卻沒有 log 可寫。`worker_log_error` 是結構化欄位，不只是 `render_text` 多印一行：`logs/worker.log` 解析符號連結之後存在、卻不是一般檔案時（FIFO、裝置、目錄，以及指向它們的符號連結，例如 `/dev/null`）是 `WORKER_LOG_NOT_REGULAR`，其餘是 `null`；文字輸出把同一句單獨印成一行（不加字首），放在 wake token 之後、近期紀錄之前。分類：(1) 以 `os.stat` 判斷，與 `open_capped_log` 開檔時解析符號連結一致；(2) 指向不存在目標的符號連結等同不存在（開檔會建立目標）→ `null`；(3) `stat` 失敗（EACCES、ELOOP、EIO）→ `null`：只知道查不到，不知道它是什麼，不下結論（殘餘風險見上方）；(4) 一般檔案但 `doctor` 讀不到（mode `0o200`）→ `null`，launcher 只需要附加寫入，這影響的是 `log_events`，不是 spawn。它不改變 observed state、`exit_code` 與 `log_events`（維持空 list）；測試把加上問題前後的整份報告逐欄比對，只有這個欄位不同。
 - **`wake.token` 本身是目錄**（裁決 M1，codex-reviewer msg 1253；偏離第 11 點）：`try_launch` 以 `os.replace` 安裝 token，檔案不能取代目錄，`IsADirectoryError` 在 guard lock 內拋出，spawner 不會被呼叫，每個 hook 都以同一個方式失敗；而 `read_token` 讀不出目錄，所以 `wake` 區段是 `unusable`，原本文字說「the next launcher replaces it」，與實際相反。`wake_token_error` 是結構化欄位：`wake.token` 以 `os.lstat` 判斷（不解析符號連結）是目錄時是 `WAKE_TOKEN_IS_DIRECTORY` 那一句，其餘為 `null`；文字輸出把同一句單獨印成一行（不加字首），緊接在 wake 區段之後、`worker.log` 那一行之前。只認「直接是目錄」：FIFO、裝置，以及指向目錄的符號連結都會被 `os.replace` 取代，launcher 照常 spawn（測試以真實的 `try_launch` 與 `spawn_detached` 確認），用 `os.stat` 或 `is_dir()` 會把可恢復的符號連結誤報成問題。`lstat` 失敗（EACCES、ELOOP、EIO）為 `null`，與 `worker_log_error` 同樣不在無法判斷時下結論。`wake` 的狀態（仍是 `unusable`）、JSON 欄位、observed state 與 exit code 都不變，手動 `reconcile`／`rebuild` 不受影響。只有文字輸出的 `wake` 那一行在這個情況下是 `wake token: present but unusable (see below)`，不再說 launcher 會取代它；其他 `unusable` 的情況（損壞或不完整的內容、FIFO、裝置、符號連結、`stat` 失敗）維持原句，因為 launcher 真的會取代它們。
 - **輸出邊界的 lone surrogate**（裁決 M3）：一個可解析的 `status.json` 可以帶 lone surrogate（手動編輯或外來寫入者；本工具自己的寫入會先換成 U+FFFD），`print` 到嚴格 UTF-8 的 stdout 會以 `UnicodeEncodeError` 中斷整個指令，違反「問題寫進報告、指令不中斷」。`render_text` 與 `render_json` 在產生最終字串之後，把 U+D800 到 U+DFFF 的每個 code point 換成 U+FFFD，其他 Unicode（變音符號、CJK、補充平面字元）原樣保留；`ensure_ascii` 仍是 `False`。測試經由真實 CLI 的子程序（`PYTHONIOENCODING=utf-8:strict`），因為 `capsys` 或 `StringIO` 不會重現這個錯誤。
-- **index 內容的欄位型別**（裁決 M4）：`_read_index` 把 `source_roots` 與 `repos` 的列轉成報告值時，逐一檢查它們必須是文字（可空欄位也可以是 `NULL`）；不是的（手動改成 BLOB 的 index 仍會被分類為 `ok`）就以 `TypeError("<table.column> holds bytes, not text")` 離開，由既有的 `except` 收斂成 `index_error`，baseline 為 `unavailable`，文字與 JSON 照常完整輸出。原本 BLOB 的 `source_root_id` 會在排序時以 `TypeError` 中斷整個 `collect`，BLOB 的 `last_enum_status` 會讓 `render_json` 以 `cannot serialize bytes` 中斷。涵蓋 9 個欄位（`source_roots` 的 4 個、`repos` 的 5 個），包括 `last_enum_at`：它原本在 BLOB 時被顯示成「尚未列舉」（解析失敗當成未知），現在與其他欄位一致，是 `index_error`；文字內容無法解析的時間戳仍然是「未知」。
-- **各 source root 距離上次列舉的時間**：讀 `source_roots.last_enum_at`；解析不了的時間戳顯示為「未知」而不是錯誤；時間戳比時鐘晚（heartbeat 或列舉時間）時寫成 `Ns in the future`，不加 `ago`（裁決 M7）；目前設定會列舉、但 index 還沒有紀錄的 source（例如剛出現的 repo）列為「尚未列舉」，不是 0 秒。
+- **index 內容的欄位型別**（裁決 M4）：`_read_index` 把 `source_roots` 與 `repos` 的列轉成報告值時，逐一檢查它們必須是文字（可空欄位也可以是 `NULL`）；不是的（手動改成 BLOB 的 index 仍會被分類為 `ok`）就以 `TypeError("<table.column> holds bytes, not text")` 離開，由既有的 `except` 收斂成 `index_error`，baseline 為 `unavailable`，文字與 JSON 照常完整輸出。原本 BLOB 的 `source_root_id` 會在排序時以 `TypeError` 中斷整個 `collect`，BLOB 的 `last_enum_status` 會讓 `render_json` 以 `cannot serialize bytes` 中斷。涵蓋 9 個欄位（`source_roots` 的 4 個、`repos` 的 5 個），包括 `last_enum_at`：它原本在 BLOB 時被顯示成 `never enumerated`（解析失敗時 `last_enum_at` 與 `age_seconds` 為 `null`），現在與其他欄位一致，是 `index_error`；文字內容無法解析的時間戳照舊顯示 `never enumerated`。
+- **各 source root 距離上次列舉的時間**：讀 `source_roots.last_enum_at`；解析不了的時間戳不是錯誤，`last_enum_at` 與 `age_seconds` 為 `null`，文字輸出寫成 `never enumerated`（與從未列舉過的 root 相同）；時間戳比時鐘晚（heartbeat 或列舉時間）時寫成 `Ns in the future`，不加 `ago`（裁決 M7）；目前設定會列舉、但 index 還沒有紀錄的 source（例如剛出現的 repo）列為「尚未列舉」，不是 0 秒。
 - **discovery 用 `plan_run`**：和 reconcile 是同一份 discovery（`observe_repos`／`classify_repo_evidence`，含 scan root 讀不到的處理），沒有另寫一份。每次 `collect` 都重新執行，不快取；成本與一次 reconcile 的 planning 相同，在真實來源上可能要幾十秒，這對手動指令可以接受。`plan_run` 同時給出各 source 的 id，用來列出尚未列舉的 root。
 - **discovery 與 manifest 的比對**（`repos` 表）：
   - **baseline**：manifest 有任何一列，或 `meta.last_clean_generation` 已設定（一次完整且乾淨的同步，rebuild 也算，會寫下整份 manifest，所以空的 manifest 是真的「沒有 repo」）→ `present`；否則 `none`（尚無 baseline）；DB 不可用或 index 內容讀不出來 → `unavailable`（無法比對）。只有 `present` 才會產生 `new`／`vanished`／`ownership_changed`；`none` 與 `unavailable` 只列觀察到的 repo 數與 `ambiguous`，**不把任何 repo 報成新增**。
@@ -16307,7 +16307,7 @@ git commit -m "Stop state-file readers from blocking on special files" -m "A FIF
 - index 內容的欄位型別（裁決 M4）：9 個文字或可空欄位各放一個 BLOB，都是 `index_error`（訊息點名 `<table>.<column>`）、baseline `unavailable`、JSON 與文字照常輸出、observed state 與 exit code 不變 → `test_a_non_text_value_in_an_index_that_otherwise_works_is_an_index_error_in_both_formats[9 種]`。
 - 未來的時間戳（裁決 M7）：heartbeat 與列舉時間都寫成 `Ns in the future`，整行逐字比對，且輸出裡沒有 `in the future ago` → `test_a_heartbeat_stamped_in_the_future_is_shown_as_such_without_ago`、`test_a_timestamp_in_the_future_is_shown_as_such_not_as_zero`。
 - 變異檢查發現的缺口（裁決 M6）：事件上限在分類之後才套用（最後 10 行以上不是事件的 log）→ `test_the_limit_counts_events_not_lines`；不是 UTF-8 的位元組變成 U+FFFD 而不是被丟掉 → `test_bytes_that_are_not_utf8_become_the_replacement_character_and_are_not_dropped`；index 記得、設定不再列舉的 root 仍列出 → `test_a_source_root_the_index_knows_but_the_configuration_no_longer_plans_is_still_listed`；`vanished` 與 `ownership_changed` 也產生 discovery 建議（加進原有的兩個測試）；文字輸出保留 `failed_sources` 那一行 → `test_the_text_report_lists_the_failed_sources_of_a_track`。
-- CLI：`--json`、文字、exit 0／1／2／3、不啟動 worker、不改狀態、不在 import `cli` 時載入 `doctor`，以及指向 `/dev/null` 的 `worker.log` 在兩種格式都帶出問題且 exit 仍是 0 → `test_doctor_cli.py`。`no_worker` fixture 記錄 spawner 工廠與 spawner 兩種呼叫（原本的 `lambda` 只回傳 `calls.append` 而不呼叫，`no_worker == []` 不可能失敗），`test_doctor_starts_no_worker_and_leaves_the_state_alone` 因此真的可能失敗；`status.json` 的訊息含 lone surrogate 時，經由真實 CLI 子程序（`PYTHONIOENCODING=utf-8:strict`）兩種格式都沒有 traceback、以 U+FFFD 輸出、其他 Unicode 保留、exit code 與輸出一致 → `test_a_lone_surrogate_in_a_parseable_status_json_is_printed_as_the_replacement_character[2 種]`（裁決 M3）。
+- CLI：`--json`、文字、exit 0／1／2／3、不啟動 worker、不改狀態、不在 import `cli` 時載入 `doctor`，以及指向 `/dev/null` 的 `worker.log` 在兩種格式都帶出問題且 exit 仍是 0 → `test_doctor_cli.py`。`no_worker` fixture 記錄 spawner 工廠與 spawner 兩種呼叫（原本的 `lambda` 只回傳 `calls.append` 而不呼叫，`no_worker == []` 不可能失敗），`test_doctor_starts_no_worker_and_leaves_the_state_alone` 因此真的可能失敗；`status.json` 的訊息含高位與低位 lone surrogate 各一（`\ud800`、`\udc80`）時，經由真實 CLI 子程序（`PYTHONIOENCODING=utf-8:strict`）兩種格式都沒有 traceback、以 U+FFFD 輸出、其他 Unicode 保留、exit code 與輸出一致 → `test_a_lone_surrogate_in_a_parseable_status_json_is_printed_as_the_replacement_character[2 種]`（裁決 M3）。
 - 特殊檔案：FIFO 與指向 FIFO 的符號連結，各放在 `wake.token`、`worker.log`、`status.json`、DB 路徑、`dirty/` 的 marker，端到端執行 `python -m agent_context.cli doctor --json`（timeout 10 秒），報告必須是 `unusable`／沒有事件／`unreadable`／`unrecognized`／被忽略 → `test_doctor_special_files.py`（10 組）。共用讀取點本身的行為與測試在 Task 12。
 
 
@@ -18972,16 +18972,17 @@ def test_a_worker_log_that_is_not_a_regular_file_is_reported_in_both_formats_and
 
 @pytest.mark.parametrize("fmt", ["json", "text"])
 def test_a_lone_surrogate_in_a_parseable_status_json_is_printed_as_the_replacement_character(project, child_env, fmt):
-    # A hand edit can leave a lone surrogate that JSON accepts; a strict UTF-8 stdout must still get the report.
+    # A hand edit can leave a lone high or low surrogate that JSON accepts; a strict UTF-8 stdout must still get the report.
     _build(project)
-    message = "bad MARK byte \u00e9\u96ea\U0001f600"
+    message = "bad HIGH byte LOW \u00e9\u96ea\U0001f600"
     write_status(
         project.layout, replace(StatusFile.initial(), full_sync=TrackState("failed", 1, None, "transaction_failed", message, ())),
     )
     raw = project.layout.status.read_text(encoding="utf-8")
-    assert raw.count("MARK") == 1
-    project.layout.status.write_text(raw.replace("MARK", "\\ud800"), encoding="utf-8")
-    assert json.loads(project.layout.status.read_text(encoding="utf-8"))["full_sync"]["last_message"][4] == "\ud800"
+    assert raw.count("HIGH") == 1 and raw.count("LOW") == 1
+    project.layout.status.write_text(raw.replace("HIGH", "\\ud800").replace("LOW", "\\udc80"), encoding="utf-8")
+    stored = json.loads(project.layout.status.read_text(encoding="utf-8"))["full_sync"]["last_message"]
+    assert (stored[4], stored[11]) == ("\ud800", "\udc80")
 
     completed = subprocess.run(
         [sys.executable, "-m", "agent_context.cli", "doctor", *(["--json"] if fmt == "json" else []),
@@ -18992,11 +18993,11 @@ def test_a_lone_surrogate_in_a_parseable_status_json_is_printed_as_the_replaceme
 
     assert completed.stderr == b"", completed.stderr.decode("utf-8", errors="replace")
     out = completed.stdout.decode("utf-8")
-    assert "bad \ufffd byte \u00e9\u96ea\U0001f600" in out
+    assert "bad \ufffd byte \ufffd \u00e9\u96ea\U0001f600" in out
     assert not any(0xD800 <= ord(char) <= 0xDFFF for char in out)
     if fmt == "json":
         assert json.loads(out)["exit_code"] == completed.returncode
-        assert json.loads(out)["full_sync"]["message"] == "bad \ufffd byte \u00e9\u96ea\U0001f600"
+        assert json.loads(out)["full_sync"]["message"] == "bad \ufffd byte \ufffd \u00e9\u96ea\U0001f600"
     else:
         assert f"exit code: {completed.returncode}" in out.splitlines()
 
@@ -19352,11 +19353,12 @@ git commit -m "Add a read-only doctor report with wake cooldown, log events and 
 
 ## 修訂紀錄
 
-- r12（2026-10-11）：依 Task 10 實作後的程式碼審查（Opus，b1b1286..e632bee，沒有 Critical 或 Important，8 個 Minor）與 codex-reviewer 的裁決（msg 1253）修正 Task 10；FIX_BASE e632bee，修正 commit 為 c1479e2、b5e8464、be15a80、884d064、6ded751、de2483f。
+- r12（2026-10-11）：依 Task 10 實作後的程式碼審查（Opus，b1b1286..e632bee，沒有 Critical 或 Important，8 個 Minor）與 codex-reviewer 的裁決（msg 1253）修正 Task 10；FIX_BASE e632bee，修正 commit 為 c1479e2、b5e8464、be15a80、884d064、6ded751、de2483f、9625f0d。
   - 修正：M1 `DoctorReport.wake_token_error`（`wake.token` 本身是目錄時是固定的一句 `wake.token is a directory; launchers cannot install a token, so automatic detached workers cannot start`，JSON 欄位與文字輸出的獨立一行；`os.lstat` 加 `S_ISDIR`，FIFO 與指向目錄的符號連結不算；`wake` 狀態與 exit code 不變）；M3 兩種輸出都把 lone surrogate 換成 U+FFFD（測試走真實 CLI 的嚴格 UTF-8 stdout）；M4 `_read_index` 讀取時檢查 9 個欄位的型別，收斂成 `index_error`、baseline `unavailable`；M5 `no_worker` fixture 記錄工廠與 spawner 的呼叫；M6 補 4 個測試與 2 處斷言（變異檢查找到的缺口）；M7 未來的 heartbeat 與列舉時間不再寫成「in the future ago」。
   - 不改程式碼、列入殘餘風險：M2（`logs/` 本身不是目錄時 `worker_log_error` 為 `null`，延伸「stat 檢查不了就不下結論」）、M8（pending 普查在 `collect` 路徑上做兩次、每個 marker 完整讀取，20,000 個 marker 約 29 秒，量測有雜訊；後續效能工作）。
   - 測試：Task 10 階段 1 為 157（全套 1821），階段 2 為 22（全套 1843）；Task 10 加 Task 12 的新測試共 211。新增 26 個：`test_doctor_states` 2、`test_doctor_wake_and_log` 12、`test_doctor_discovery` 10、`test_doctor_cli` 2；`test_doctor_special_files` 的 `wake.token` 兩組同時斷言新欄位。
   - spec 6.1：wake token 一項補上 `wake_token_error`（目錄的情況與固定的那一句）、index 欄位值不是文字時寫進報告、新增輸出編碼一項，修訂紀錄同步；zhtw-mcp 的 issue 數維持 88。
+  - 9625f0d（scoped re-review）：M3 的測試加入低位 surrogate `\udc80`，只認高位範圍的 pattern 變異現在會被抓到；`last_enum_at` 無法解析時的文字敘述更正為實際輸出 `never enumerated`（行為不變）。
   - de2483f（controller 追加裁決）：`wake_token_error` 有值時，文字輸出的 `wake` 那一行改為 `wake token: present but unusable (see below)`，不再說 launcher 會取代 token；其他 `unusable` 的情況維持原句；JSON 欄位、wake 狀態與 exit code 不變。`test_doctor_wake_and_log.py` 因此再加 4 個（目錄與三個維持原句的情況）。
 - r11（2026-10-11）：依 codex-reviewer 對 Task 12 審查的 Minor 1（裁決 A2）修正 Task 10。
   - 問題：Task 12 之後 `open_capped_log` 拒絕不是一般檔案的 `logs/worker.log`（FIFO、裝置、指向 `/dev/null` 的符號連結等），`spawn_detached` 失敗、`try_launch` 回 `spawn_failed` 並清掉 token，pending work 留著、每個 hook 重試，卻沒有 log 可寫，`doctor` 只顯示沒有紀錄。
