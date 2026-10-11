@@ -13,7 +13,11 @@ TIMEOUT_SECONDS = 10
 
 # (id, path under the state dir, how the JSON report must look)
 PLACES = [
-    ("wake_token", "wake.token", lambda report: report["wake"]["state"] == "unusable" and report["state"] == "clean"),
+    (
+        "wake_token", "wake.token",
+        lambda report: report["wake"]["state"] == "unusable" and report["state"] == "clean"
+        and report["wake_token_error"] is None,
+    ),
     (
         "worker_log", "logs/worker.log",
         lambda report: report["log_events"] == [] and report["state"] == "clean"

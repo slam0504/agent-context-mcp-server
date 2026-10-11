@@ -501,3 +501,74 @@ def test_a_launch_with_an_appendable_worker_log_spawns_and_doctor_reports_no_pro
     assert (project.layout.logs_dir / LOG_NAME).exists()
     report = collect(project.load(), clock=clock)
     assert report.worker_log_error is None and report.wake.state == "worker"
+
+
+# --- a wake.token the launcher cannot install over (os.replace onto a directory fails) --------------------
+
+TOKEN_PROBLEM = "wake.token is a directory; launchers cannot install a token, so automatic detached workers cannot start"
+
+
+def _put_token_path(project, tmp_path, kind):
+    project.state_dir.mkdir(parents=True, exist_ok=True)
+    path = project.layout.wake_token
+    if kind == "directory":
+        path.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(path)
+    else:
+        assert kind == "symlink_to_directory", kind
+        (tmp_path / "elsewhere").mkdir()
+        path.symlink_to(tmp_path / "elsewhere")
+
+
+def test_a_wake_token_that_is_a_directory_stops_every_launch_and_doctor_says_so(
+    project, clock, tmp_path, put_marker, make_db, popen_calls,
+):
+    _put_token_path(project, tmp_path, "directory")
+
+    with pytest.raises(IsADirectoryError):
+        _launch_for_real(project, clock, put_marker, make_db)
+
+    assert popen_calls == [] and project.layout.wake_token.is_dir() and not project.layout.wake_token.is_symlink()
+    assert pending_summary(project.layout).incremental_work == 1
+    report = collect(project.load(), clock=clock)
+    assert report.wake_token_error == TOKEN_PROBLEM
+    assert json.loads(render_json(report))["wake_token_error"] == TOKEN_PROBLEM
+    assert TOKEN_PROBLEM in render_text(report).splitlines()
+    # The wake state, the observed state and the exit code are what they were before the field existed.
+    assert (report.wake.state, report.state, report.reason, exit_code(report)) == ("unusable", "requested", "dirty_markers", 0)
+    assert report.worker_log_error is None
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink_to_directory"])
+def test_a_wake_token_the_launcher_replaces_is_not_a_problem_and_the_launch_spawns(
+    project, clock, tmp_path, put_marker, make_db, popen_calls, kind,
+):
+    _put_token_path(project, tmp_path, kind)
+    before = collect(project.load(), clock=clock)
+    assert before.wake.state == "unusable" and before.wake_token_error is None
+
+    outcome, lines = _launch_for_real(project, clock, put_marker, make_db)
+
+    assert outcome == "spawned" and len(popen_calls) == 1 and lines == []
+    assert not project.layout.wake_token.is_symlink() and project.layout.wake_token.is_file()
+    assert (tmp_path / "elsewhere").is_dir() or kind == "fifo"
+    after = collect(project.load(), clock=clock)
+    assert after.wake.state == "worker" and after.wake_token_error is None
+    assert json.loads(render_json(after))["wake_token_error"] is None
+    assert "launchers cannot install a token" not in render_text(after)
+
+
+@pytest.mark.parametrize("code", [errno.EACCES, errno.ELOOP, errno.EIO])
+def test_a_wake_token_that_cannot_be_examined_is_not_claimed_to_be_a_directory(project, clock, code, monkeypatch):
+    project.state_dir.mkdir(parents=True)
+    real = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        if Path(path).name == "wake.token":
+            raise OSError(code, os.strerror(code))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+    assert collect(project.load(), clock=clock).wake_token_error is None

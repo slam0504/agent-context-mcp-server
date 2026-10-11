@@ -64,6 +64,13 @@ _LOG_LINE_LIMIT = 300
 # and every hook retries without a log to show for it. Manual reconcile and rebuild never spawn.
 WORKER_LOG_NOT_REGULAR = "worker.log is not a regular file; automatic detached workers cannot start"
 
+# try_launch installs the token with os.replace, which cannot put a file over a directory: it raises
+# inside the guard, the spawner is never reached, and every hook fails the same way. A FIFO, a device
+# and a symlink (even to a directory) at that path are simply replaced.
+WAKE_TOKEN_IS_DIRECTORY = (
+    "wake.token is a directory; launchers cannot install a token, so automatic detached workers cannot start"
+)
+
 COOLDOWN_ADVICE = (
     "No worker is handling the pending work right now: the wake cooldown is holding launchers back "
     "because the state directory could not record the last run. Check the permissions, the filesystem "
@@ -166,6 +173,7 @@ class DoctorReport:
     pending: PendingReport | None
     pending_error: str | None
     wake: WakeReport
+    wake_token_error: str | None
     log_events: tuple[LogEvent, ...]
     worker_log_error: str | None
     source_roots: tuple[RootEnumeration, ...]
@@ -223,6 +231,7 @@ def collect(config: AppConfig, *, clock: Clock) -> DoctorReport:
         pending=pending,
         pending_error=pending_error or unreadable_detail,
         wake=wake,
+        wake_token_error=_wake_token_error(layout),
         log_events=_log_events(layout),
         worker_log_error=_worker_log_error(layout),
         source_roots=roots,
@@ -292,6 +301,16 @@ def _wake_report(layout: StateLayout, stale_seconds: int, now: datetime) -> Wake
         state = "cooldown_expired" if token.cooldown else "worker_expired"
         remaining = 0.0
     return WakeReport(state, token.created_at, token.owner_pid, _rounded(age), stale_seconds, _rounded(remaining))
+
+
+def _wake_token_error(layout: StateLayout) -> str | None:
+    """WAKE_TOKEN_IS_DIRECTORY when wake.token itself is a directory. lstat, so a symlink to a
+    directory (which os.replace replaces) is not one; a path that cannot be examined is None."""
+    try:
+        mode = os.lstat(layout.wake_token).st_mode
+    except OSError:
+        return None
+    return WAKE_TOKEN_IS_DIRECTORY if stat.S_ISDIR(mode) else None
 
 
 # --- worker.log -----------------------------------------------------------------------------------
@@ -699,6 +718,8 @@ def render_text(report: DoctorReport) -> str:
             f"requests={pending.requests} processing={pending.processing} corrupt={pending.corrupt}"
         )
     lines.extend(_wake_lines(report.wake))
+    if report.wake_token_error is not None:
+        lines.append(report.wake_token_error)
     if report.worker_log_error is not None:
         lines.append(report.worker_log_error)
     if report.log_events:

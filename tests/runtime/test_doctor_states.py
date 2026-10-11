@@ -63,6 +63,7 @@ def _expected(project, clock, **changes):
             "state": "none", "created_at": None, "owner_pid": None, "age_seconds": None, "stale_seconds": 60,
             "remaining_seconds": None,
         },
+        "wake_token_error": None,
         "log_events": [],
         "worker_log_error": None,
         "source_roots": [{
