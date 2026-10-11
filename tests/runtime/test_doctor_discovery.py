@@ -115,6 +115,7 @@ def test_a_repo_that_disappeared_from_a_complete_discovery_is_vanished_with_the_
     assert entry.main_checkout_relative == "repo-a" and entry.scan_root_id == "scan"
     assert discovery.complete is True and discovery.observed_repos == 0
     assert (discovery.new, discovery.ownership_changed) == ((), ())
+    assert any("`agent-context reconcile`" in suggestion for suggestion in collect(world, clock=clock).suggestions)
 
 
 def test_a_repo_that_cannot_be_seen_because_its_scan_root_is_unreadable_is_not_called_vanished(world, tmp_path, clock):
@@ -230,6 +231,7 @@ def test_a_repo_now_observed_through_another_scan_root_is_ownership_changed_with
     [as_json] = json.loads(render_json(collect(wider, clock=clock)))["discovery"]["ownership_changed"]
     assert (as_json["previous_scan_root_id"], as_json["previous_main_checkout_relative"]) == ("z-scan", "repo-a")
     assert (discovery.new, discovery.vanished) == ((), ())
+    assert any("`agent-context reconcile`" in suggestion for suggestion in collect(wider, clock=clock).suggestions)
 
 
 @pytest.mark.parametrize(
@@ -319,6 +321,22 @@ def test_every_source_root_shows_the_time_since_its_last_enumeration(world, tmp_
     text = render_text(report)
     assert "approved-memory: 3.0h ago (ok)" in text
     assert "45s ago (error)" in text
+
+
+def test_a_source_root_the_index_knows_but_the_configuration_no_longer_plans_is_still_listed(world, clock):
+    conn = sqlite3.connect(world.local.db_path)
+    conn.execute(
+        "INSERT INTO source_roots VALUES ('retired-root', 'approved_memory', 'ok', ?)",
+        (format_utc(clock.now() - timedelta(seconds=45)),),
+    )
+    conn.commit()
+    conn.close()
+
+    report = collect(world, clock=clock)
+
+    [retired] = [root for root in report.source_roots if root.source_root_id == "retired-root"]
+    assert (retired.last_enum_status, retired.age_seconds) == ("ok", 45.0)
+    assert "  retired-root: 45s ago (ok)" in render_text(report).splitlines()
 
 
 def test_a_timestamp_that_cannot_be_read_is_unknown_not_an_error(world, clock):

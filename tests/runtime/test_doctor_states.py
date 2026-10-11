@@ -467,3 +467,13 @@ def test_a_discovery_identity_violation_is_exit_3_whatever_the_state(project, cl
     assert json.loads(render_json(violated))["exit_code"] == 3
     assert "identity invariant violated: two locations hash alike" in render_text(violated)
     assert render_text(violated).splitlines()[0] == "state: clean"
+
+
+def test_the_text_report_lists_the_failed_sources_of_a_track(project, clock):
+    _build(project, clock)
+    write_status(project.layout, _idle(full_sync=_failed_track(clock)))
+
+    text = render_text(collect(project.load(), clock=clock))
+
+    assert "  reason: transaction_failed (boom)" in text.splitlines()
+    assert "  failed_sources: src-a, src-b" in text.splitlines()

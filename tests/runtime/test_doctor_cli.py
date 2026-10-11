@@ -15,9 +15,19 @@ from agent_context.store import sync
 
 @pytest.fixture(autouse=True)
 def no_worker(monkeypatch):
-    """doctor never starts anything; if it ever tried, the test would see it here."""
-    calls: list[str] = []
-    monkeypatch.setattr(worker, "spawn_detached", lambda config_args, layout: calls.append)
+    """doctor never starts anything; if it ever tried, the test would see it here: one entry when
+    the spawner factory is asked for, one more when the spawner it returns is called."""
+    calls: list[tuple[str, ...]] = []
+
+    def factory(config_args, layout):
+        calls.append(("factory",))
+
+        def spawn(token_id):
+            calls.append(("spawn", token_id))
+
+        return spawn
+
+    monkeypatch.setattr(worker, "spawn_detached", factory)
     return calls
 
 

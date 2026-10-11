@@ -214,6 +214,14 @@ def test_the_newest_lines_win_when_there_are_more_than_the_limit(project, clock)
     assert events[0][1].endswith("#5") and events[-1][1].endswith(f"#{LOG_EVENT_LIMIT + 4}")
 
 
+def test_the_limit_counts_events_not_lines(project, clock):
+    events = "".join(f"t pid=1 wake cooldown of 60s installed #{n}\n" for n in range(3))
+    other = "".join(f"t pid=1 worker started token=a sid={n}\n" for n in range(LOG_EVENT_LIMIT + 5))
+    _write_log(project, events + other)
+
+    assert [line[-2:] for _, line in _events(project, clock)] == ["#0", "#1", "#2"]
+
+
 def test_only_the_tail_of_a_large_log_is_read_and_a_cut_first_line_is_dropped(project, clock):
     filler = "x" * 200 + "\n"
     head = "t pid=1 wake cooldown of 60s installed #old\n"
@@ -258,6 +266,12 @@ def test_a_long_line_is_shortened_and_bytes_that_are_not_text_do_not_matter(proj
 
     assert [category for category, _ in events] == ["cooldown", "repair"]
     assert len(events[0][1]) == 300
+
+
+def test_bytes_that_are_not_utf8_become_the_replacement_character_and_are_not_dropped(project, clock):
+    _write_log(project, "", raw=b"t pid=1 wake cooldown \xff\xfe of 60s installed\n")
+
+    assert _events(project, clock) == [("cooldown", "t pid=1 wake cooldown \ufffd\ufffd of 60s installed")]
 
 
 def test_the_rotated_backup_is_not_read(project, clock):
