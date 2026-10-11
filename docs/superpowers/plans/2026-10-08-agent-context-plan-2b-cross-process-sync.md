@@ -14038,10 +14038,10 @@ Part C 的順序是 Task 11 → Task 12 → Task 10。Task 12（狀態檔特殊�
 | Task／階段 | 新增測試 | 其中 | 全套（Task 11 結束時為 1632 個） |
 |---|---|---|---|
 | Task 12：特殊檔案防護 | 32 | `test_special_files` 32；改動 3 個既有測試檔的 status 讀取注入點（斷言不變） | 1664 |
-| Task 10 階段 1：報告內容與唯讀 | 133 | `test_doctor_states` 29、`test_doctor_wake_and_log` 67、`test_doctor_discovery` 20、`test_doctor_readonly` 17 | 1797 |
-| Task 10 階段 2：CLI 與特殊檔案 | 20 | `test_doctor_cli` 10、`test_doctor_special_files` 10 | 1817 |
+| Task 10 階段 1：報告內容與唯讀 | 153 | `test_doctor_states` 31、`test_doctor_wake_and_log` 75、`test_doctor_discovery` 30、`test_doctor_readonly` 17 | 1817 |
+| Task 10 階段 2：CLI 與特殊檔案 | 22 | `test_doctor_cli` 12、`test_doctor_special_files` 10 | 1839 |
 
-另以變異檢查確認關鍵斷言有效：對 `doctor.py` 的 43 處核心邏輯各植入一個錯誤，全部被測試抓到。涵蓋：exit code（失敗、`unavailable` 各一、identity invariant 不回 3、JSON 的 `exit_code` 寫死）；wake token（worker 與 cooldown 對調、存活的等號邊界、剩餘時間不用距離、過期後剩餘時間不為 0、`stat` 失敗與路徑不在目錄內的分類）；discovery（baseline 永遠成立或只看 manifest、無 baseline 仍報新增、scan root 讀不到仍判定消失、不報消失、歸屬改變忽略相對路徑或忽略 scan root 或把 `ambiguous` 算進去、`ambiguous` 受 baseline 限制）；log（尾端窗口不丟被截斷的第一行、不限筆數、取最舊的、新到舊、不截長行、整檔讀取、缺檔就拋、`repair` 或 `spawn` 分類遺失）；status（讀不到當成損壞、不存在當成有檔案、舊的 `status_corrupt` 建議、`stale_worker` 建議缺字）；pending 的 `OSError` 不攔截、設定有但 index 沒有的 root 被漏掉、時間差正負相反或未來時間被夾成 0；cooldown 建議漏掉或套到一般 token；唯讀（取得 writer lock、建立 `logs/`、建立 `state_dir`、對非 `ok` 的 DB 再開 reader）。第一輪有 3 個存活（只差 `scan_root_id` 的歸屬改變、未來時間戳、`wake.token` 的 `stat` 失敗），補了對應測試後全部被抓到。codex-reviewer 的審查之後另對新增的部分做 9 處：log 窗口一律丟第一行或從不丟、`read_regular_file` 以阻塞方式開檔或不檢查 `fstat`、`open_capped_log` 阻塞開檔或不檢查 `fstat`（含已有讀端的 FIFO）、DB 路徑是 FIFO 仍當成檔案、`read_token`／`read_status` 改回直接讀取，全部被抓到。裁決 A2 之後另對 `worker_log_error` 做 15 處：永遠 `null`、永遠有值、檔案不存在時有值、`stat` 失敗時有值、訊息少了「automatic」或分號變逗號、不解析符號連結、只認 FIFO、不認目錄、文字輸出少了那一行或加了字首、報告不帶這個欄位、欄位會改變 exit code、會改變 observed state、會讓 `log_events` 變成非空，全部被抓到。
+另以變異檢查確認關鍵斷言有效：對 `doctor.py` 的 43 處核心邏輯各植入一個錯誤，全部被測試抓到。涵蓋：exit code（失敗、`unavailable` 各一、identity invariant 不回 3、JSON 的 `exit_code` 寫死）；wake token（worker 與 cooldown 對調、存活的等號邊界、剩餘時間不用距離、過期後剩餘時間不為 0、`stat` 失敗與路徑不在目錄內的分類）；discovery（baseline 永遠成立或只看 manifest、無 baseline 仍報新增、scan root 讀不到仍判定消失、不報消失、歸屬改變忽略相對路徑或忽略 scan root 或把 `ambiguous` 算進去、`ambiguous` 受 baseline 限制）；log（尾端窗口不丟被截斷的第一行、不限筆數、取最舊的、新到舊、不截長行、整檔讀取、缺檔就拋、`repair` 或 `spawn` 分類遺失）；status（讀不到當成損壞、不存在當成有檔案、舊的 `status_corrupt` 建議、`stale_worker` 建議缺字）；pending 的 `OSError` 不攔截、設定有但 index 沒有的 root 被漏掉、時間差正負相反或未來時間被夾成 0；cooldown 建議漏掉或套到一般 token；唯讀（取得 writer lock、建立 `logs/`、建立 `state_dir`、對非 `ok` 的 DB 再開 reader）。第一輪有 3 個存活（只差 `scan_root_id` 的歸屬改變、未來時間戳、`wake.token` 的 `stat` 失敗），補了對應測試後全部被抓到。codex-reviewer 的審查之後另對新增的部分做 9 處：log 窗口一律丟第一行或從不丟、`read_regular_file` 以阻塞方式開檔或不檢查 `fstat`、`open_capped_log` 阻塞開檔或不檢查 `fstat`（含已有讀端的 FIFO）、DB 路徑是 FIFO 仍當成檔案、`read_token`／`read_status` 改回直接讀取，全部被抓到。裁決 A2 之後另對 `worker_log_error` 做 15 處：永遠 `null`、永遠有值、檔案不存在時有值、`stat` 失敗時有值、訊息少了「automatic」或分號變逗號、不解析符號連結、只認 FIFO、不認目錄、文字輸出少了那一行或加了字首、報告不帶這個欄位、欄位會改變 exit code、會改變 observed state、會讓 `log_events` 變成非空，全部被抓到。實作之後的程式碼審查（Opus，b1b1286..e632bee）與 codex-reviewer 裁決（msg 1253）的修正輪另做 20 處：`no_worker` 只呼叫 spawner 工廠或連 spawner 一起呼叫各一（原本的 fixture 對前者不會失敗）、事件上限先於分類套用、不列出 index 記得但設定不再列舉的 root、discovery 建議只看 `new` 或漏掉 `vanished` 或漏掉 `ownership_changed`、文字輸出少了 `failed_sources` 那一行、log 解碼 `errors="replace"` 改成 `"ignore"`、文字或 JSON 其中一種輸出少了 surrogate 替換、`wake_token_error` 改用 `os.stat` 或改成「不是一般檔案」或文字輸出少了那一行、型別檢查接受任何型別或漏掉 `last_enum_at` 或 `common_dir` 的檢查、heartbeat 或列舉時間仍加 `ago` 或 `_since` 一律加 `ago`，全部被抓到。
 
 **相對骨架補上的細節（不改變任何契約）**
 - Task 10 新增 `runtime/doctor.py`、修改 `cli.py`；Task 12 修改共用讀取點（`statefiles.read_regular_file`、`status.py`、`wake.py`、`worklog.py`、`observe.py`，見下方偏離第 9 點）。兩者都沒有 sidecar 檔、沒有新設定。`doctor.py` 在頂層 import `pipeline`（為了 discovery），所以不在 `test_runtime_import_layering.py` 的清單內；`cli.py` 只在 `_run_doctor_command` 內 import 它，`test_importing_the_cli_does_not_load_doctor_or_the_sync_core` 固定這一點。
@@ -14063,6 +14063,13 @@ Part C 的順序是 Task 11 → Task 12 → Task 10。Task 12（狀態檔特殊�
 9. **共用的讀取點也改了，且獨立成 Task 12**（codex-reviewer 審查，Medium；再審查要求拆 Task）。`doctor` 讀 `wake.token`／`worker.log`／DB 時若路徑是 FIFO 會永遠等下去；調查發現同樣的讀取點被 hook launcher、worker 與 coordinator 共用，修在共用處（一個非阻塞的 regular-file 讀取 helper，加上 `open_capped_log` 與 DB 路徑判定各一處），而不是只在 `doctor` 內另寫一份。這改變了 Part A／B 程式碼的行為：FIFO、裝置、目錄在這些路徑上一律視為「讀不到」（`status.json` → `StatusUnreadableError`，不覆寫；`wake.token` → 視為沒有 token，由下一個 launcher 取代；`worker.log` → 不寫 log；DB → `unrecognized`）；一般檔案與指向一般檔案的符號連結不受影響。三個既有測試檔的 `Path.read_bytes` 注入點因此改到 `status.read_regular_file`，斷言不變。`pending.py` 的各個讀取本來就先檢查 `is_file()`，沒有改。保證的前提是路徑的類型沒有被同時換掉（見下方殘餘風險）。
 
 10. **`logs/worker.log` 不是一般檔案時，報告多一個結構化欄位 `worker_log_error`**（codex-reviewer 對 Task 12 審查的 Minor 1，裁決 A2）。Task 12 之後 `open_capped_log` 拒絕非一般檔案（FIFO、裝置、目錄、指向 `/dev/null` 的符號連結），`spawn_detached` 失敗，`try_launch` 回 `spawn_failed` 並清掉自己的 token，pending work 留著，每個 hook 再試一次，卻沒有任何 log 可寫；`doctor` 原本只顯示「沒有紀錄」，操作者看不出哪裡不對。現在這種情況下 `worker_log_error` 是固定的一句 `worker.log is not a regular file; automatic detached workers cannot start`（JSON 的欄位與文字輸出的獨立一行同一句），其餘情況為 `null`。分類：用 `os.stat` 判斷（解析符號連結，與 `open_capped_log` 的 `open` 看到同一個目標）；一般檔案與不存在（含指向不存在目標的符號連結：`O_CREAT` 會建立目標，測試以真實的 `spawn_detached` 確認）為 `null`；存在但不是一般檔案（指向 FIFO、目錄或 `/dev/null` 的符號連結也算）為該句；`stat` 本身失敗（EACCES、ELOOP、EIO）也是 `null`，因為這時只知道查不到、不知道它是什麼，而那句話的前半是事實陳述，不能憑猜測說出口。文字說「automatic detached workers」而不是「workers」，因為手動 `reconcile`／`rebuild` 不經過 `spawn_detached`，不受影響。observed state、exit code（`requested` 仍是 0）與 `log_events`（維持空 list）都不變，問題只透過這個欄位顯示。
+11. **`wake.token` 本身是目錄時，報告多一個結構化欄位 `wake_token_error`**（Task 10 程式碼審查的 Minor 1，codex-reviewer 裁決 M1，msg 1253）。`try_launch` 以 `os.replace` 安裝 token，檔案不能放到目錄上，`IsADirectoryError` 在 guard lock 內拋出，spawner 不會被呼叫，每個 hook 都以同一個方式失敗，自動啟動的 detached worker 永遠起不來；`doctor` 原本卻報告 `wake` 為 `unusable`、文字說「the next launcher replaces it」、observed state `requested`、exit 0，建議與事實相反（與 A2 同一類：路徑類型讓自動 worker 無聲停擺）。現在 `wake_token_error` 是固定的一句 `wake.token is a directory; launchers cannot install a token, so automatic detached workers cannot start`（JSON 欄位與文字輸出的獨立一行同一句），其餘為 `null`。判斷用 `os.lstat` 加 `S_ISDIR`，只認直接是目錄：FIFO、裝置，以及指向目錄的符號連結都會被 `os.replace` 取代並成功 spawn（codex 與測試都以真實的 `try_launch` 與 `spawn_detached` 確認），`os.stat` 或 `is_dir()` 會把可恢復的符號連結誤報成問題。`wake` 狀態（仍是 `unusable`）、observed state 與 exit code 依裁決不變。**已知的不一致，待確認**：這個情況下 `wake` 區段那一行仍寫著「the next launcher replaces it」，緊接著的 `wake_token_error` 那一行說明它做不到；因為裁決要求 wake 狀態不變，這一輪沒有改那一行的文字。
+
+12. **輸出邊界把 lone surrogate 換成 U+FFFD**（Minor 3，裁決 M3）。可解析的 `status.json` 可以帶 lone surrogate（`last_message` 的 JSON 跳脫 `\ud800`；本工具自己的寫入會先換成 U+FFFD，只有手動編輯或外來寫入者會產生），原本 `doctor` 在嚴格 UTF-8 的 stdout 以 `UnicodeEncodeError` 中斷，兩種格式都是。`render_text` 與 `render_json` 對最終字串把 U+D800 到 U+DFFF 換成 U+FFFD，其他 Unicode 原樣保留；沒有改用 `ensure_ascii=True` 或 `errors="backslashreplace"`，因為前者讓非 ASCII 的路徑與訊息變得難讀，後者要改 CLI 的 stdout 設定而且只救一個出口。Linux 上不是 UTF-8 的目錄名稱是否也會走到這條路徑沒有驗證（macOS 的 APFS 拒絕這種名稱）。
+
+13. **index 欄位型別在讀取時檢查**（Minor 4，裁決 M4；原本是殘餘風險，裁決改為修正）。手動改過的 index 仍會被分類為 `ok`，其中 `source_roots` 或 `repos` 的欄位若是 BLOB，會在排序（`source_root_id`）或 JSON 序列化（`last_enum_status`）才以 `TypeError` 中斷。`_read_index` 現在在轉成報告值時逐欄檢查（9 個欄位），不符就收斂成 `index_error`，baseline 為 `unavailable`，兩種輸出照常完整。行為改變：`last_enum_at` 是 BLOB 時原本顯示「尚未列舉」，現在是 `index_error`；文字內容無法解析的時間戳仍然是「未知」。
+
+14. **其餘修正輪的測試調整**（Minor 5、6、7，裁決 M5–M7）。`test_doctor_cli.py` 的 `no_worker` fixture 原本是 `lambda config_args, layout: calls.append`，回傳綁定方法卻不呼叫，`no_worker == []` 不可能失敗；現在記錄工廠與 spawner 兩種呼叫，並以變異確認（只呼叫工廠、連 spawner 一起呼叫都會失敗）。變異檢查找到的 6 個存活者中，5 個補了測試（事件上限在分類之後、不再設定的 root 仍列出、`vanished` 與 `ownership_changed` 的 discovery 建議、`failed_sources` 文字行、非 UTF-8 的 log 位元組變成 U+FFFD）；第 6 個 `sort_keys` 依裁決不補。未來的 heartbeat 與列舉時間原本寫成「in the future ago」，現在寫成 `Ns in the future`，測試比對整行；未來的時間跨度仍不換算成分、時、日（純外觀，沒有裁決要求）。
 
 **未驗證項目與剩餘風險（明列）**
 - **DB 路徑的 `stat` 與 sqlite 開檔之間的替換窗口**：`classify_db` 確認是 regular file 之後，`schema.open_reader` 才以路徑開檔；兩步之間被換成 FIFO 仍會卡住（codex-reviewer 以替換探針重現）。這一輪不加有時間上限的 sqlite 開檔，Task 12 的保證與所有相關文字都限定為「路徑類型穩定時」。
@@ -14071,7 +14078,8 @@ Part C 的順序是 Task 11 → Task 12 → Task 10。Task 12（狀態檔特殊�
 - `is_file()` 檢查與 `pending.py` 讀取之間被換成 FIFO 的競爭窗口沒有處理（需要有人在毫秒內替換 pending 檔案，且最壞結果是該次讀取等待）；`wake.lock`／`writer.lock` 是 FIFO 時 `open` 以 `OSError` 失敗而不是等待，沒有另外處理。
 - 真實檔案系統的 EIO／EACCES 只以 monkeypatch 或換掉目錄來注入（`status.json` 讀取失敗、`dirty/` 變成檔案），沒有在真實故障的檔案系統上驗證。
 - `observe()` 本身仍會讓 pending census 的 `OSError` 往外拋；Plan 3／4 的 reader（hook、MCP、search CLI）若直接呼叫它，需要自己處理（偏離第 1 點）。
-- `logs/worker.log` 是一般檔案卻沒有寫入權限，或 `stat` 失敗（EACCES、ELOOP、EIO）時，`spawn_detached` 同樣會失敗，但 `worker_log_error` 是 `null`：前者需要預測 `open` 會不會成功（`os.access` 與實際的 `open` 可能不一致），後者不知道它是什麼。這兩種情況仍然只看得到 hook 一直沒有啟動 worker，沒有被這個欄位點名。
+- `logs/worker.log` 是一般檔案卻沒有寫入權限，或 `stat` 失敗（EACCES、ELOOP、EIO，以及 `logs/` 本身不是目錄的 ENOTDIR：此時 `open_capped_log` 的 `mkdir` 以 `FileExistsError` 失敗，審查者以 `logs/` 是 FIFO 重現）時，`spawn_detached` 同樣會失敗，但 `worker_log_error` 是 `null`：前者需要預測 `open` 會不會成功（`os.access` 與實際的 `open` 可能不一致），後者不知道它是什麼。這兩種情況仍然只看得到 hook 一直沒有啟動 worker，沒有被這個欄位點名。
+- **pending 普查在 `collect` 路徑上做兩次**（`observe` 與 `_read_pending` 各一次；brief 要求兩者是獨立的快照），而且每個 marker 都完整讀取（既有的 `pending.py` 行為）。審查者量到 20,000 個 marker 加一個 50 MB 的 marker 約 29 秒、160 MB RSS；那次量測與 3.13 的全套測試同時執行，數字有雜訊，只能當量級參考。這不是正確性問題，這一輪也不動 Plan 3／4 共用的 `observe` 路徑；列為後續效能工作（例如 `doctor` 重用 `observe` 的普查結果，或 marker 只讀取判定所需的部分），需要時另開票。
 - `RepoEntry` 的 `previous_*` 欄位在 `new`／`vanished`／`ambiguous` 的 JSON 裡是 `null`；只有 `ownership_changed` 會填。腳本不應依賴它們的存在與否區分類別。
 
 ### Task 11：損壞 status 修復與 state I/O cooldown
@@ -16238,7 +16246,7 @@ git commit -m "Stop state-file readers from blocking on special files" -m "A FIF
 
 ### Task 10：`doctor`
 
-`doctor` 把前面各 Task 留下的狀態一次呈現出來：observed state 與原因、兩條 track、pending work、wake token（worker token 與 cooldown 分開）、worker log 的近期紀錄（以及 `worker.log` 不是一般檔案、自動啟動的 detached worker 因此無法啟動的問題）、各 source root 的列舉時間，以及 discovery 與 DB repo manifest 的差異。它是 reader（spec 6.7）：唯讀、不取得任何 lock、不修復任何東西。展開時的依據是 spec 6.1、6.4、6.7、6.10、3.3 與 C14、C19、C24；Part C 的細節與偏離見上方「Part C 展開說明（Task 10）」。
+`doctor` 把前面各 Task 留下的狀態一次呈現出來：observed state 與原因、兩條 track、pending work、wake token（worker token 與 cooldown 分開）、worker log 的近期紀錄（以及 `worker.log` 不是一般檔案、`wake.token` 本身是目錄這兩種讓自動啟動的 detached worker 無法啟動的問題）、各 source root 的列舉時間，以及 discovery 與 DB repo manifest 的差異。它是 reader（spec 6.7）：唯讀、不取得任何 lock、不修復任何東西。展開時的依據是 spec 6.1、6.4、6.7、6.10、3.3 與 C14、C19、C24；Part C 的細節與偏離見上方「Part C 展開說明（Task 10）」。
 
 **前置：** 本 Task 依賴 Task 12（`read_token`、`read_status`、`open_capped_log`、`classify_db` 在路徑類型穩定時已不會被 FIFO 等特殊檔案卡住）；`test_doctor_special_files.py` 在沒有 Task 12 的樹上會逾時失敗。
 
@@ -16252,9 +16260,9 @@ git commit -m "Stop state-file readers from blocking on special files" -m "A FIF
 
 **Interfaces:**
 - Produces（`agent_context.runtime.doctor`）：
-  - `DoctorReport`（`@dataclass(frozen=True)`，欄位都是凍結的資料型別或 tuple）：`generated_at`、`state`、`reason`、`status_generation`、`state_dir`、`db_path`、`db_state`（`missing`／`ok`／`older`／`newer`／`unrecognized`）、`index_error`、`status`（`file` 為 `ok`／`absent`／`corrupt`／`unreadable`，另有 `state`／`operation`／`run_id`／`heartbeat_age_seconds`）、`full_sync`／`incremental`（`last_result`／`consecutive_failures`／`next_retry_after`／`reason`／`message`／`failed_sources`；`status.json` 讀不到時為 `None`）、`pending`（`full_sync_work`／`incremental_work`／`corrupt`／`processing`／`requests`／`oldest_created_at`；目錄無法列舉時為 `None`，原因在 `pending_error`）、`wake`（`state` 為 `none`／`worker`／`cooldown`／`worker_expired`／`cooldown_expired`／`unusable`，另有 `created_at`／`owner_pid`／`age_seconds`／`stale_seconds`／`remaining_seconds`）、`log_events`（`category` 為 `spawn`／`cooldown`／`repair`，加上 `line`）、`worker_log_error`（`str | None`：`logs/worker.log` 存在但不是一般檔案時是 `WORKER_LOG_NOT_REGULAR` 那一句，其餘為 `null`）、`source_roots`（`source_root_id`／`kind`／`last_enum_status`／`last_enum_at`／`age_seconds`）、`discovery`（`baseline` 為 `present`／`none`／`unavailable`，`complete`、`observed_repos`、`new`／`vanished`／`ownership_changed`／`ambiguous`、`scan_root_errors`、`identity_error`、`error`）、`suggestions`（句子，指令放在反引號內）。
-  - `collect(config, *, clock) -> DoctorReport`；`exit_code(report) -> int`（C14）；`to_dict(report)`（欄位原樣加上 `exit_code`）；`render_json(report) -> str`（排序鍵、縮排、UTF-8、時間戳為 UTC ISO）；`render_text(report) -> str`。
-  - 常數 `LOG_TAIL_BYTES`（256 KiB）、`LOG_EVENT_LIMIT`（10）、`COOLDOWN_ADVICE`（cooldown 的固定建議文字）、`STATE_UNREADABLE`、`WORKER_LOG_NOT_REGULAR`（`"worker.log is not a regular file; automatic detached workers cannot start"`）。
+  - `DoctorReport`（`@dataclass(frozen=True)`，欄位都是凍結的資料型別或 tuple）：`generated_at`、`state`、`reason`、`status_generation`、`state_dir`、`db_path`、`db_state`（`missing`／`ok`／`older`／`newer`／`unrecognized`）、`index_error`（index 打不開，或 `source_roots`／`repos` 的欄位值不是 schema 規定的文字，例如被手動改成 BLOB；此時報告照常完整輸出，discovery 的 baseline 是 `unavailable`）、`status`（`file` 為 `ok`／`absent`／`corrupt`／`unreadable`，另有 `state`／`operation`／`run_id`／`heartbeat_age_seconds`）、`full_sync`／`incremental`（`last_result`／`consecutive_failures`／`next_retry_after`／`reason`／`message`／`failed_sources`；`status.json` 讀不到時為 `None`）、`pending`（`full_sync_work`／`incremental_work`／`corrupt`／`processing`／`requests`／`oldest_created_at`；目錄無法列舉時為 `None`，原因在 `pending_error`）、`wake`（`state` 為 `none`／`worker`／`cooldown`／`worker_expired`／`cooldown_expired`／`unusable`，另有 `created_at`／`owner_pid`／`age_seconds`／`stale_seconds`／`remaining_seconds`）、`wake_token_error`（`str | None`：`wake.token` 本身是目錄（以 `os.lstat` 判斷，不解析符號連結）時是 `WAKE_TOKEN_IS_DIRECTORY` 那一句，其餘為 `null`）、`log_events`（`category` 為 `spawn`／`cooldown`／`repair`，加上 `line`）、`worker_log_error`（`str | None`：`logs/worker.log` 存在但不是一般檔案時是 `WORKER_LOG_NOT_REGULAR` 那一句，其餘為 `null`）、`source_roots`（`source_root_id`／`kind`／`last_enum_status`／`last_enum_at`／`age_seconds`）、`discovery`（`baseline` 為 `present`／`none`／`unavailable`，`complete`、`observed_repos`、`new`／`vanished`／`ownership_changed`／`ambiguous`、`scan_root_errors`、`identity_error`、`error`）、`suggestions`（句子，指令放在反引號內）。
+  - `collect(config, *, clock) -> DoctorReport`；`exit_code(report) -> int`（C14）；`to_dict(report)`（欄位原樣加上 `exit_code`）；`render_json(report) -> str`（排序鍵、縮排、UTF-8、時間戳為 UTC ISO）；`render_text(report) -> str`；兩者都在輸出邊界把 lone surrogate code point 換成 U+FFFD，其他 Unicode 原樣保留。
+  - 常數 `LOG_TAIL_BYTES`（256 KiB）、`LOG_EVENT_LIMIT`（10）、`COOLDOWN_ADVICE`（cooldown 的固定建議文字）、`STATE_UNREADABLE`、`WORKER_LOG_NOT_REGULAR`（`"worker.log is not a regular file; automatic detached workers cannot start"`）、`WAKE_TOKEN_IS_DIRECTORY`（`"wake.token is a directory; launchers cannot install a token, so automatic detached workers cannot start"`）。
   - CLI：`agent-context doctor [--config-dir D] [--local-config P] [--json]`。
 - Consumes：`observe`／`classify_db`（observed state 與 DB 狀態，原樣採用，不重新判定）、`read_status`、`pending_summary`、`read_token`／`_is_live`（與 launcher 同一個 token 存活規則）、`worklog.LOG_NAME`、`pipeline.plan_run`（與 reconcile 同一份 discovery）、`schema.open_reader`／`read_meta`。
 - 輸出的 observed state 欄位在 JSON 是 `state`／`reason`（spec 6.1：腳本讀 `state` 欄位），文字輸出的第一行是 `state: <state> (<reason>)`，第二行是 `exit code: N`。
@@ -16263,10 +16271,13 @@ git commit -m "Stop state-file readers from blocking on special files" -m "A FIF
 - **一次 `collect` 的讀取順序與一致性**：先 `observe`（observed state 的唯一來源），再各自讀 `status.json`、DB 狀態、pending、token、log、index 內容，最後做 discovery。各項是獨立的唯讀快照，不保證彼此之間的一致性（writer 可能在中間完成一次執行）；這是 reader 的既有性質（spec 6.7），`doctor` 不為它加鎖。
 - **observed state 完全沿用 `observe`**；唯一的例外是 `observe` 因為 pending census 的 `OSError`（例如 `dirty/` 不是目錄、沒有讀取權限）而拋出時，`doctor` 報告 `failed`／`state_unreadable`（exit 1），並在 `pending_error` 與建議中寫出原因。這一列不在 spec 6.7 的判定表裡，只出現在 `doctor`（見「偏離」第 1 點）。
 - **`status.json` 三種異常分開顯示**：`absent`（從未寫過，兩條 track 以初始狀態顯示）、`corrupt`（讀得到但無法解析）、`unreadable`（讀不到：EIO、EACCES）。後兩種在 `observe` 都是 `failed`／`status_corrupt`（`StatusUnreadableError` 是 `StatusCorruptError` 的子類別），但建議不同：損壞時說明 repair worker 會自動啟動、`agent-context reconcile` 可以立刻修復、舊的退避資訊無法保留；讀不到時說明 writer 不會覆寫它（Task 11：只有讀得到但無法解析的檔案會被重建），要檢查權限與檔案系統。兩種情況的 `full_sync`／`incremental` 都是 `None`（內容未知，不編造）。
-- **wake token 六種狀態**：`none`；`worker`／`cooldown`（未過期，存活判定是 `wake._is_live`，與 `try_launch` 同一個函式：`abs(now - created_at) <= stale_seconds`，等號仍有效，未來時間戳以距離計算）；`worker_expired`／`cooldown_expired`（下一次觸發會取代並啟動 worker）；`unusable`（檔案存在但讀不出：損壞、欄位不全、沒有 UTC offset、`cooldown` 不是布林、路徑不是檔案或 `stat` 失敗；launcher 會視為失效並取代）。`state_dir` 本身是檔案時，token 路徑不可能存在，視為 `none`（與 `observe` 對 DB 路徑的處理一致）。`remaining_seconds` 是 `stale_seconds` 減去年齡的距離，期滿或過期為 0。文字輸出把兩種身分寫成不同的句子：`a worker is responsible for the pending work` 與 `NO worker is handling the work`。cooldown 未過期時，建議固定加上 `COOLDOWN_ADVICE`（目前沒有 worker 在處理、請檢查 `state_dir` 的權限、檔案系統與 I/O、cooldown 期滿後再重試）；過期的 cooldown 與一般 token 都不加。
+- **wake token 六種狀態**：`none`；`worker`／`cooldown`（未過期，存活判定是 `wake._is_live`，與 `try_launch` 同一個函式：`abs(now - created_at) <= stale_seconds`，等號仍有效，未來時間戳以距離計算）；`worker_expired`／`cooldown_expired`（下一次觸發會取代並啟動 worker）；`unusable`（檔案存在但讀不出：損壞、欄位不全、沒有 UTC offset、`cooldown` 不是布林、路徑不是一般檔案或 `stat` 失敗；除了路徑本身是目錄這一種（見下方 `wake_token_error`），launcher 會視為失效並取代）。`state_dir` 本身是檔案時，token 路徑不可能存在，視為 `none`（與 `observe` 對 DB 路徑的處理一致）。`remaining_seconds` 是 `stale_seconds` 減去年齡的距離，期滿或過期為 0。文字輸出把兩種身分寫成不同的句子：`a worker is responsible for the pending work` 與 `NO worker is handling the work`。cooldown 未過期時，建議固定加上 `COOLDOWN_ADVICE`（目前沒有 worker 在處理、請檢查 `state_dir` 的權限、檔案系統與 I/O、cooldown 期滿後再重試）；過期的 cooldown 與一般 token 都不加。
 - **worker log 只做有上限的尾端讀取**：以 `O_NONBLOCK` 開啟 `logs/worker.log`（唯讀、不建立）、對同一個 descriptor `fstat` 確認是 regular file，僅讀取最後 `LOG_TAIL_BYTES` 個位元組；只有窗口從行中間開始時才丟掉第一行（窗口前一個位元組不是換行才算；剛好從行首開始的第一行是完整的事件，要保留）；以 `errors="replace"` 解碼；每行截到 300 字元；只保留最近 `LOG_EVENT_LIMIT` 筆分類為 `repair`（`status.json is corrupt`、`status.json was rebuilt`、`repaired status`）、`cooldown`（含 `cooldown`）、`spawn`（`worker start took`、`spawning the worker`）的行，依時間先後排列。檔案不存在、是目錄、FIFO 或裝置、讀取失敗都是「沒有紀錄」，不拋例外、不建立 `logs/`；輪替出去的 `worker.log.1` 不讀。分類字串與寫 log 的程式碼分開維護，所以測試用真正的 `worker_main`／`run_writer` 產生三類各一筆（`test_a_slow_worker_start_...`、`test_a_repair_is_reported_...`、`test_a_cooldown_is_reported_...`），log 措辭改了會在這裡失敗。
 - **`worker.log` 不是一般檔案**（裁決 A2，見偏離第 10 點）：Task 12 之後這種 `worker.log` 讓 `spawn_detached` 失敗，每個 hook 都再試一次卻沒有 log 可寫。`worker_log_error` 是結構化欄位，不只是 `render_text` 多印一行：`logs/worker.log` 解析符號連結之後存在、卻不是一般檔案時（FIFO、裝置、目錄，以及指向它們的符號連結，例如 `/dev/null`）是 `WORKER_LOG_NOT_REGULAR`，其餘是 `null`；文字輸出把同一句單獨印成一行（不加字首），放在 wake token 之後、近期紀錄之前。分類：(1) 以 `os.stat` 判斷，與 `open_capped_log` 開檔時解析符號連結一致；(2) 指向不存在目標的符號連結等同不存在（開檔會建立目標）→ `null`；(3) `stat` 失敗（EACCES、ELOOP、EIO）→ `null`：只知道查不到，不知道它是什麼，不下結論（殘餘風險見上方）；(4) 一般檔案但 `doctor` 讀不到（mode `0o200`）→ `null`，launcher 只需要附加寫入，這影響的是 `log_events`，不是 spawn。它不改變 observed state、`exit_code` 與 `log_events`（維持空 list）；測試把加上問題前後的整份報告逐欄比對，只有這個欄位不同。
-- **各 source root 距離上次列舉的時間**：讀 `source_roots.last_enum_at`；解析不了的時間戳顯示為「未知」而不是錯誤；目前設定會列舉、但 index 還沒有紀錄的 source（例如剛出現的 repo）列為「尚未列舉」，不是 0 秒。
+- **`wake.token` 本身是目錄**（裁決 M1，codex-reviewer msg 1253；偏離第 11 點）：`try_launch` 以 `os.replace` 安裝 token，檔案不能取代目錄，`IsADirectoryError` 在 guard lock 內拋出，spawner 不會被呼叫，每個 hook 都以同一個方式失敗；而 `read_token` 讀不出目錄，所以 `wake` 區段是 `unusable`，文字說「the next launcher replaces it」，與實際相反。`wake_token_error` 是結構化欄位：`wake.token` 以 `os.lstat` 判斷（不解析符號連結）是目錄時是 `WAKE_TOKEN_IS_DIRECTORY` 那一句，其餘為 `null`；文字輸出把同一句單獨印成一行（不加字首），緊接在 wake 區段之後、`worker.log` 那一行之前。只認「直接是目錄」：FIFO、裝置，以及指向目錄的符號連結都會被 `os.replace` 取代，launcher 照常 spawn（測試以真實的 `try_launch` 與 `spawn_detached` 確認），用 `os.stat` 或 `is_dir()` 會把可恢復的符號連結誤報成問題。`lstat` 失敗（EACCES、ELOOP、EIO）為 `null`，與 `worker_log_error` 同樣不在無法判斷時下結論。`wake` 的狀態（仍是 `unusable`）、observed state 與 exit code 都不變，手動 `reconcile`／`rebuild` 不受影響。
+- **輸出邊界的 lone surrogate**（裁決 M3）：一個可解析的 `status.json` 可以帶 lone surrogate（手動編輯或外來寫入者；本工具自己的寫入會先換成 U+FFFD），`print` 到嚴格 UTF-8 的 stdout 會以 `UnicodeEncodeError` 中斷整個指令，違反「問題寫進報告、指令不中斷」。`render_text` 與 `render_json` 在產生最終字串之後，把 U+D800 到 U+DFFF 的每個 code point 換成 U+FFFD，其他 Unicode（變音符號、CJK、補充平面字元）原樣保留；`ensure_ascii` 仍是 `False`。測試經由真實 CLI 的子程序（`PYTHONIOENCODING=utf-8:strict`），因為 `capsys` 或 `StringIO` 不會重現這個錯誤。
+- **index 內容的欄位型別**（裁決 M4）：`_read_index` 把 `source_roots` 與 `repos` 的列轉成報告值時，逐一檢查它們必須是文字（可空欄位也可以是 `NULL`）；不是的（手動改成 BLOB 的 index 仍會被分類為 `ok`）就以 `TypeError("<table.column> holds bytes, not text")` 離開，由既有的 `except` 收斂成 `index_error`，baseline 為 `unavailable`，文字與 JSON 照常完整輸出。原本 BLOB 的 `source_root_id` 會在排序時以 `TypeError` 中斷整個 `collect`，BLOB 的 `last_enum_status` 會讓 `render_json` 以 `cannot serialize bytes` 中斷。涵蓋 9 個欄位（`source_roots` 的 4 個、`repos` 的 5 個），包括 `last_enum_at`：它原本在 BLOB 時被顯示成「尚未列舉」（解析失敗當成未知），現在與其他欄位一致，是 `index_error`；文字內容無法解析的時間戳仍然是「未知」。
+- **各 source root 距離上次列舉的時間**：讀 `source_roots.last_enum_at`；解析不了的時間戳顯示為「未知」而不是錯誤；時間戳比時鐘晚（heartbeat 或列舉時間）時寫成 `Ns in the future`，不加 `ago`（裁決 M7）；目前設定會列舉、但 index 還沒有紀錄的 source（例如剛出現的 repo）列為「尚未列舉」，不是 0 秒。
 - **discovery 用 `plan_run`**：和 reconcile 是同一份 discovery（`observe_repos`／`classify_repo_evidence`，含 scan root 讀不到的處理），沒有另寫一份。每次 `collect` 都重新執行，不快取；成本與一次 reconcile 的 planning 相同，在真實來源上可能要幾十秒，這對手動指令可以接受。`plan_run` 同時給出各 source 的 id，用來列出尚未列舉的 root。
 - **discovery 與 manifest 的比對**（`repos` 表）：
   - **baseline**：manifest 有任何一列，或 `meta.last_clean_generation` 已設定（一次完整且乾淨的同步，rebuild 也算，會寫下整份 manifest，所以空的 manifest 是真的「沒有 repo」）→ `present`；否則 `none`（尚無 baseline）；DB 不可用或 index 內容讀不出來 → `unavailable`（無法比對）。只有 `present` 才會產生 `new`／`vanished`／`ownership_changed`；`none` 與 `unavailable` 只列觀察到的 repo 數與 `ambiguous`，**不把任何 repo 報成新增**。
@@ -16292,7 +16303,11 @@ git commit -m "Stop state-file readers from blocking on special files" -m "A FIF
 - 真實的 `try_launch` 加 `spawn_detached`（只把 `subprocess.Popen` 換成記錄器，用來確認有沒有被呼叫），`worker.log` 在上述 5 種非一般檔案時：回 `spawn_failed`、`Popen` 沒被呼叫、wake token 被清掉、pending marker 與 `worker.log`（含符號連結的目標）原封不動、`doctor` 報告該欄位 → `test_a_launch_with_a_non_regular_worker_log_fails_to_spawn_and_doctor_says_why[5 種]`；反向，上述 6 種可附加的 `worker.log` 都回 `spawned`、`Popen` 被呼叫一次、`doctor` 的欄位為 `null`（懸空的符號連結的目標被建立）→ `test_a_launch_with_an_appendable_worker_log_spawns_and_doctor_reports_no_problem[6 種]`。兩邊一起固定「`doctor` 報告問題」與「launcher 真的起不來」是同一個條件。
 - discovery：新增、消失、scan root 讀不到不判消失、空 manifest 加乾淨基準後出現的第一批 repo 算新增、無 baseline（不報新增）、無可用 index、ambiguous（有／無 baseline、主要 checkout 被排除後轉為 ambiguous 且不算新增）、歸屬改變（真實的兩個 scan root，以及直接改 manifest 的 `scan_root_id`／`main_checkout_relative` 各一）、identity 與 `OSError`、不快取、各 root 的列舉時間、無法解析的時間戳與未來的時間戳 → `test_doctor_discovery.py`。
 - 唯讀（C19）：DB 在 `state_dir` 之外／之內 × 三種狀態目錄內容（閒置、全部損壞、忙碌）、沒有建立 lock 檔與 log、缺少的 `state_dir` 與 DB 目錄不被建立、外來／截斷／損壞／非 WAL 的 DB 完全不留痕跡、discovery 不寫 DB、writer lock 與 guard lock 被持有（同程序，且 `fcntl.flock` 被停用；另一個程序）、不干擾之後的 launcher 與 writer → `test_doctor_readonly.py`。
-- CLI：`--json`、文字、exit 0／1／2／3、不啟動 worker、不改狀態、不在 import `cli` 時載入 `doctor`，以及指向 `/dev/null` 的 `worker.log` 在兩種格式都帶出問題且 exit 仍是 0 → `test_doctor_cli.py`。
+- 真實的 `try_launch` 加 `spawn_detached`（只把 `Popen` 換成記錄器），`wake.token` 的三種路徑（裁決 M1）：目錄 → 以 `IsADirectoryError` 失敗、`Popen` 沒被呼叫、目錄與 pending marker 原封不動，`wake_token_error` 是那一句（JSON 欄位、文字整行逐字比對），`wake` 狀態仍是 `unusable`、observed state 與 exit code 不變 → `test_a_wake_token_that_is_a_directory_stops_every_launch_and_doctor_says_so`；FIFO 與指向目錄的符號連結 → `spawned`、`Popen` 一次、欄位為 `null`、符號連結的目標目錄不動、token 變成一般檔案 → `test_a_wake_token_the_launcher_replaces_is_not_a_problem_and_the_launch_spawns[2 種]`；`lstat` 失敗（EACCES、ELOOP、EIO）為 `null` → `test_a_wake_token_that_cannot_be_examined_is_not_claimed_to_be_a_directory[3 種]`；正常情況下為 `null` 另由每個 JSON 快照與 `test_doctor_special_files.py` 的 `wake.token` 兩組固定。
+- index 內容的欄位型別（裁決 M4）：9 個文字或可空欄位各放一個 BLOB，都是 `index_error`（訊息點名 `<table>.<column>`）、baseline `unavailable`、JSON 與文字照常輸出、observed state 與 exit code 不變 → `test_a_non_text_value_in_an_index_that_otherwise_works_is_an_index_error_in_both_formats[9 種]`。
+- 未來的時間戳（裁決 M7）：heartbeat 與列舉時間都寫成 `Ns in the future`，整行逐字比對，且輸出裡沒有 `in the future ago` → `test_a_heartbeat_stamped_in_the_future_is_shown_as_such_without_ago`、`test_a_timestamp_in_the_future_is_shown_as_such_not_as_zero`。
+- 變異檢查發現的缺口（裁決 M6）：事件上限在分類之後才套用（最後 10 行以上不是事件的 log）→ `test_the_limit_counts_events_not_lines`；不是 UTF-8 的位元組變成 U+FFFD 而不是被丟掉 → `test_bytes_that_are_not_utf8_become_the_replacement_character_and_are_not_dropped`；index 記得、設定不再列舉的 root 仍列出 → `test_a_source_root_the_index_knows_but_the_configuration_no_longer_plans_is_still_listed`；`vanished` 與 `ownership_changed` 也產生 discovery 建議（加進原有的兩個測試）；文字輸出保留 `failed_sources` 那一行 → `test_the_text_report_lists_the_failed_sources_of_a_track`。
+- CLI：`--json`、文字、exit 0／1／2／3、不啟動 worker、不改狀態、不在 import `cli` 時載入 `doctor`，以及指向 `/dev/null` 的 `worker.log` 在兩種格式都帶出問題且 exit 仍是 0 → `test_doctor_cli.py`。`no_worker` fixture 記錄 spawner 工廠與 spawner 兩種呼叫（原本的 `lambda` 只回傳 `calls.append` 而不呼叫，`no_worker == []` 不可能失敗），`test_doctor_starts_no_worker_and_leaves_the_state_alone` 因此真的可能失敗；`status.json` 的訊息含 lone surrogate 時，經由真實 CLI 子程序（`PYTHONIOENCODING=utf-8:strict`）兩種格式都沒有 traceback、以 U+FFFD 輸出、其他 Unicode 保留、exit code 與輸出一致 → `test_a_lone_surrogate_in_a_parseable_status_json_is_printed_as_the_replacement_character[2 種]`（裁決 M3）。
 - 特殊檔案：FIFO 與指向 FIFO 的符號連結，各放在 `wake.token`、`worker.log`、`status.json`、DB 路徑、`dirty/` 的 marker，端到端執行 `python -m agent_context.cli doctor --json`（timeout 10 秒），報告必須是 `unusable`／沒有事件／`unreadable`／`unrecognized`／被忽略 → `test_doctor_special_files.py`（10 組）。共用讀取點本身的行為與測試在 Task 12。
 
 
@@ -16366,6 +16381,7 @@ def _expected(project, clock, **changes):
             "state": "none", "created_at": None, "owner_pid": None, "age_seconds": None, "stale_seconds": 60,
             "remaining_seconds": None,
         },
+        "wake_token_error": None,
         "log_events": [],
         "worker_log_error": None,
         "source_roots": [{
@@ -16527,6 +16543,18 @@ def test_a_failed_or_partial_incremental_track_is_incremental_failed(project, cl
         status=_status_json(), incremental=_track_json(clock, result=result, failures=1),
     )
     assert code == 1 and any("reconcile --ignore-backoff" in text for text in suggestions)
+
+
+def test_a_heartbeat_stamped_in_the_future_is_shown_as_such_without_ago(project, clock):
+    _build(project, clock)
+    write_status(project.layout, _running(clock, heartbeat_age=-30))
+
+    report = collect(project.load(), clock=clock)
+
+    assert report.status.heartbeat_age_seconds == -30.0
+    lines = render_text(report).splitlines()
+    assert "status.json: ok state=running operation=reconcile heartbeat 30s in the future" in lines
+    assert "in the future ago" not in render_text(report)
 
 
 def test_a_writer_without_a_heartbeat_is_a_stale_worker_and_the_next_writer_recovers_it(project, clock):
@@ -16770,6 +16798,16 @@ def test_a_discovery_identity_violation_is_exit_3_whatever_the_state(project, cl
     assert json.loads(render_json(violated))["exit_code"] == 3
     assert "identity invariant violated: two locations hash alike" in render_text(violated)
     assert render_text(violated).splitlines()[0] == "state: clean"
+
+
+def test_the_text_report_lists_the_failed_sources_of_a_track(project, clock):
+    _build(project, clock)
+    write_status(project.layout, _idle(full_sync=_failed_track(clock)))
+
+    text = render_text(collect(project.load(), clock=clock))
+
+    assert "  reason: transaction_failed (boom)" in text.splitlines()
+    assert "  failed_sources: src-a, src-b" in text.splitlines()
 ```
 
 - [ ] **Step 2：寫 wake token 與 worker log 的測試**
@@ -16993,6 +17031,14 @@ def test_the_newest_lines_win_when_there_are_more_than_the_limit(project, clock)
     assert events[0][1].endswith("#5") and events[-1][1].endswith(f"#{LOG_EVENT_LIMIT + 4}")
 
 
+def test_the_limit_counts_events_not_lines(project, clock):
+    events = "".join(f"t pid=1 wake cooldown of 60s installed #{n}\n" for n in range(3))
+    other = "".join(f"t pid=1 worker started token=a sid={n}\n" for n in range(LOG_EVENT_LIMIT + 5))
+    _write_log(project, events + other)
+
+    assert [line[-2:] for _, line in _events(project, clock)] == ["#0", "#1", "#2"]
+
+
 def test_only_the_tail_of_a_large_log_is_read_and_a_cut_first_line_is_dropped(project, clock):
     filler = "x" * 200 + "\n"
     head = "t pid=1 wake cooldown of 60s installed #old\n"
@@ -17037,6 +17083,12 @@ def test_a_long_line_is_shortened_and_bytes_that_are_not_text_do_not_matter(proj
 
     assert [category for category, _ in events] == ["cooldown", "repair"]
     assert len(events[0][1]) == 300
+
+
+def test_bytes_that_are_not_utf8_become_the_replacement_character_and_are_not_dropped(project, clock):
+    _write_log(project, "", raw=b"t pid=1 wake cooldown \xff\xfe of 60s installed\n")
+
+    assert _events(project, clock) == [("cooldown", "t pid=1 wake cooldown \ufffd\ufffd of 60s installed")]
 
 
 def test_the_rotated_backup_is_not_read(project, clock):
@@ -17266,6 +17318,77 @@ def test_a_launch_with_an_appendable_worker_log_spawns_and_doctor_reports_no_pro
     assert (project.layout.logs_dir / LOG_NAME).exists()
     report = collect(project.load(), clock=clock)
     assert report.worker_log_error is None and report.wake.state == "worker"
+
+
+# --- a wake.token the launcher cannot install over (os.replace onto a directory fails) --------------------
+
+TOKEN_PROBLEM = "wake.token is a directory; launchers cannot install a token, so automatic detached workers cannot start"
+
+
+def _put_token_path(project, tmp_path, kind):
+    project.state_dir.mkdir(parents=True, exist_ok=True)
+    path = project.layout.wake_token
+    if kind == "directory":
+        path.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(path)
+    else:
+        assert kind == "symlink_to_directory", kind
+        (tmp_path / "elsewhere").mkdir()
+        path.symlink_to(tmp_path / "elsewhere")
+
+
+def test_a_wake_token_that_is_a_directory_stops_every_launch_and_doctor_says_so(
+    project, clock, tmp_path, put_marker, make_db, popen_calls,
+):
+    _put_token_path(project, tmp_path, "directory")
+
+    with pytest.raises(IsADirectoryError):
+        _launch_for_real(project, clock, put_marker, make_db)
+
+    assert popen_calls == [] and project.layout.wake_token.is_dir() and not project.layout.wake_token.is_symlink()
+    assert pending_summary(project.layout).incremental_work == 1
+    report = collect(project.load(), clock=clock)
+    assert report.wake_token_error == TOKEN_PROBLEM
+    assert json.loads(render_json(report))["wake_token_error"] == TOKEN_PROBLEM
+    assert TOKEN_PROBLEM in render_text(report).splitlines()
+    # The wake state, the observed state and the exit code are what they were before the field existed.
+    assert (report.wake.state, report.state, report.reason, exit_code(report)) == ("unusable", "requested", "dirty_markers", 0)
+    assert report.worker_log_error is None
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink_to_directory"])
+def test_a_wake_token_the_launcher_replaces_is_not_a_problem_and_the_launch_spawns(
+    project, clock, tmp_path, put_marker, make_db, popen_calls, kind,
+):
+    _put_token_path(project, tmp_path, kind)
+    before = collect(project.load(), clock=clock)
+    assert before.wake.state == "unusable" and before.wake_token_error is None
+
+    outcome, lines = _launch_for_real(project, clock, put_marker, make_db)
+
+    assert outcome == "spawned" and len(popen_calls) == 1 and lines == []
+    assert not project.layout.wake_token.is_symlink() and project.layout.wake_token.is_file()
+    assert (tmp_path / "elsewhere").is_dir() or kind == "fifo"
+    after = collect(project.load(), clock=clock)
+    assert after.wake.state == "worker" and after.wake_token_error is None
+    assert json.loads(render_json(after))["wake_token_error"] is None
+    assert "launchers cannot install a token" not in render_text(after)
+
+
+@pytest.mark.parametrize("code", [errno.EACCES, errno.ELOOP, errno.EIO])
+def test_a_wake_token_that_cannot_be_examined_is_not_claimed_to_be_a_directory(project, clock, code, monkeypatch):
+    project.state_dir.mkdir(parents=True)
+    real = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        if Path(path).name == "wake.token":
+            raise OSError(code, os.strerror(code))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+    assert collect(project.load(), clock=clock).wake_token_error is None
 ```
 
 - [ ] **Step 3：寫 discovery 的測試**
@@ -17390,6 +17513,7 @@ def test_a_repo_that_disappeared_from_a_complete_discovery_is_vanished_with_the_
     assert entry.main_checkout_relative == "repo-a" and entry.scan_root_id == "scan"
     assert discovery.complete is True and discovery.observed_repos == 0
     assert (discovery.new, discovery.ownership_changed) == ((), ())
+    assert any("`agent-context reconcile`" in suggestion for suggestion in collect(world, clock=clock).suggestions)
 
 
 def test_a_repo_that_cannot_be_seen_because_its_scan_root_is_unreadable_is_not_called_vanished(world, tmp_path, clock):
@@ -17505,6 +17629,7 @@ def test_a_repo_now_observed_through_another_scan_root_is_ownership_changed_with
     [as_json] = json.loads(render_json(collect(wider, clock=clock)))["discovery"]["ownership_changed"]
     assert (as_json["previous_scan_root_id"], as_json["previous_main_checkout_relative"]) == ("z-scan", "repo-a")
     assert (discovery.new, discovery.vanished) == ((), ())
+    assert any("`agent-context reconcile`" in suggestion for suggestion in collect(wider, clock=clock).suggestions)
 
 
 @pytest.mark.parametrize(
@@ -17527,6 +17652,35 @@ def test_a_manifest_row_that_differs_in_either_owner_field_is_ownership_changed(
 
 def test_a_manifest_row_that_matches_is_not_ownership_changed(world, clock):
     assert _discovery(world, clock).ownership_changed == ()
+
+
+# --- an index whose values are not what the schema says (hand-edited) -------------------------------------
+
+BLOB = b"\xff\x00blob"
+WRONG_TYPE = [
+    ("source_roots", "source_root_id"), ("source_roots", "kind"), ("source_roots", "last_enum_status"),
+    ("source_roots", "last_enum_at"), ("repos", "repo_identity"), ("repos", "common_dir"), ("repos", "scan_root_id"),
+    ("repos", "main_checkout_relative"), ("repos", "status"),
+]
+
+
+@pytest.mark.parametrize(("table", "column"), WRONG_TYPE, ids=[f"{table}.{column}" for table, column in WRONG_TYPE])
+def test_a_non_text_value_in_an_index_that_otherwise_works_is_an_index_error_in_both_formats(world, clock, table, column):
+    conn = sqlite3.connect(world.local.db_path)
+    conn.execute(f"UPDATE {table} SET {column} = ? WHERE rowid = (SELECT MIN(rowid) FROM {table})", (BLOB,))
+    conn.commit()
+    conn.close()
+
+    report = collect(world, clock=clock)
+
+    assert report.db_state == "ok" and report.index_error is not None
+    assert f"{table}.{column}" in report.index_error
+    assert report.discovery.baseline == "unavailable" and (report.discovery.vanished, report.discovery.new) == ((), ())
+    data = json.loads(render_json(report))
+    assert data["index_error"] == report.index_error and data["discovery"]["baseline"] == "unavailable"
+    assert all(root["last_enum_status"] is None for root in data["source_roots"])
+    assert any(line.startswith("index: ") and f"error: {report.index_error}" in line for line in render_text(report).splitlines())
+    assert (report.state, exit_code(report)) == ("clean", 0)
 
 
 # --- failures of discovery itself --------------------------------------------------------------------------
@@ -17596,6 +17750,22 @@ def test_every_source_root_shows_the_time_since_its_last_enumeration(world, tmp_
     assert "45s ago (error)" in text
 
 
+def test_a_source_root_the_index_knows_but_the_configuration_no_longer_plans_is_still_listed(world, clock):
+    conn = sqlite3.connect(world.local.db_path)
+    conn.execute(
+        "INSERT INTO source_roots VALUES ('retired-root', 'approved_memory', 'ok', ?)",
+        (format_utc(clock.now() - timedelta(seconds=45)),),
+    )
+    conn.commit()
+    conn.close()
+
+    report = collect(world, clock=clock)
+
+    [retired] = [root for root in report.source_roots if root.source_root_id == "retired-root"]
+    assert (retired.last_enum_status, retired.age_seconds) == ("ok", 45.0)
+    assert "  retired-root: 45s ago (ok)" in render_text(report).splitlines()
+
+
 def test_a_timestamp_that_cannot_be_read_is_unknown_not_an_error(world, clock):
     conn = sqlite3.connect(world.local.db_path)
     conn.execute("UPDATE source_roots SET last_enum_at = 'yesterday-ish'")
@@ -17617,7 +17787,8 @@ def test_a_timestamp_in_the_future_is_shown_as_such_not_as_zero(world, clock):
     report = collect(world, clock=clock)
 
     assert all(root.age_seconds == -30.0 for root in report.source_roots)
-    assert "30s in the future" in render_text(report)
+    assert "  approved-memory: 30s in the future (ok)" in render_text(report).splitlines()
+    assert "in the future ago" not in render_text(report)
 ```
 
 - [ ] **Step 4：寫唯讀的測試**
@@ -17924,8 +18095,10 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import sqlite3
 import stat
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -17969,6 +18142,13 @@ _LOG_LINE_LIMIT = 300
 # worklog.open_capped_log refuses a worker.log that is not a regular file, so spawn_detached fails
 # and every hook retries without a log to show for it. Manual reconcile and rebuild never spawn.
 WORKER_LOG_NOT_REGULAR = "worker.log is not a regular file; automatic detached workers cannot start"
+
+# try_launch installs the token with os.replace, which cannot put a file over a directory: it raises
+# inside the guard, the spawner is never reached, and every hook fails the same way. A FIFO, a device
+# and a symlink (even to a directory) at that path are simply replaced.
+WAKE_TOKEN_IS_DIRECTORY = (
+    "wake.token is a directory; launchers cannot install a token, so automatic detached workers cannot start"
+)
 
 COOLDOWN_ADVICE = (
     "No worker is handling the pending work right now: the wake cooldown is holding launchers back "
@@ -18072,6 +18252,7 @@ class DoctorReport:
     pending: PendingReport | None
     pending_error: str | None
     wake: WakeReport
+    wake_token_error: str | None
     log_events: tuple[LogEvent, ...]
     worker_log_error: str | None
     source_roots: tuple[RootEnumeration, ...]
@@ -18129,6 +18310,7 @@ def collect(config: AppConfig, *, clock: Clock) -> DoctorReport:
         pending=pending,
         pending_error=pending_error or unreadable_detail,
         wake=wake,
+        wake_token_error=_wake_token_error(layout),
         log_events=_log_events(layout),
         worker_log_error=_worker_log_error(layout),
         source_roots=roots,
@@ -18198,6 +18380,16 @@ def _wake_report(layout: StateLayout, stale_seconds: int, now: datetime) -> Wake
         state = "cooldown_expired" if token.cooldown else "worker_expired"
         remaining = 0.0
     return WakeReport(state, token.created_at, token.owner_pid, _rounded(age), stale_seconds, _rounded(remaining))
+
+
+def _wake_token_error(layout: StateLayout) -> str | None:
+    """WAKE_TOKEN_IS_DIRECTORY when wake.token itself is a directory. lstat, so a symlink to a
+    directory (which os.replace replaces) is not one; a path that cannot be examined is None."""
+    try:
+        mode = os.lstat(layout.wake_token).st_mode
+    except OSError:
+        return None
+    return WAKE_TOKEN_IS_DIRECTORY if stat.S_ISDIR(mode) else None
 
 
 # --- worker.log -----------------------------------------------------------------------------------
@@ -18277,18 +18469,43 @@ def _read_index(db_path: Path, now: datetime) -> tuple[_Index | None, str | None
             "SELECT repo_identity, common_dir, scan_root_id, main_checkout_relative, status FROM repos "
             "ORDER BY repo_identity"
         ).fetchall()
+        # A hand-edited index can hold a BLOB where the schema says text. It is caught while the rows
+        # become report values, so it ends up in index_error and not later in a sort or a render.
+        manifest = {entry.repo_identity: entry for entry in map(_repo_entry, repo_rows)}
+        roots = tuple(_root(row, now) for row in root_rows)
     except (sqlite3.Error, TypeError, KeyError) as exc:
         return None, str(exc)
     finally:
         conn.close()
-    manifest = {row[0]: RepoEntry(row[0], row[1], row[2], row[3], row[4]) for row in repo_rows}
     # A clean full sync (rebuild included) writes the whole manifest, so an empty manifest after
     # one is a real "no repos" baseline; before the first one it is "nothing recorded yet".
     has_baseline = bool(manifest) or meta["last_clean_generation"] is not None
-    roots = tuple(
-        RootEnumeration(row[0], row[1], row[2], _parse_time(row[3]), _age(row[3], now)) for row in root_rows
-    )
     return _Index(roots, manifest, has_baseline), None
+
+
+def _text(value: object, where: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{where} holds {type(value).__name__}, not text")
+    return value
+
+
+def _text_or_none(value: object, where: str) -> str | None:
+    return None if value is None else _text(value, where)
+
+
+def _repo_entry(row: Sequence[object]) -> RepoEntry:
+    return RepoEntry(
+        _text(row[0], "repos.repo_identity"), _text(row[1], "repos.common_dir"), _text(row[2], "repos.scan_root_id"),
+        _text_or_none(row[3], "repos.main_checkout_relative"), _text(row[4], "repos.status"),
+    )
+
+
+def _root(row: Sequence[object], now: datetime) -> RootEnumeration:
+    enumerated_at = _text_or_none(row[3], "source_roots.last_enum_at")
+    return RootEnumeration(
+        _text(row[0], "source_roots.source_root_id"), _text(row[1], "source_roots.kind"),
+        _text_or_none(row[2], "source_roots.last_enum_status"), _parse_time(enumerated_at), _age(enumerated_at, now),
+    )
 
 
 def _parse_time(value: object) -> datetime | None:
@@ -18462,8 +18679,17 @@ def to_dict(report: DoctorReport) -> dict[str, object]:
     return {**asdict(report), "exit_code": exit_code(report)}
 
 
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _printable(text: str) -> str:
+    """The output stream may be strict UTF-8, which cannot encode a lone surrogate (a hand-edited
+    status.json can still carry one); every other character is kept."""
+    return _LONE_SURROGATE.sub("\ufffd", text)
+
+
 def render_json(report: DoctorReport) -> str:
-    return json.dumps(to_dict(report), sort_keys=True, ensure_ascii=False, indent=2, default=_json_default)
+    return _printable(json.dumps(to_dict(report), sort_keys=True, ensure_ascii=False, indent=2, default=_json_default))
 
 
 def _span(seconds: float | None) -> str:
@@ -18478,6 +18704,11 @@ def _span(seconds: float | None) -> str:
     if seconds < 172800:
         return f"{seconds / 3600:.1f}h"
     return f"{seconds / 86400:.1f}d"
+
+
+def _since(seconds: float | None) -> str:
+    """How long ago something happened; a timestamp ahead of the clock has no "ago"."""
+    return _span(seconds) if seconds is not None and seconds < 0 else f"{_span(seconds)} ago"
 
 
 def _track_lines(name: str, track: TrackReport | None, status_file: StatusFileState) -> list[str]:
@@ -18553,7 +18784,7 @@ def render_text(report: DoctorReport) -> str:
     if status.state is not None:
         status_line += f" state={status.state}"
         if status.state == "running":
-            status_line += f" operation={status.operation} heartbeat {_span(status.heartbeat_age_seconds)} ago"
+            status_line += f" operation={status.operation} heartbeat {_since(status.heartbeat_age_seconds)}"
     lines.append(status_line)
     lines.extend(_track_lines("full_sync", report.full_sync, status.file))
     lines.extend(_track_lines("incremental", report.incremental, status.file))
@@ -18566,6 +18797,8 @@ def render_text(report: DoctorReport) -> str:
             f"requests={pending.requests} processing={pending.processing} corrupt={pending.corrupt}"
         )
     lines.extend(_wake_lines(report.wake))
+    if report.wake_token_error is not None:
+        lines.append(report.wake_token_error)
     if report.worker_log_error is not None:
         lines.append(report.worker_log_error)
     if report.log_events:
@@ -18574,7 +18807,7 @@ def render_text(report: DoctorReport) -> str:
     if report.source_roots:
         lines.append("source roots (time since last enumeration):")
         for root in report.source_roots:
-            when = "never enumerated" if root.last_enum_at is None else f"{_span(root.age_seconds)} ago"
+            when = "never enumerated" if root.last_enum_at is None else _since(root.age_seconds)
             lines.append(f"  {root.source_root_id}: {when} ({root.last_enum_status or '-'})")
     lines.extend(_discovery_lines(report.discovery))
     if report.suggestions:
@@ -18582,7 +18815,7 @@ def render_text(report: DoctorReport) -> str:
         lines.extend(f"  - {suggestion}" for suggestion in report.suggestions)
     else:
         lines.append("suggestions: none")
-    return "\n".join(lines)
+    return _printable("\n".join(lines))
 ```
 
 - [ ] **Step 7：執行並確認通過**
@@ -18592,7 +18825,7 @@ PYTHONPATH=src .venv/bin/pytest tests/runtime/test_doctor_states.py tests/runtim
 PYTHONPATH=src .venv/bin/pytest tests -q -W error
 ```
 
-預期：第一行 `133 passed`；全套 `1797 passed`（Task 12 結束時 1664 個，本階段新增 133 個）。
+預期：第一行 `153 passed`；全套 `1817 passed`（Task 12 結束時 1664 個，本階段新增 153 個）。
 
 - [ ] **Step 8：寫 CLI 的測試**
 
@@ -18605,20 +18838,32 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 
 import pytest
 
 from agent_context.cli import build_parser, main
 from agent_context.ownership.identity import RepoIdentityCollisionError
 from agent_context.runtime import doctor, worker
+from agent_context.runtime.status import StatusFile, TrackState, write_status
 from agent_context.store import sync
 
 
 @pytest.fixture(autouse=True)
 def no_worker(monkeypatch):
-    """doctor never starts anything; if it ever tried, the test would see it here."""
-    calls: list[str] = []
-    monkeypatch.setattr(worker, "spawn_detached", lambda config_args, layout: calls.append)
+    """doctor never starts anything; if it ever tried, the test would see it here: one entry when
+    the spawner factory is asked for, one more when the spawner it returns is called."""
+    calls: list[tuple[str, ...]] = []
+
+    def factory(config_args, layout):
+        calls.append(("factory",))
+
+        def spawn(token_id):
+            calls.append(("spawn", token_id))
+
+        return spawn
+
+    monkeypatch.setattr(worker, "spawn_detached", factory)
     return calls
 
 
@@ -18692,6 +18937,37 @@ def test_a_worker_log_that_is_not_a_regular_file_is_reported_in_both_formats_and
     assert (report["state"], report["exit_code"], report["worker_log_error"], report["log_events"]) == ("clean", 0, problem, [])
     assert out_text.splitlines()[:2] == ["state: clean", "exit code: 0"]
     assert problem in out_text.splitlines()
+
+
+@pytest.mark.parametrize("fmt", ["json", "text"])
+def test_a_lone_surrogate_in_a_parseable_status_json_is_printed_as_the_replacement_character(project, child_env, fmt):
+    # A hand edit can leave a lone surrogate that JSON accepts; a strict UTF-8 stdout must still get the report.
+    _build(project)
+    message = "bad MARK byte \u00e9\u96ea\U0001f600"
+    write_status(
+        project.layout, replace(StatusFile.initial(), full_sync=TrackState("failed", 1, None, "transaction_failed", message, ())),
+    )
+    raw = project.layout.status.read_text(encoding="utf-8")
+    assert raw.count("MARK") == 1
+    project.layout.status.write_text(raw.replace("MARK", "\\ud800"), encoding="utf-8")
+    assert json.loads(project.layout.status.read_text(encoding="utf-8"))["full_sync"]["last_message"][4] == "\ud800"
+
+    completed = subprocess.run(
+        [sys.executable, "-m", "agent_context.cli", "doctor", *(["--json"] if fmt == "json" else []),
+         "--config-dir", str(project.config_dir), "--local-config", str(project.local_config)],
+        env={**child_env, "PYTHONIOENCODING": "utf-8:strict"}, stdin=subprocess.DEVNULL, capture_output=True, check=False,
+        timeout=30,
+    )
+
+    assert completed.stderr == b"", completed.stderr.decode("utf-8", errors="replace")
+    out = completed.stdout.decode("utf-8")
+    assert "bad \ufffd byte \u00e9\u96ea\U0001f600" in out
+    assert not any(0xD800 <= ord(char) <= 0xDFFF for char in out)
+    if fmt == "json":
+        assert json.loads(out)["exit_code"] == completed.returncode
+        assert json.loads(out)["full_sync"]["message"] == "bad \ufffd byte \u00e9\u96ea\U0001f600"
+    else:
+        assert f"exit code: {completed.returncode}" in out.splitlines()
 
 
 def test_a_configuration_error_exits_2_with_one_line_on_stderr_and_nothing_on_stdout(project, capsys):
@@ -18769,7 +19045,11 @@ TIMEOUT_SECONDS = 10
 
 # (id, path under the state dir, how the JSON report must look)
 PLACES = [
-    ("wake_token", "wake.token", lambda report: report["wake"]["state"] == "unusable" and report["state"] == "clean"),
+    (
+        "wake_token", "wake.token",
+        lambda report: report["wake"]["state"] == "unusable" and report["state"] == "clean"
+        and report["wake_token_error"] is None,
+    ),
     (
         "worker_log", "logs/worker.log",
         lambda report: report["log_events"] == [] and report["state"] == "clean"
@@ -18845,6 +19125,8 @@ FAILED tests/runtime/test_doctor_cli.py::test_text_is_the_default_and_starts_wit
 FAILED tests/runtime/test_doctor_cli.py::test_a_missing_index_exits_1_in_both_formats_and_names_the_command_to_run
 FAILED tests/runtime/test_doctor_cli.py::test_a_corrupt_status_exits_1
 FAILED tests/runtime/test_doctor_cli.py::test_a_worker_log_that_is_not_a_regular_file_is_reported_in_both_formats_and_the_exit_code_stays_0
+FAILED tests/runtime/test_doctor_cli.py::test_a_lone_surrogate_in_a_parseable_status_json_is_printed_as_the_replacement_character[json]
+FAILED tests/runtime/test_doctor_cli.py::test_a_lone_surrogate_in_a_parseable_status_json_is_printed_as_the_replacement_character[text]
 FAILED tests/runtime/test_doctor_cli.py::test_a_configuration_error_exits_2_with_one_line_on_stderr_and_nothing_on_stdout
 FAILED tests/runtime/test_doctor_cli.py::test_an_identity_invariant_violation_exits_3_but_still_prints_the_report
 FAILED tests/runtime/test_doctor_cli.py::test_doctor_is_a_subcommand_with_only_the_config_options_and_json
@@ -18859,7 +19141,7 @@ FAILED tests/runtime/test_doctor_special_files.py::test_a_special_file_at_a_path
 FAILED tests/runtime/test_doctor_special_files.py::test_a_special_file_at_a_path_doctor_reads_is_reported_not_waited_on[database-symlink_to_fifo]
 FAILED tests/runtime/test_doctor_special_files.py::test_a_special_file_at_a_path_doctor_reads_is_reported_not_waited_on[pending_marker-fifo]
 FAILED tests/runtime/test_doctor_special_files.py::test_a_special_file_at_a_path_doctor_reads_is_reported_not_waited_on[pending_marker-symlink_to_fifo]
-19 failed, 1 passed
+21 failed, 1 passed
 ```
 
 - [ ] **Step 10：接上 CLI**
@@ -18923,7 +19205,7 @@ PYTHONPATH=src .venv/bin/pytest tests/runtime/test_doctor_cli.py tests/runtime/t
 PYTHONPATH=src .venv/bin/pytest tests -q -W error
 ```
 
-預期：第一行 `20 passed`；全套 `1817 passed`（本階段新增 20 個）。
+預期：第一行 `22 passed`；全套 `1839 passed`（本階段新增 22 個）。
 
 - [ ] **Step 12：全套測試與重複執行**
 
@@ -18932,7 +19214,7 @@ PYTHONPATH=src .venv/bin/pytest -q -W error
 PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
 ```
 
-預期：兩個環境都是 `1817 passed`。
+預期：兩個環境都是 `1839 passed`。
 
 Task 10 的 6 個測試檔加上 Task 12 的 `test_special_files.py` 在每個環境各重複 3 次：
 
@@ -18943,7 +19225,7 @@ for i in 1 2 3; do
 done
 ```
 
-預期：六次執行每次都是 `185 passed`。
+預期：六次執行每次都是 `207 passed`。
 
 另外確認變更範圍：
 
@@ -18952,11 +19234,11 @@ git status --short
 git diff --stat -- src tests
 ```
 
-預期：`src` 的變更只有新檔 `runtime/doctor.py` 與 `cli.py`；測試是 Task 10 的 6 個新檔（`test_doctor_states`、`test_doctor_wake_and_log`、`test_doctor_discovery`、`test_doctor_readonly`、`test_doctor_cli`、`test_doctor_special_files`）；沒有改動任何既有測試。上面重複執行的 185 個測試包含 Task 12 的 `test_special_files.py`（32 個）。
+預期：`src` 的變更只有新檔 `runtime/doctor.py` 與 `cli.py`；測試是 Task 10 的 6 個新檔（`test_doctor_states`、`test_doctor_wake_and_log`、`test_doctor_discovery`、`test_doctor_readonly`、`test_doctor_cli`、`test_doctor_special_files`）；沒有改動任何既有測試。上面重複執行的 207 個測試包含 Task 12 的 `test_special_files.py`（32 個）。
 
 - [ ] **Step 13：更新 spec v3.7**
 
-行為寫法，不寫實作名稱：6.1 的 `doctor` 列補上內容，並新增一段說明 `doctor` 是 reader、狀態有問題時寫進報告而不是讓指令中斷、wake token 與 cooldown 的顯示、`status.json` 損壞與讀不到的區別、`state_unreadable`、`worker.log` 不是一般檔案時的 `worker_log_error`（自動啟動的 detached worker 無法啟動，手動指令不受影響）、discovery 比對的規則；6.10 改成各 source root 距離上次列舉的時間；修訂紀錄補一行。
+行為寫法，不寫實作名稱：6.1 的 `doctor` 列補上內容，並新增一段說明 `doctor` 是 reader、狀態有問題時寫進報告而不是讓指令中斷、wake token 與 cooldown 的顯示、`status.json` 損壞與讀不到的區別、`state_unreadable`、`worker.log` 不是一般檔案時的 `worker_log_error`、`wake.token` 是目錄時的 `wake_token_error`（兩者都是自動啟動的 detached worker 無法啟動，手動指令不受影響）、index 欄位值不是文字時寫進報告、輸出中的 lone surrogate 換成 U+FFFD、discovery 比對的規則；6.10 改成各 source root 距離上次列舉的時間；修訂紀錄補一行。
 
 ```diff
 diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md b/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md
@@ -18971,22 +19253,23 @@ diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.m
  | `search` | 否 | 與 MCP 相同的查詢 |
  | `get` | 否 | 與 MCP 相同的取得正文 |
  
-@@ -555,6 +555,14 @@ DB 為 fatal（6.3）時，手動 `reconcile`／`rebuild` 不執行，以 `outco
+@@ -555,6 +555,15 @@ DB 為 fatal（6.3）時，手動 `reconcile`／`rebuild` 不執行，以 `outco
  
  `doctor` 的 exit code：observed state（6.7）為 `clean`、`running`、`requested` 時為 0；`failed`、`unavailable` 時為 1；設定檔錯誤為 2；identity invariant 違反為 3。JSON 與文字輸出都明列 observed state；需要「只接受 clean」的腳本應讀輸出中的 state 欄位，不能只看 exit code。
  
-+`doctor` 是 reader（6.7）：不取得 writer lock 與 wake guard lock，不建立也不修改任何狀態檔，不寫 log，也不建立不存在的 `state_dir`；DB 只以 6.7 規定的方式探測。其他程序持有任一 lock 時 `doctor` 照常完成。狀態檔或 DB 有問題（`status.json` 損壞或讀不到、wake token 損壞、request 損壞、DB 不存在、外來或較新的 DB）時，一律寫進報告，指令不會因此中斷（檔案類型在檢查與開啟之間被同時換掉的競爭窗口除外）。報告包含：
++`doctor` 是 reader（6.7）：不取得 writer lock 與 wake guard lock，不建立也不修改任何狀態檔，不寫 log，也不建立不存在的 `state_dir`；DB 只以 6.7 規定的方式探測。其他程序持有任一 lock 時 `doctor` 照常完成。狀態檔或 DB 有問題（`status.json` 損壞或讀不到、wake token 損壞、request 損壞、DB 不存在、外來或較新的 DB、被手動改到欄位值不是預期文字的 DB）時，一律寫進報告，指令不會因此中斷（檔案類型在檢查與開啟之間被同時換掉的競爭窗口除外）。報告包含：
 +
-+- wake token：標明年齡與剩餘時間。未過期的一般 token 表示有 worker 負責處理；未過期的冷卻 token（6.4）表示沒有 worker 在處理，剩餘時間是 `wake.stale_seconds` 減去年齡，並建議檢查 `state_dir` 的權限、檔案系統與 I/O，待冷卻期滿後再重試。已過期的 token 標為過期，下一次觸發會取代它。
++- wake token：標明年齡與剩餘時間。未過期的一般 token 表示有 worker 負責處理；未過期的冷卻 token（6.4）表示沒有 worker 在處理，剩餘時間是 `wake.stale_seconds` 減去年齡，並建議檢查 `state_dir` 的權限、檔案系統與 I/O，待冷卻期滿後再重試。已過期的 token 標為過期，下一次觸發會取代它。`wake.token` 路徑本身是目錄時（符號連結指向目錄不算，FIFO 與裝置也不算，launcher 會取代它們），launcher 無法在該處建立 token，自動啟動的 detached worker 因此都起不來，每次 hook 重試。報告以欄位 `wake_token_error`（JSON）與一行 `wake.token is a directory; launchers cannot install a token, so automatic detached workers cannot start`（文字）標明，其他情況為 null；wake token 的狀態、observed state 與 exit code 不變，手動 `reconcile`／`rebuild` 不受影響。
 +- worker log：僅讀取 `logs/worker.log` 尾端有上限的一段，列出最近的 spawn 逾時、冷卻與修復紀錄。`logs/worker.log` 存在但（解析符號連結之後）不是一般檔案時（FIFO、裝置、目錄、指向 `/dev/null` 的符號連結等），launcher 無法開啟它作為 detached worker 的輸出，自動啟動的 detached worker 因此都起不來，每次 hook 重試，卻沒有任何 log 可看。報告以欄位 `worker_log_error`（JSON）與一行 `worker.log is not a regular file; automatic detached workers cannot start`（文字）標明。這個欄位在 worker.log 是一般檔案、不存在（含指向不存在目標的符號連結，開啟時會建立目標）或無法檢查時為 null，無法判斷時不下結論。它不改變 observed state 與 exit code，近期紀錄維持為空；手動 `reconcile`／`rebuild` 不啟動 detached worker，不受影響。
 +- `status.json`：無法解析與讀不到內容都觀察為 `failed`／`status_corrupt`（6.7），報告另外標明是哪一種。無法解析時，建議等待自動啟動的 repair worker，或執行 `agent-context reconcile` 立即修復；讀不到時，說明 writer 不會覆寫它，應檢查權限與檔案系統。
 +- 狀態目錄本身無法列舉（例如 pending 目錄不是目錄，或沒有讀取權限）時，報告 `failed`，原因為 `state_unreadable`，exit 1；這個原因只出現在 `doctor`。
 +- discovery（3.3）：`doctor` 每次執行都重新做 discovery，不快取，並與 DB 的 repo manifest 比對，列出新增、消失、歸屬改變（所屬的 scan root 或相對路徑不同）與 `ambiguous` 的 repo。DB 尚未寫入過 manifest 時回報「尚無 baseline」，不把任何 repo 報成新增；manifest 非空，或已完成過一次乾淨的同步（即使沒有任何 repo）時才有 baseline；DB 不可用時回報無法比對。任何 scan root 讀不到時不判定消失（3.3），並列出讀不到的 scan root。`ambiguous` 的 repo 不依賴 baseline，一律列出。discovery 違反 identity invariant 時報告仍然輸出，exit code 為 3。
++- 輸出編碼：文字與 JSON 輸出中的 lone surrogate code point 一律替換為 U+FFFD，其他 Unicode 原樣保留，stdout 為嚴格 UTF-8 時也能完整輸出。
 +
  ### 6.2 `index --paths`（PostToolUse 路徑）
  
  1. 以**每種工具各自的 decoder** 從 hook payload 取得路徑，不假設所有 payload 都使用 `tool_input.file_path`。MVP matcher 為 `Write|Edit|MultiEdit|NotebookEdit`；各工具的真實 payload 存成 fixture。
-@@ -906,7 +914,7 @@ Detached process 的要求：
+@@ -906,7 +915,7 @@ Detached process 的要求：
  
  ### 6.10 已知限制
  
@@ -18995,11 +19278,11 @@ diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.m
  
  ---
  
-@@ -1265,6 +1273,7 @@ eval/
+@@ -1265,6 +1274,7 @@ eval/
    - Plan 2b Part B 程式碼審查後的補充（codex-reviewer）：6.9 第 1 步由「建立 request」改為「確保有一筆 pending request 涵蓋這次需求」，已有涵蓋的 pending request 時不重複建立，`processing/` 內的 request 不算涵蓋，使 fatal DB 或持續部分失敗時連續的 SessionStart 不會讓 request 無限累積。
    - Plan 2b Part B 文件同步後的補充：6.7 規定寫入 `status.json` 的每個自由文字欄位，其中的 lone surrogate code point 在序列化時一律替換為 U+FFFD，其他 Unicode 原樣保留；原本只在 `internal_error` 的訊息上處理，現在涵蓋所有自由文字欄位。
    - Plan 2b Part C 審查後的補充（codex-reviewer）：6.7 規定無法解析的 `status.json` 由下一次取得 writer lock 的執行在做任何其他事之前修復，不論有沒有工作；兩條 track 回到初始狀態且不算失敗，重建後的 `status_generation` 以 UTC Unix epoch 微秒數作為 seed 而不是從 1 重新開始；讀不到內容不是損壞，不得重建，也不會單獨喚醒 worker；無法解析且 DB 不是 fatal 時，沒有 pending work 也會啟動一個 worker 修復。6.4、6.6、6.8 新增喚醒冷卻：detached worker 的執行因狀態目錄 I/O 失敗、status 寫入失敗或處置套用失敗而無法持久記錄結果時，留下帶 `cooldown` 標記的 token，期間內 launcher 不啟動 worker，不改變任何 track；冷卻期間沒有 worker 在處理 pending work，6.4 因此把冷卻與退避並列為 pending work 可以有期限地等待的兩種情況。
-+  - Plan 2b Part C（`doctor`）的補充：6.1 明定 `doctor` 的內容（`status_generation`、wake token 與冷卻分開顯示、worker log 中最近的 spawn 逾時、冷卻與修復紀錄、各 source root 距離上次列舉的時間），以及 `doctor` 作為 reader 不取得 lock、不寫任何檔案，狀態有問題時寫進報告而不是讓指令中斷；discovery 變化的判定（新增、消失、歸屬改變、`ambiguous`；尚未寫入過 manifest 時尚無 baseline，manifest 非空或已完成過乾淨的同步（即使沒有任何 repo）時才有 baseline，scan root 讀不到時不判定消失）；狀態目錄無法列舉時的 `state_unreadable`；`logs/worker.log` 不是一般檔案時以 `worker_log_error` 標明自動啟動的 detached worker 無法啟動。6.10 改為各 source root 距離上次列舉的時間。
++  - Plan 2b Part C（`doctor`）的補充：6.1 明定 `doctor` 的內容（`status_generation`、wake token 與冷卻分開顯示、worker log 中最近的 spawn 逾時、冷卻與修復紀錄、各 source root 距離上次列舉的時間），以及 `doctor` 作為 reader 不取得 lock、不寫任何檔案，狀態有問題時寫進報告而不是讓指令中斷；discovery 變化的判定（新增、消失、歸屬改變、`ambiguous`；尚未寫入過 manifest 時尚無 baseline，manifest 非空或已完成過乾淨的同步（即使沒有任何 repo）時才有 baseline，scan root 讀不到時不判定消失）；狀態目錄無法列舉時的 `state_unreadable`；`logs/worker.log` 不是一般檔案、`wake.token` 本身是目錄時，分別以 `worker_log_error`、`wake_token_error` 標明自動啟動的 detached worker 無法啟動。輸出中的 lone surrogate code point 替換為 U+FFFD。6.10 改為各 source root 距離上次列舉的時間。
  
  - v3.6（2026-10-08）：依真實資料量測結果修正（使用者決定）。
    - 3.7：ownership resolver 指紋的拓撲部分，從「整個 slug index」縮小為「該文件自己的 `claude_slug` 對應的 slug」。每列納入 canonical 目錄字串；pre-read slug 與 `parse()` 的 hint 共用同一個 adapter 方法，每個 adapter 都要明確實作（codex-reviewer msg 993）。v3.5 的做法在真實資料上，每次執行都要對約 20,000 個目錄執行 git（約 505 秒）；這只涉及被引用的 slug，正確性不變。
@@ -19017,7 +19300,7 @@ zhtw-mcp lint $spec | tail -4
 
 ```bash
 git add src/agent_context/runtime/doctor.py src/agent_context/cli.py tests/runtime docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md
-git commit -m "Add a read-only doctor report with wake cooldown, log events and discovery changes" -m "doctor reports the observed state, both tracks, pending work, the wake token (a worker token and a cooldown are shown apart), recent spawn, cooldown and repair log lines, a worker.log that is not a regular file (automatic detached workers cannot start), the time since each source root was enumerated and the discovery changes against the repo manifest. It takes no lock, writes nothing and reports odd state instead of raising."
+git commit -m "Add a read-only doctor report with wake cooldown, log events and discovery changes" -m "doctor reports the observed state, both tracks, pending work, the wake token (a worker token and a cooldown are shown apart), recent spawn, cooldown and repair log lines, a worker.log that is not a regular file or a wake.token that is a directory (automatic detached workers cannot start), the time since each source root was enumerated and the discovery changes against the repo manifest. It takes no lock, writes nothing and reports odd state instead of raising, including a lone surrogate in its own output and a non-text value in the index."
 ```
 
 ---
@@ -19038,6 +19321,12 @@ git commit -m "Add a read-only doctor report with wake cooldown, log events and 
 
 ## 修訂紀錄
 
+- r12（2026-10-11）：依 Task 10 實作後的程式碼審查（Opus，b1b1286..e632bee，沒有 Critical 或 Important，8 個 Minor）與 codex-reviewer 的裁決（msg 1253）修正 Task 10；FIX_BASE e632bee，修正 commit 為 c1479e2、b5e8464、be15a80、884d064、6ded751。
+  - 修正：M1 `DoctorReport.wake_token_error`（`wake.token` 本身是目錄時是固定的一句 `wake.token is a directory; launchers cannot install a token, so automatic detached workers cannot start`，JSON 欄位與文字輸出的獨立一行；`os.lstat` 加 `S_ISDIR`，FIFO 與指向目錄的符號連結不算；`wake` 狀態與 exit code 不變）；M3 兩種輸出都把 lone surrogate 換成 U+FFFD（測試走真實 CLI 的嚴格 UTF-8 stdout）；M4 `_read_index` 讀取時檢查 9 個欄位的型別，收斂成 `index_error`、baseline `unavailable`；M5 `no_worker` fixture 記錄工廠與 spawner 的呼叫；M6 補 4 個測試與 2 處斷言（變異檢查找到的缺口）；M7 未來的 heartbeat 與列舉時間不再寫成「in the future ago」。
+  - 不改程式碼、列入殘餘風險：M2（`logs/` 本身不是目錄時 `worker_log_error` 為 `null`，延伸「stat 檢查不了就不下結論」）、M8（pending 普查在 `collect` 路徑上做兩次、每個 marker 完整讀取，20,000 個 marker 約 29 秒，量測有雜訊；後續效能工作）。
+  - 測試：Task 10 階段 1 為 153（全套 1817），階段 2 為 22（全套 1839）；Task 10 加 Task 12 的新測試共 207。新增 22 個：`test_doctor_states` 2、`test_doctor_wake_and_log` 8、`test_doctor_discovery` 10、`test_doctor_cli` 2；`test_doctor_special_files` 的 `wake.token` 兩組同時斷言新欄位。
+  - spec 6.1：wake token 一項補上 `wake_token_error`（目錄的情況與固定的那一句）、index 欄位值不是文字時寫進報告、新增輸出編碼一項，修訂紀錄同步；zhtw-mcp 的 issue 數維持 88。
+  - 待 codex-reviewer 確認：`wake.token` 是目錄時 `wake` 區段的文字仍寫「the next launcher replaces it」（見「Part C 展開說明（Task 12、Task 10）」偏離第 11 點）。
 - r11（2026-10-11）：依 codex-reviewer 對 Task 12 審查的 Minor 1（裁決 A2）修正 Task 10。
   - 問題：Task 12 之後 `open_capped_log` 拒絕不是一般檔案的 `logs/worker.log`（FIFO、裝置、指向 `/dev/null` 的符號連結等），`spawn_detached` 失敗、`try_launch` 回 `spawn_failed` 並清掉 token，pending work 留著、每個 hook 重試，卻沒有 log 可寫，`doctor` 只顯示沒有紀錄。
   - `DoctorReport` 新增 `worker_log_error`（`str | None`）：`worker.log` 解析符號連結之後存在但不是一般檔案時是固定的一句 `worker.log is not a regular file; automatic detached workers cannot start`（JSON 欄位與文字輸出的獨立一行同一句），一般檔案、不存在（含懸空的符號連結）、`stat` 失敗時為 `null`。observed state、exit code 與 `log_events` 不變。Task 12 的檔案與數字不動（1664）。
