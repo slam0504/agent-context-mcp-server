@@ -572,3 +572,32 @@ def test_a_wake_token_that_cannot_be_examined_is_not_claimed_to_be_a_directory(p
     monkeypatch.setattr(os, "lstat", lstat)
 
     assert collect(project.load(), clock=clock).wake_token_error is None
+
+
+UNUSABLE_LINE = "wake token: present but unusable (unreadable, incomplete or no UTC offset); the next launcher replaces it"
+
+
+@pytest.mark.parametrize(("kind", "line"), [
+    ("directory", "wake token: present but unusable (see below)"),
+    ("fifo", UNUSABLE_LINE),
+    ("symlink_to_directory", UNUSABLE_LINE),
+    ("garbage_file", UNUSABLE_LINE),
+])
+def test_the_wake_line_claims_a_replacement_only_when_the_launcher_can_replace_the_token(
+    project, clock, tmp_path, make_db, kind, line,
+):
+    make_db(project.db_path, last_clean_generation=1)
+    if kind == "garbage_file":
+        project.layout.wake_token.write_text("{broken", encoding="utf-8")
+    else:
+        _put_token_path(project, tmp_path, kind)
+
+    report = collect(project.load(), clock=clock)
+
+    text = render_text(report).splitlines()
+    assert report.wake.state == "unusable"
+    assert line in text
+    assert (TOKEN_PROBLEM in text) == (kind == "directory")
+    assert (json.loads(render_json(report))["wake"]["state"], exit_code(report)) == ("unusable", 0)
+    if kind == "directory":
+        assert not any("replaces it" in entry for entry in text)

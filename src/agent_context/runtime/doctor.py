@@ -646,10 +646,12 @@ def _track_lines(name: str, track: TrackReport | None, status_file: StatusFileSt
     return lines
 
 
-def _wake_lines(wake: WakeReport) -> list[str]:
+def _wake_lines(wake: WakeReport, *, launcher_cannot_replace: bool = False) -> list[str]:
     if wake.state == "none":
         return ["wake token: none (no worker is on its way)"]
     if wake.state == "unusable":
+        if launcher_cannot_replace:
+            return ["wake token: present but unusable (see below)"]
         return ["wake token: present but unusable (unreadable, incomplete or no UTC offset); the next launcher replaces it"]
     age, remaining = _span(wake.age_seconds), _span(wake.remaining_seconds)
     detail = f"pid={wake.owner_pid} age={age}"
@@ -717,7 +719,7 @@ def render_text(report: DoctorReport) -> str:
             f"pending: full_sync_work={pending.full_sync_work} incremental_work={pending.incremental_work} "
             f"requests={pending.requests} processing={pending.processing} corrupt={pending.corrupt}"
         )
-    lines.extend(_wake_lines(report.wake))
+    lines.extend(_wake_lines(report.wake, launcher_cannot_replace=report.wake_token_error is not None))
     if report.wake_token_error is not None:
         lines.append(report.wake_token_error)
     if report.worker_log_error is not None:
