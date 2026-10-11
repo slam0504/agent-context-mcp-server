@@ -473,10 +473,10 @@ def _discover(config: AppConfig, index: _Index | None, now: datetime) -> tuple[D
         return _discovery_failure(baseline, error=str(exc)), {}
 
     # Git rejecting a repo gives it a synthetic git-error identity, so the repo it replaces looks gone
-    # while nothing about it is known: like an unreadable scan root, that is not a complete discovery
-    # (spec 3.3), and the rejected repo is neither new nor changed.
+    # while nothing about it is known. plan_run already counts that as an incomplete discovery (spec 3.3),
+    # the same definition reconcile and rebuild use; the rejected repo is neither new nor changed.
     git_errors = [_entry(repo) for repo in sorted(run.repos, key=lambda r: r.repo_identity) if repo.status == "git_error"]
-    complete = run.discovery_complete and not git_errors
+    complete = run.discovery_complete
     current = {repo.repo_identity: _entry(repo) for repo in run.repos}
     manifest = index.manifest if index is not None else {}
     new: list[RepoEntry] = []
