@@ -256,6 +256,35 @@ def test_a_manifest_row_that_matches_is_not_ownership_changed(world, clock):
     assert _discovery(world, clock).ownership_changed == ()
 
 
+# --- an index whose values are not what the schema says (hand-edited) -------------------------------------
+
+BLOB = b"\xff\x00blob"
+WRONG_TYPE = [
+    ("source_roots", "source_root_id"), ("source_roots", "kind"), ("source_roots", "last_enum_status"),
+    ("source_roots", "last_enum_at"), ("repos", "repo_identity"), ("repos", "common_dir"), ("repos", "scan_root_id"),
+    ("repos", "main_checkout_relative"), ("repos", "status"),
+]
+
+
+@pytest.mark.parametrize(("table", "column"), WRONG_TYPE, ids=[f"{table}.{column}" for table, column in WRONG_TYPE])
+def test_a_non_text_value_in_an_index_that_otherwise_works_is_an_index_error_in_both_formats(world, clock, table, column):
+    conn = sqlite3.connect(world.local.db_path)
+    conn.execute(f"UPDATE {table} SET {column} = ? WHERE rowid = (SELECT MIN(rowid) FROM {table})", (BLOB,))
+    conn.commit()
+    conn.close()
+
+    report = collect(world, clock=clock)
+
+    assert report.db_state == "ok" and report.index_error is not None
+    assert f"{table}.{column}" in report.index_error
+    assert report.discovery.baseline == "unavailable" and (report.discovery.vanished, report.discovery.new) == ((), ())
+    data = json.loads(render_json(report))
+    assert data["index_error"] == report.index_error and data["discovery"]["baseline"] == "unavailable"
+    assert all(root["last_enum_status"] is None for root in data["source_roots"])
+    assert any(line.startswith("index: ") and f"error: {report.index_error}" in line for line in render_text(report).splitlines())
+    assert (report.state, exit_code(report)) == ("clean", 0)
+
+
 # --- failures of discovery itself --------------------------------------------------------------------------
 
 def test_an_identity_invariant_violation_is_reported_with_the_state_and_makes_exit_code_3(world, clock, monkeypatch):

@@ -19,6 +19,7 @@ import os
 import re
 import sqlite3
 import stat
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -370,18 +371,43 @@ def _read_index(db_path: Path, now: datetime) -> tuple[_Index | None, str | None
             "SELECT repo_identity, common_dir, scan_root_id, main_checkout_relative, status FROM repos "
             "ORDER BY repo_identity"
         ).fetchall()
+        # A hand-edited index can hold a BLOB where the schema says text. It is caught while the rows
+        # become report values, so it ends up in index_error and not later in a sort or a render.
+        manifest = {entry.repo_identity: entry for entry in map(_repo_entry, repo_rows)}
+        roots = tuple(_root(row, now) for row in root_rows)
     except (sqlite3.Error, TypeError, KeyError) as exc:
         return None, str(exc)
     finally:
         conn.close()
-    manifest = {row[0]: RepoEntry(row[0], row[1], row[2], row[3], row[4]) for row in repo_rows}
     # A clean full sync (rebuild included) writes the whole manifest, so an empty manifest after
     # one is a real "no repos" baseline; before the first one it is "nothing recorded yet".
     has_baseline = bool(manifest) or meta["last_clean_generation"] is not None
-    roots = tuple(
-        RootEnumeration(row[0], row[1], row[2], _parse_time(row[3]), _age(row[3], now)) for row in root_rows
-    )
     return _Index(roots, manifest, has_baseline), None
+
+
+def _text(value: object, where: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{where} holds {type(value).__name__}, not text")
+    return value
+
+
+def _text_or_none(value: object, where: str) -> str | None:
+    return None if value is None else _text(value, where)
+
+
+def _repo_entry(row: Sequence[object]) -> RepoEntry:
+    return RepoEntry(
+        _text(row[0], "repos.repo_identity"), _text(row[1], "repos.common_dir"), _text(row[2], "repos.scan_root_id"),
+        _text_or_none(row[3], "repos.main_checkout_relative"), _text(row[4], "repos.status"),
+    )
+
+
+def _root(row: Sequence[object], now: datetime) -> RootEnumeration:
+    enumerated_at = _text_or_none(row[3], "source_roots.last_enum_at")
+    return RootEnumeration(
+        _text(row[0], "source_roots.source_root_id"), _text(row[1], "source_roots.kind"),
+        _text_or_none(row[2], "source_roots.last_enum_status"), _parse_time(enumerated_at), _age(enumerated_at, now),
+    )
 
 
 def _parse_time(value: object) -> datetime | None:
