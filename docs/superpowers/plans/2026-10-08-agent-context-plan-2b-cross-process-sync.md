@@ -20,7 +20,7 @@
 | Plan 2a（已合併，PR #4／#5／#6） | pipeline、schema、writer、rebuild／reconcile／index --paths、等價性 | 同步核心與 CLI |
 | **Plan 2b Part A（PR 1）** | Task 0–4：spec v3.7、狀態檔原語＋status＋退避、pending work 協定、observed state、wake token | 函式庫層；CLI 行為不變 |
 | **Plan 2b Part B（PR 2）** | Task 5–9：sync 層路徑 marker 分類 API、coordinator＋heartbeat、detached worker、launcher 與 CLI 改線、fault oracle 與並行／crash 整合測試 | CLI 走跨程序協定 |
-| **Plan 2b Part C（PR 3）** | Task 11：損壞 status 修復與 state I/O cooldown；Task 12：狀態檔特殊檔案防護；Task 10：`doctor`（依序） | 損壞的 `status.json` 會被修復、狀態目錄持續失敗時 hook 不再每次喚醒 worker；狀態檔讀取不再被 FIFO 等特殊檔案卡住；`agent-context doctor` |
+| **Plan 2b Part C（PR 3）** | Task 11：損壞 status 修復與 state I/O cooldown；Task 12：狀態檔特殊檔案防護；Task 10：`doctor`（依序） | 損壞的 `status.json` 會被修復、狀態目錄持續失敗時 hook 不再每次喚醒 worker；路徑類型穩定時，狀態檔讀取不再被 FIFO 等特殊檔案卡住；`agent-context doctor` |
 | Plan 3 | query／MCP | 依 spec |
 | Plan 4 | hooks：payload decoder、真實 payload fixture、SessionStart `source` 過濾、hook 註冊、8.4 第 2／4／5／10 項環境驗證 | 呼叫本計畫的 launcher |
 | Plan 5 | 評估 | 依 spec |
