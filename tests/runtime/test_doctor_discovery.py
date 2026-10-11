@@ -360,4 +360,5 @@ def test_a_timestamp_in_the_future_is_shown_as_such_not_as_zero(world, clock):
     report = collect(world, clock=clock)
 
     assert all(root.age_seconds == -30.0 for root in report.source_roots)
-    assert "30s in the future" in render_text(report)
+    assert "  approved-memory: 30s in the future (ok)" in render_text(report).splitlines()
+    assert "in the future ago" not in render_text(report)

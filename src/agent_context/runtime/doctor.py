@@ -572,6 +572,11 @@ def _span(seconds: float | None) -> str:
     return f"{seconds / 86400:.1f}d"
 
 
+def _since(seconds: float | None) -> str:
+    """How long ago something happened; a timestamp ahead of the clock has no "ago"."""
+    return _span(seconds) if seconds is not None and seconds < 0 else f"{_span(seconds)} ago"
+
+
 def _track_lines(name: str, track: TrackReport | None, status_file: StatusFileState) -> list[str]:
     if track is None:
         return [f"{name}: unknown (status.json is {status_file})"]
@@ -645,7 +650,7 @@ def render_text(report: DoctorReport) -> str:
     if status.state is not None:
         status_line += f" state={status.state}"
         if status.state == "running":
-            status_line += f" operation={status.operation} heartbeat {_span(status.heartbeat_age_seconds)} ago"
+            status_line += f" operation={status.operation} heartbeat {_since(status.heartbeat_age_seconds)}"
     lines.append(status_line)
     lines.extend(_track_lines("full_sync", report.full_sync, status.file))
     lines.extend(_track_lines("incremental", report.incremental, status.file))
@@ -666,7 +671,7 @@ def render_text(report: DoctorReport) -> str:
     if report.source_roots:
         lines.append("source roots (time since last enumeration):")
         for root in report.source_roots:
-            when = "never enumerated" if root.last_enum_at is None else f"{_span(root.age_seconds)} ago"
+            when = "never enumerated" if root.last_enum_at is None else _since(root.age_seconds)
             lines.append(f"  {root.source_root_id}: {when} ({root.last_enum_status or '-'})")
     lines.extend(_discovery_lines(report.discovery))
     if report.suggestions:

@@ -226,6 +226,18 @@ def test_a_failed_or_partial_incremental_track_is_incremental_failed(project, cl
     assert code == 1 and any("reconcile --ignore-backoff" in text for text in suggestions)
 
 
+def test_a_heartbeat_stamped_in_the_future_is_shown_as_such_without_ago(project, clock):
+    _build(project, clock)
+    write_status(project.layout, _running(clock, heartbeat_age=-30))
+
+    report = collect(project.load(), clock=clock)
+
+    assert report.status.heartbeat_age_seconds == -30.0
+    lines = render_text(report).splitlines()
+    assert "status.json: ok state=running operation=reconcile heartbeat 30s in the future" in lines
+    assert "in the future ago" not in render_text(report)
+
+
 def test_a_writer_without_a_heartbeat_is_a_stale_worker_and_the_next_writer_recovers_it(project, clock):
     _build(project, clock)
     write_status(project.layout, _running(clock, heartbeat_age=61))
