@@ -20,12 +20,12 @@
 | Plan 2a（已合併，PR #4／#5／#6） | pipeline、schema、writer、rebuild／reconcile／index --paths、等價性 | 同步核心與 CLI |
 | **Plan 2b Part A（PR 1）** | Task 0–4：spec v3.7、狀態檔原語＋status＋退避、pending work 協定、observed state、wake token | 函式庫層；CLI 行為不變 |
 | **Plan 2b Part B（PR 2）** | Task 5–9：sync 層路徑 marker 分類 API、coordinator＋heartbeat、detached worker、launcher 與 CLI 改線、fault oracle 與並行／crash 整合測試 | CLI 走跨程序協定 |
-| **Plan 2b Part C（PR 3）** | Task 11：損壞 status 修復與 state I/O cooldown；Task 10：`doctor` | 損壞的 `status.json` 會被修復、狀態目錄持續失敗時 hook 不再每次喚醒 worker；`agent-context doctor` |
+| **Plan 2b Part C（PR 3）** | Task 11：損壞 status 修復與 state I/O cooldown；Task 12：狀態檔特殊檔案防護；Task 10：`doctor`（依序） | 損壞的 `status.json` 會被修復、狀態目錄持續失敗時 hook 不再每次喚醒 worker；狀態檔讀取不再被 FIFO 等特殊檔案卡住；`agent-context doctor` |
 | Plan 3 | query／MCP | 依 spec |
 | Plan 4 | hooks：payload decoder、真實 payload fixture、SessionStart `source` 過濾、hook 註冊、8.4 第 2／4／5／10 項環境驗證 | 呼叫本計畫的 launcher |
 | Plan 5 | 評估 | 依 spec |
 
-拆分理由：Part A 是只碰狀態檔的協定原語，可用假的 spawner 與多程序測試獨立驗收；Part B 才把原語接上同步核心與 CLI；`doctor` 是唯讀的獨立功能，審查重點不同（混合 scope 拆票規則）。
+拆分理由：Part A 是只碰狀態檔的協定原語，可用假的 spawner 與多程序測試獨立驗收；Part B 才把原語接上同步核心與 CLI；`doctor` 是唯讀的獨立功能，審查重點不同（混合 scope 拆票規則）；Task 12 的特殊檔案防護改的是 Part A／B 共用的讀取點，行為影響範圍與新增 `doctor` 不同，獨立成前置 Task（各自的 commit、完整測試與回退邊界）。
 
 ## Global Constraints
 
@@ -223,7 +223,7 @@
 src/agent_context/
 ├── runtime/
 │   ├── __init__.py
-│   ├── statefiles.py   # Part A：Clock、StateLayout、atomic_write_*、link_new、list_entries
+│   ├── statefiles.py   # Part A：Clock、StateLayout、atomic_write_*、link_new、list_entries；Part C（Task 12）：read_regular_file
 │   ├── status.py       # Part A：TrackOutcome、TrackState、StatusFile、read_status、write_status、backoff、record_track_outcome、常數；Part C：StatusFile.rebuilt
 │   ├── pending.py      # Part A：PathMarker、Request、claim／merge／complete／restore／recover_orphans、pending_summary、損壞檔處理
 │   ├── observe.py      # Part A：Observation、observe、notice_key
@@ -13995,7 +13995,7 @@ git commit -m "Add the fault-oracle columns and the concurrency and crash matrix
 
 ### Part C 展開說明（Task 11）
 
-Part C 的 Task 11 已展開成逐步的 TDD 計畫（Task 10 `doctor` 的展開說明接在本節之後）。展開方式與 Part B 相同：在隔離的 git worktree（detached 於 `c7c1b7c`，即 PR #8 合併後的 main）依步驟順序重放，每個階段先套用測試、確認失敗、再套用實作、確認轉綠，最後在 Python 3.14（repo 的 `.venv`）與 3.13（`~/.cache/agent-context-py313-venv`）各跑過全套 `pytest -q -W error`；計畫中的程式碼區塊與重放用的檔案逐字相同（從本文件抽出區塊重建 worktree，再與開發時的 worktree 以 `diff -r` 比對）。閱讀方式（新檔案給完整內容、既有檔案給 unified diff、`git apply`）同 Part B 的「閱讀方式」。
+Part C 的 Task 11 已展開成逐步的 TDD 計畫（Task 12 與 Task 10 的展開說明接在本節之後）。展開方式與 Part B 相同：在隔離的 git worktree（detached 於 `c7c1b7c`，即 PR #8 合併後的 main）依步驟順序重放，每個階段先套用測試、確認失敗、再套用實作、確認轉綠，最後在 Python 3.14（repo 的 `.venv`）與 3.13（`~/.cache/agent-context-py313-venv`）各跑過全套 `pytest -q -W error`；計畫中的程式碼區塊與重放用的檔案逐字相同（從本文件抽出區塊重建 worktree，再與開發時的 worktree 以 `diff -r` 比對）。閱讀方式（新檔案給完整內容、既有檔案給 unified diff、`git apply`）同 Part B 的「閱讀方式」。
 
 Task 11 的契約來自 codex-reviewer 對 Part B 程式碼審查缺口的裁決（mailroom msg 1138，已寫成 C24）：缺口 1（損壞的 `status.json`）與缺口 2（`state_io_failed` 等狀態無法被記錄時的節流）合在同一個 Task，因為兩項都動到 `status_generation` 與失敗記帳的契約，而且修復寫入失敗本身就是 cooldown 的觸發條件之一，拆成兩張票反而要在中間放一個不完整的狀態。Task 內分成兩個階段（各自先紅後綠），可以分開審查。
 
@@ -14021,7 +14021,7 @@ Task 11 的契約來自 codex-reviewer 對 Part B 程式碼審查缺口的裁決
 **偏離骨架／裁決之處（逐條，含理由）**
 1. **cooldown 取代 worker 自己的原 token**（裁決寫「已有另一個未過期的 token 時不覆蓋」，沒有談自己的 token）：`run_writer` 在取得 writer lock 之後才釋放 worker 的 token，所以建立目錄或 request、開啟 writer lock 失敗這幾條 `state_io_failed` 路徑結束時，自己的 token 還在；按字面規則 cooldown 永遠裝不上，`writer-lock` 的測試會失敗。解法是 `install_cooldown(own_token_id=...)`：自己的 token 視為可取代，其他任何未過期的 token（worker 或 cooldown）一律不動。這個細節已寫進 C24 與 spec 6.4。
 2. **改寫一個既有測試**：`test_coordinator_damaged.py::test_a_corrupt_status_file_is_rebuilt_from_the_initial_state_and_logged` 原本斷言重建後的 `status_generation == 2`，這正是 G1（從頭開始）的行為；改成 `seed + 2`，其餘斷言不變。除此之外 Part A／B 的既有測試都不需要改。
-3. **阻擋項段落留在 Task 10 底下**：骨架把兩項驗收阻擋項寫在 Task 10 的標題下面；Task 11 完成它們，但按指示保留 Task 10 的骨架文字，只在其 Interfaces 加一行 `doctor` 要分開顯示 worker token 與 cooldown。Task 10 展開時已改寫（見「Part C 展開說明（Task 10）」的偏離第 8 點）。
+3. **阻擋項段落留在 Task 10 底下**：骨架把兩項驗收阻擋項寫在 Task 10 的標題下面；Task 11 完成它們，但按指示保留 Task 10 的骨架文字，只在其 Interfaces 加一行 `doctor` 要分開顯示 worker token 與 cooldown。Task 10 展開時已改寫（見「Part C 展開說明（Task 12、Task 10）」的偏離第 8 點）。
 
 **未驗證項目與剩餘風險（明列）**
 - 真實檔案系統故障（EIO、磁碟已滿、唯讀掛載）只以 monkeypatch 注入，沒有在真實故障的檔案系統上驗證。`wake.token` 自己也寫不進去時，cooldown 與 launcher 的 spawn 都會失敗（launcher 要先寫 token 才 spawn），所以不會有喚醒迴圈，但也沒有 cooldown 紀錄可供 `doctor` 顯示。
@@ -14029,22 +14029,22 @@ Task 11 的契約來自 codex-reviewer 對 Part B 程式碼審查缺口的裁決
 - seed 取決於重建當下的系統時鐘：時鐘大幅回撥後再次損壞並重建，新的 seed 可能小於先前世代的值。契約只保證同一份有效 status 內單調，且重建不從小的一般世代值重新開始（seed 極可能與舊值不同，但不保證唯一）；沒有為了這個情況加額外機制。
 - 損壞的 status 在 DB 為 fatal 時不會被自動修復（沒有 worker 被喚醒）；它會留到有手動 writer 取得 lock，或 DB 修復後的第一個 hook。這是裁決的明文結果。
 
-### Part C 展開說明（Task 10）
+### Part C 展開說明（Task 12、Task 10）
 
-Task 10 `doctor` 接在 Task 11 之後展開（下方 Task 10 的段落已取代骨架）。展開方式與 Task 11 相同：在隔離的 git worktree（detached 於 `faf79ca`，即 Task 11 與其文件同步之後）依步驟順序重放，三個階段各自先紅後綠，最後在 Python 3.14（repo 的 `.venv`）與 3.13（`~/.cache/agent-context-py313-venv`）各跑過全套 `pytest -q -W error`；計畫中的程式碼區塊與重放用的檔案逐字相同（從本文件抽出區塊重建 worktree，再與開發時的 worktree 以 `diff -r` 比對）。
+Part C 的順序是 Task 11 → Task 12 → Task 10。Task 12（狀態檔特殊檔案防護）是審查 Task 10 時拆出的前置 Task：它改的是 Part A／B 的 launcher、worker、coordinator 與 observed state 共用的讀取點，影響範圍與「新增 `doctor`」不同，所以有自己的 Files／Interfaces、先紅後綠、全套測試與 commit（回退時可以只退其中一個）。Task 10 `doctor` 接在 Task 12 之後展開（Task 10 的段落已取代骨架）。展開方式與 Task 11 相同：在隔離的 git worktree（detached 於 `faf79ca`，即 Task 11 與其文件同步之後）依步驟順序重放，每個階段各自先紅後綠，每個 Task 結束時與最後都在 Python 3.14（repo 的 `.venv`）與 3.13（`~/.cache/agent-context-py313-venv`）各跑過全套 `pytest -q -W error`；計畫中的程式碼區塊與重放用的檔案逐字相同（從本文件抽出區塊重建 worktree，再與開發時的 worktree 以 `diff -r` 比對）。
 
 **各階段的新增測試（pytest 項目數，含參數化）**
 
-| 階段 | 新增測試 | 其中 | 全套（Task 11 結束時為 1632 個） |
+| Task／階段 | 新增測試 | 其中 | 全套（Task 11 結束時為 1632 個） |
 |---|---|---|---|
-| 共用讀取不被特殊檔案卡住 | 32 | `test_special_files` 32；改動 3 個既有測試檔的 status 讀取注入點（斷言不變） | 1664 |
-| 報告內容與唯讀 | 106 | `test_doctor_states` 29、`test_doctor_wake_and_log` 40、`test_doctor_discovery` 20、`test_doctor_readonly` 17 | 1770 |
-| CLI | 19 | `test_doctor_cli` 9、`test_doctor_special_files` 10 | 1789 |
+| Task 12：特殊檔案防護 | 32 | `test_special_files` 32；改動 3 個既有測試檔的 status 讀取注入點（斷言不變） | 1664 |
+| Task 10 階段 1：報告內容與唯讀 | 106 | `test_doctor_states` 29、`test_doctor_wake_and_log` 40、`test_doctor_discovery` 20、`test_doctor_readonly` 17 | 1770 |
+| Task 10 階段 2：CLI 與特殊檔案 | 19 | `test_doctor_cli` 9、`test_doctor_special_files` 10 | 1789 |
 
 另以變異檢查確認關鍵斷言有效：對 `doctor.py` 的 43 處核心邏輯各植入一個錯誤，全部被測試抓到。涵蓋：exit code（失敗、`unavailable` 各一、identity invariant 不回 3、JSON 的 `exit_code` 寫死）；wake token（worker 與 cooldown 對調、存活的等號邊界、剩餘時間不用距離、過期後剩餘時間不為 0、`stat` 失敗與路徑不在目錄內的分類）；discovery（baseline 永遠成立或只看 manifest、無 baseline 仍報新增、scan root 讀不到仍判定消失、不報消失、歸屬改變忽略相對路徑或忽略 scan root 或把 `ambiguous` 算進去、`ambiguous` 受 baseline 限制）；log（尾端窗口不丟被截斷的第一行、不限筆數、取最舊的、新到舊、不截長行、整檔讀取、缺檔就拋、`repair` 或 `spawn` 分類遺失）；status（讀不到當成損壞、不存在當成有檔案、舊的 `status_corrupt` 建議、`stale_worker` 建議缺字）；pending 的 `OSError` 不攔截、設定有但 index 沒有的 root 被漏掉、時間差正負相反或未來時間被夾成 0；cooldown 建議漏掉或套到一般 token；唯讀（取得 writer lock、建立 `logs/`、建立 `state_dir`、對非 `ok` 的 DB 再開 reader）。第一輪有 3 個存活（只差 `scan_root_id` 的歸屬改變、未來時間戳、`wake.token` 的 `stat` 失敗），補了對應測試後全部被抓到。codex-reviewer 的審查之後另對新增的部分做 9 處：log 窗口一律丟第一行或從不丟、`read_regular_file` 以阻塞方式開檔或不檢查 `fstat`、`open_capped_log` 阻塞開檔或不檢查 `fstat`（含已有讀端的 FIFO）、DB 路徑是 FIFO 仍當成檔案、`read_token`／`read_status` 改回直接讀取，全部被抓到。
 
 **相對骨架補上的細節（不改變任何契約）**
-- 新增 `runtime/doctor.py`，修改 `cli.py`，以及共用讀取點（`statefiles.read_regular_file`、`status.py`、`wake.py`、`worklog.py`、`observe.py`，見下方偏離第 9 點）；沒有 sidecar 檔、沒有新設定。`doctor.py` 在頂層 import `pipeline`（為了 discovery），所以不在 `test_runtime_import_layering.py` 的清單內；`cli.py` 只在 `_run_doctor_command` 內 import 它，`test_importing_the_cli_does_not_load_doctor_or_the_sync_core` 固定這一點。
+- Task 10 新增 `runtime/doctor.py`、修改 `cli.py`；Task 12 修改共用讀取點（`statefiles.read_regular_file`、`status.py`、`wake.py`、`worklog.py`、`observe.py`，見下方偏離第 9 點）。兩者都沒有 sidecar 檔、沒有新設定。`doctor.py` 在頂層 import `pipeline`（為了 discovery），所以不在 `test_runtime_import_layering.py` 的清單內；`cli.py` 只在 `_run_doctor_command` 內 import 它，`test_importing_the_cli_does_not_load_doctor_or_the_sync_core` 固定這一點。
 - 報告是一組凍結的 dataclass；JSON 就是 `dataclasses.asdict` 加上 `exit_code`，時間戳以 `format_utc` 輸出，沒有第二套手寫的 schema。骨架的「建議指令」在這裡是句子（指令放在反引號內），不是結構化物件。
 - discovery 呼叫 `plan_run`，也就是 reconcile 用的同一份 discovery，不另寫一份；因此 scan root 讀不到、`ambiguous`、`git_error` 的處理與 reconcile 一致。代價是 `doctor` 也付 slug index 的成本；spec 3.3 與任務說明都接受 `doctor` 比較慢，不做快取。
 - 骨架列出的 `stale_worker` 與 `status_corrupt` 建議已改寫（見 Task 10 的設計要點）；`status_corrupt` 另外分成「無法解析」與「讀不到」兩種建議。
@@ -14060,9 +14060,10 @@ Task 10 `doctor` 接在 Task 11 之後展開（下方 Task 10 的段落已取代
 7. **文字輸出用英文。** 骨架對 cooldown 建議的描述是中文，但 CLI 其他使用者可見的訊息與 log 都是英文（`_fatal_message`、worker log）；契約是語意而不是字面，測試固定語意詞。
 8. **阻擋項段落與過時的建議文字已改寫**（Task 11 保留骨架文字的指示到此為止）：Task 10 的開頭改成「已由 Task 11 完成」，`status_corrupt`／`stale_worker` 的建議改成現況。
 
-9. **共用的讀取點也改了**（codex-reviewer 審查，Medium）。`doctor` 讀 `wake.token`／`worker.log`／DB 時若路徑是 FIFO 會永遠等下去；調查發現同樣的讀取點被 hook launcher、worker 與 coordinator 共用，修在共用處（一個非阻塞的 regular-file 讀取 helper，加上 `open_capped_log` 與 DB 路徑判定各一處），而不是只在 `doctor` 內另寫一份。這改變了 Part A／B 程式碼的行為：FIFO、裝置、目錄在這些路徑上一律視為「讀不到」（`status.json` → `StatusUnreadableError`，不覆寫；`wake.token` → 視為沒有 token，由下一個 launcher 取代；`worker.log` → 不寫 log；DB → `unrecognized`）；一般檔案與指向一般檔案的符號連結不受影響。三個既有測試檔的 `Path.read_bytes` 注入點因此改到 `status.read_regular_file`，斷言不變。`pending.py` 的各個讀取本來就先檢查 `is_file()`，沒有改。
+9. **共用的讀取點也改了，且獨立成 Task 12**（codex-reviewer 審查，Medium；再審查要求拆 Task）。`doctor` 讀 `wake.token`／`worker.log`／DB 時若路徑是 FIFO 會永遠等下去；調查發現同樣的讀取點被 hook launcher、worker 與 coordinator 共用，修在共用處（一個非阻塞的 regular-file 讀取 helper，加上 `open_capped_log` 與 DB 路徑判定各一處），而不是只在 `doctor` 內另寫一份。這改變了 Part A／B 程式碼的行為：FIFO、裝置、目錄在這些路徑上一律視為「讀不到」（`status.json` → `StatusUnreadableError`，不覆寫；`wake.token` → 視為沒有 token，由下一個 launcher 取代；`worker.log` → 不寫 log；DB → `unrecognized`）；一般檔案與指向一般檔案的符號連結不受影響。三個既有測試檔的 `Path.read_bytes` 注入點因此改到 `status.read_regular_file`，斷言不變。`pending.py` 的各個讀取本來就先檢查 `is_file()`，沒有改。保證的前提是路徑的類型沒有被同時換掉（見下方殘餘風險）。
 
 **未驗證項目與剩餘風險（明列）**
+- **DB 路徑的 `stat` 與 sqlite 開檔之間的替換窗口**：`classify_db` 確認是 regular file 之後，`schema.open_reader` 才以路徑開檔；兩步之間被換成 FIFO 仍會卡住（codex-reviewer 以替換探針重現）。這一輪不加有時間上限的 sqlite 開檔，Task 12 的保證與所有相關文字都限定為「路徑類型穩定時」。
 - `doctor` 在真實來源上的耗時沒有量測（discovery 與 reconcile 的 planning 同量級；一次真實 reconcile 的 planning 曾量到數十秒）；測試只用 `tmp_path` 內的小型 git repo。
 - 各個區段是獨立的唯讀快照：writer 在 `observe` 與後面的讀取之間完成一次執行時，報告的各區段可能分屬前後兩個時間點（例如 observed state 是 `requested`，pending 區段已是 0）。沒有為它加鎖（C19 禁止）。
 - `is_file()` 檢查與 `pending.py` 讀取之間被換成 FIFO 的競爭窗口沒有處理（需要有人在毫秒內替換 pending 檔案，且最壞結果是該次讀取等待）；`wake.lock`／`writer.lock` 是 FIFO 時 `open` 以 `OSError` 失敗而不是等待，沒有另外處理。
@@ -15582,78 +15583,49 @@ git commit -m "Repair a corrupt status.json and cool down wakes when state canno
 
 ---
 
-### Task 10：`doctor`
+### Task 12：狀態檔特殊檔案防護（`doctor` 的前置）
 
-`doctor` 把前面各 Task 留下的狀態一次呈現出來：observed state 與原因、兩條 track、pending work、wake token（worker token 與 cooldown 分開）、worker log 的近期紀錄、各 source root 的列舉時間，以及 discovery 與 DB repo manifest 的差異。它是 reader（spec 6.7）：唯讀、不取得任何 lock、不修復任何東西。展開時的依據是 spec 6.1、6.4、6.7、6.10、3.3 與 C14、C19、C24；Part C 的細節與偏離見上方「Part C 展開說明（Task 10）」。
-
-**Part C 驗收阻擋項已由 Task 11 完成**（契約見 C24）：損壞的 `status.json` 由下一個取得 writer lock 的程序修復（DB 不是 fatal 時，下一個 hook 會自動喚醒 repair worker），持續發生的 `state_io_failed` 由 wake cooldown 節流。骨架在這裡原本把兩項寫成未完成的阻擋項，並把 `status_corrupt` 的建議寫成「下一次 writer 會重建」；兩者都已過時。`doctor` 只負責把這些狀態與修復路徑顯示出來。
+Part C 的順序是 Task 11 → Task 12 → Task 10。這個 Task 讓所有讀取狀態檔的共用程式碼在路徑的類型穩定（沒有被同時換掉）時，不再被 FIFO、裝置這類特殊檔案卡住；`doctor`（Task 10）依賴它，但它改的是 Part A／B 的 launcher、worker、coordinator 與 observed state 共用的讀取點，行為影響的範圍與「新增 `doctor`」不同，所以獨立成一個 Task：各自的 commit、完整測試與回退邊界（codex-reviewer 對 Task 10 的審查意見）。
 
 **Files:**
-- Create: `src/agent_context/runtime/doctor.py`
-- Modify: `src/agent_context/cli.py`（`doctor [--json]`）
-- Modify（共用讀取不再被特殊檔案卡住，見設計要點）: `src/agent_context/runtime/statefiles.py`（`read_regular_file`）、`status.py`、`wake.py`、`worklog.py`、`observe.py`
-- Create: `tests/runtime/test_special_files.py`、`tests/runtime/test_doctor_states.py`、`tests/runtime/test_doctor_wake_and_log.py`、`tests/runtime/test_doctor_discovery.py`、`tests/runtime/test_doctor_readonly.py`、`tests/runtime/test_doctor_cli.py`、`tests/runtime/test_doctor_special_files.py`
+- Modify: `src/agent_context/runtime/statefiles.py`（`read_regular_file`）、`src/agent_context/runtime/status.py`、`src/agent_context/runtime/wake.py`、`src/agent_context/runtime/worklog.py`、`src/agent_context/runtime/observe.py`
+- Create: `tests/runtime/test_special_files.py`
 - Modify: `tests/runtime/test_coordinator_status_repair.py`、`tests/runtime/test_trigger_status_repair.py`、`tests/runtime/test_worker_cooldown.py`（只改 status 讀取失敗的注入點，斷言不變）
-- Modify: `docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md`（6.1、6.10 與修訂紀錄）
 
 **Interfaces:**
-- Produces（`agent_context.runtime.doctor`）：
-  - `DoctorReport`（`@dataclass(frozen=True)`，欄位都是凍結的資料型別或 tuple）：`generated_at`、`state`、`reason`、`status_generation`、`state_dir`、`db_path`、`db_state`（`missing`／`ok`／`older`／`newer`／`unrecognized`）、`index_error`、`status`（`file` 為 `ok`／`absent`／`corrupt`／`unreadable`，另有 `state`／`operation`／`run_id`／`heartbeat_age_seconds`）、`full_sync`／`incremental`（`last_result`／`consecutive_failures`／`next_retry_after`／`reason`／`message`／`failed_sources`；`status.json` 讀不到時為 `None`）、`pending`（`full_sync_work`／`incremental_work`／`corrupt`／`processing`／`requests`／`oldest_created_at`；目錄無法列舉時為 `None`，原因在 `pending_error`）、`wake`（`state` 為 `none`／`worker`／`cooldown`／`worker_expired`／`cooldown_expired`／`unusable`，另有 `created_at`／`owner_pid`／`age_seconds`／`stale_seconds`／`remaining_seconds`）、`log_events`（`category` 為 `spawn`／`cooldown`／`repair`，加上 `line`）、`source_roots`（`source_root_id`／`kind`／`last_enum_status`／`last_enum_at`／`age_seconds`）、`discovery`（`baseline` 為 `present`／`none`／`unavailable`，`complete`、`observed_repos`、`new`／`vanished`／`ownership_changed`／`ambiguous`、`scan_root_errors`、`identity_error`、`error`）、`suggestions`（句子，指令放在反引號內）。
-  - `collect(config, *, clock) -> DoctorReport`；`exit_code(report) -> int`（C14）；`to_dict(report)`（欄位原樣加上 `exit_code`）；`render_json(report) -> str`（排序鍵、縮排、UTF-8、時間戳為 UTC ISO）；`render_text(report) -> str`。
-  - 常數 `LOG_TAIL_BYTES`（256 KiB）、`LOG_EVENT_LIMIT`（10）、`COOLDOWN_ADVICE`（cooldown 的固定建議文字）、`STATE_UNREADABLE`。
-  - CLI：`agent-context doctor [--config-dir D] [--local-config P] [--json]`。
 - Produces（共用，`agent_context.runtime.statefiles`）：`read_regular_file(path) -> bytes`：以 `O_NONBLOCK` 開檔、對**同一個** descriptor `fstat`、不是 regular file 就 `OSError`（`EINVAL`），之後才讀；遺失的檔案仍是 `FileNotFoundError`。
-- Consumes：`observe`／`classify_db`（observed state 與 DB 狀態，原樣採用，不重新判定）、`read_status`、`pending_summary`、`read_token`／`_is_live`（與 launcher 同一個 token 存活規則）、`worklog.LOG_NAME`、`pipeline.plan_run`（與 reconcile 同一份 discovery）、`schema.open_reader`／`read_meta`。
-- 輸出的 observed state 欄位在 JSON 是 `state`／`reason`（spec 6.1：腳本讀 `state` 欄位），文字輸出的第一行是 `state: <state> (<reason>)`，第二行是 `exit code: N`。
+- 其他變更（簽名不變）：`status.read_status` 與 `wake.read_token` 改經 `read_regular_file` 讀取；`worklog.open_capped_log` 以 `O_NONBLOCK` 開檔並對同一個 descriptor `fstat`；`observe` 的 DB 路徑判定對不是 regular file 的路徑回 `unreadable`（即 `unrecognized`）。
+- Consumes：`os.open`／`os.fstat`／`stat.S_ISREG`；沒有新的相依。
 
 **設計要點：**
-- **一次 `collect` 的讀取順序與一致性**：先 `observe`（observed state 的唯一來源），再各自讀 `status.json`、DB 狀態、pending、token、log、index 內容，最後做 discovery。各項是獨立的唯讀快照，不保證彼此之間的一致性（writer 可能在中間完成一次執行）；這是 reader 的既有性質（spec 6.7），`doctor` 不為它加鎖。
-- **observed state 完全沿用 `observe`**；唯一的例外是 `observe` 因為 pending census 的 `OSError`（例如 `dirty/` 不是目錄、沒有讀取權限）而拋出時，`doctor` 報告 `failed`／`state_unreadable`（exit 1），並在 `pending_error` 與建議中寫出原因。這一列不在 spec 6.7 的判定表裡，只出現在 `doctor`（見「偏離」第 1 點）。
-- **`status.json` 三種異常分開顯示**：`absent`（從未寫過，兩條 track 以初始狀態顯示）、`corrupt`（讀得到但無法解析）、`unreadable`（讀不到：EIO、EACCES）。後兩種在 `observe` 都是 `failed`／`status_corrupt`（`StatusUnreadableError` 是 `StatusCorruptError` 的子類別），但建議不同：損壞時說明 repair worker 會自動啟動、`agent-context reconcile` 可以立刻修復、舊的退避資訊無法保留；讀不到時說明 writer 不會覆寫它（Task 11：只有讀得到但無法解析的檔案會被重建），要檢查權限與檔案系統。兩種情況的 `full_sync`／`incremental` 都是 `None`（內容未知，不編造）。
-- **wake token 六種狀態**：`none`；`worker`／`cooldown`（未過期，存活判定是 `wake._is_live`，與 `try_launch` 同一個函式：`abs(now - created_at) <= stale_seconds`，等號仍有效，未來時間戳以距離計算）；`worker_expired`／`cooldown_expired`（下一次觸發會取代並啟動 worker）；`unusable`（檔案存在但讀不出：損壞、欄位不全、沒有 UTC offset、`cooldown` 不是布林、路徑不是檔案或 `stat` 失敗；launcher 會視為失效並取代）。`state_dir` 本身是檔案時，token 路徑不可能存在，視為 `none`（與 `observe` 對 DB 路徑的處理一致）。`remaining_seconds` 是 `stale_seconds` 減去年齡的距離，期滿或過期為 0。文字輸出把兩種身分寫成不同的句子：`a worker is responsible for the pending work` 與 `NO worker is handling the work`。cooldown 未過期時，建議固定加上 `COOLDOWN_ADVICE`（目前沒有 worker 在處理、請檢查 `state_dir` 的權限、檔案系統與 I/O、cooldown 期滿後再重試）；過期的 cooldown 與一般 token 都不加。
-- **worker log 只做有上限的尾端讀取**：以 `O_NONBLOCK` 開啟 `logs/worker.log`（唯讀、不建立）、對同一個 descriptor `fstat` 確認是 regular file，僅讀取最後 `LOG_TAIL_BYTES` 個位元組；只有窗口從行中間開始時才丟掉第一行（窗口前一個位元組不是換行才算；剛好從行首開始的第一行是完整的事件，要保留）；以 `errors="replace"` 解碼；每行截到 300 字元；只保留最近 `LOG_EVENT_LIMIT` 筆分類為 `repair`（`status.json is corrupt`、`status.json was rebuilt`、`repaired status`）、`cooldown`（含 `cooldown`）、`spawn`（`worker start took`、`spawning the worker`）的行，依時間先後排列。檔案不存在、是目錄、FIFO 或裝置、讀取失敗都是「沒有紀錄」，不拋例外、不建立 `logs/`；輪替出去的 `worker.log.1` 不讀。分類字串與寫 log 的程式碼分開維護，所以測試用真正的 `worker_main`／`run_writer` 產生三類各一筆（`test_a_slow_worker_start_...`、`test_a_repair_is_reported_...`、`test_a_cooldown_is_reported_...`），log 措辭改了會在這裡失敗。
-- **各 source root 距離上次列舉的時間**：讀 `source_roots.last_enum_at`；解析不了的時間戳顯示為「未知」而不是錯誤；目前設定會列舉、但 index 還沒有紀錄的 source（例如剛出現的 repo）列為「尚未列舉」，不是 0 秒。
-- **discovery 用 `plan_run`**：和 reconcile 是同一份 discovery（`observe_repos`／`classify_repo_evidence`，含 scan root 讀不到的處理），沒有另寫一份。每次 `collect` 都重新執行，不快取；成本與一次 reconcile 的 planning 相同，在真實來源上可能要幾十秒，這對手動指令可以接受。`plan_run` 同時給出各 source 的 id，用來列出尚未列舉的 root。
-- **discovery 與 manifest 的比對**（`repos` 表）：
-  - **baseline**：manifest 有任何一列，或 `meta.last_clean_generation` 已設定（一次完整且乾淨的同步，rebuild 也算，會寫下整份 manifest，所以空的 manifest 是真的「沒有 repo」）→ `present`；否則 `none`（尚無 baseline）；DB 不可用或 index 內容讀不出來 → `unavailable`（無法比對）。只有 `present` 才會產生 `new`／`vanished`／`ownership_changed`；`none` 與 `unavailable` 只列觀察到的 repo 數與 `ambiguous`，**不把任何 repo 報成新增**。
-  - `new`：目前觀察到、manifest 沒有的 `repo_identity`。`ownership_changed`：兩邊都是 `ok`，但 `scan_root_id` 或 `main_checkout_relative` 不同（entry 帶 `previous_*`）。`ambiguous`：目前狀態為 `ambiguous` 的 repo，與 baseline 無關，永遠列出；它可以同時出現在 `new`。
-  - `vanished`：manifest 有、目前沒觀察到，**而且** `discovery_complete`（沒有任何 scan root 讀不到）；有 scan root 讀不到時一律不判定（spec 3.3：只有完整、無錯誤的 discovery 才能認定來源消失），改列出讀不到的 scan root 與原因。
-  - `git_error` 的 repo 不在這四類內（spec 3.3 只要求回報四類）；它們已經以失敗的 source 出現在 `full_sync.failed_sources`。
-  - identity invariant（`RepoIdentityCollisionError`、`DuplicateSourceRootIdError`）不丟出 `collect`：寫進 `discovery.identity_error`，報告照常輸出，`exit_code` 回 3（C14）。其他 `OSError` 寫進 `discovery.error`，不影響 exit code（沒有 observed state 以外的失敗來源）。設定檔錯誤在 `collect` 之前（`load_config`）就由 CLI 以 stderr 一行與 exit 2 結束。
-- **建議文字依狀態而定**（`_suggestions`）：
-  - `unavailable`／`no_index` → `agent-context rebuild`；`schema_mismatch` 且 DB 為 `older` → `agent-context rebuild`；`schema_mismatch` 其他（外來或損壞，`unrecognized`）→ 不會自動刪除，人工確認後移除檔案再 `rebuild`；`schema_newer` → 不降版，改用較新的版本，或確認可以丟棄後人工移除再 `rebuild`。
-  - `failed`：`full_sync_failed`／`incremental_failed` → 檢視原因後 `agent-context reconcile --ignore-backoff`；`stale_worker` → 下一個 writer 會復原，要立刻復原就執行 `agent-context reconcile`；`status_corrupt` → 見上（**取代**骨架的「下一次 writer 會重建」，Task 11 之後 repair worker 會自動啟動）；`state_unreadable` → 檢查 `state_dir` 的權限與檔案系統。
-  - `requested` → `agent-context reconcile` 立即處理，或等下一個 hook；`never_reconciled` → `agent-context reconcile`。`running` → 不需要處理。`clean` → 沒有建議。
-  - 另外：cooldown 未過期 → `COOLDOWN_ADVICE`；discovery 有新增／消失／歸屬改變 → `agent-context reconcile` 會套用；有 `ambiguous` → 說明沒有唯一的主要 checkout，在解決之前會持續出現在失敗的 source 中。
-- **唯讀**（C19）：`doctor.py` 不 import `WriterLock`、`coordinator`、`log_event`，不呼叫 `ensure_dirs`；token 以 `os.stat`＋`read_token` 無鎖讀取（不進 guard lock）；DB 只經 `classify_db`／`schema.open_reader`（`ok` 之外的狀態不再開第二次）。測試把 `fcntl.flock` 換成一個一呼叫就失敗的函式，並在另一個程序真的持有 `writer.lock` 與 `wake.lock` 時執行 `collect`。
-- **特殊檔案（FIFO、裝置）不能讓任何讀取者卡住**（codex-reviewer 對本 Task 的審查）：以 `open(path, O_RDONLY)` 讀 FIFO 會一直等到有人開寫端，`doctor`、hook launcher、worker 與 coordinator 都不能因此停住。調查（每個路徑放一個 FIFO，子程序加 timeout，修正前）：
+- **特殊檔案（FIFO、裝置）不能讓讀取者卡住（路徑類型穩定時）**（codex-reviewer 對 Task 10 的審查）：以 `open(path, O_RDONLY)` 讀 FIFO 會一直等到有人開寫端，`doctor`、hook launcher、worker 與 coordinator 都不能因此停住（前提是路徑的類型沒有被同時換掉，見下方殘餘風險）。調查（每個路徑放一個 FIFO，子程序加 timeout，修正前）：
   - **會卡住**：`wake.token`（`read_token` → `try_launch`、`install_cooldown`、`wake_if_due`、所有 launcher；卡住時還握著 guard lock，worker 清理自己 token 的 `release_own_token` 也在其中，之後的 launcher 只會因 guard 忙碌而放棄啟動）、`status.json`（`read_status` → `observe`、coordinator、`wake_if_due`、launcher）、`logs/worker.log`（`open_capped_log` 以 `O_WRONLY` 開 FIFO，沒有讀端就等；任何要寫 log 的路徑與 `spawn_detached`）、DB 路徑（sqlite 開 FIFO）。
-  - **不會卡住**：`dirty/`、`requests/pending/`、`processing/` 的項目（census、`claim`、`recover_orphans`、`pending_request_covers` 都先檢查 `is_file()`；只剩 `is_file()` 與讀取之間被換成 FIFO 的競爭窗口，沒有處理）；`wake.lock`、`writer.lock`（`open(..., "a+")` 對 FIFO 以 `io.UnsupportedOperation`（`OSError`）失敗，不會等）。
-  - **修法（共用的讀取點，小而集中）**：`read_regular_file` 供 `read_status` 與 `read_token` 使用（讀不到一律是 `OSError`：`read_status` 本來就把 `OSError` 轉成 `StatusUnreadableError`，`read_token` 本來就把它當成沒有 token）；`open_capped_log` 加 `O_NONBLOCK` 並對同一個 descriptor `fstat`；`observe._path_state` 對不是 regular file 的 DB 路徑回 `unreadable`（即 `unrecognized`，不開啟）。符號連結照舊會被追蹤到它指向的檔案，判斷的是被指向的東西。`doctor` 的 `_wake_report` 經由 `read_token` 得到 `unusable`，`_read_log_tail` 用同樣的 `O_NONBLOCK`＋`fstat`。
+  - **本來就不會卡住**：`dirty/`、`requests/pending/`、`processing/` 的項目（census、`claim`、`recover_orphans`、`pending_request_covers` 都先檢查 `is_file()`；只剩 `is_file()` 與讀取之間被換成 FIFO 的競爭窗口，沒有處理）；`wake.lock`、`writer.lock`（`open(..., "a+")` 對 FIFO 以 `io.UnsupportedOperation`（`OSError`）失敗，不會等）。
+  - **修法（共用的讀取點，小而集中）**：`read_regular_file` 供 `read_status` 與 `read_token` 使用（讀不到一律是 `OSError`：`read_status` 本來就把 `OSError` 轉成 `StatusUnreadableError`，`read_token` 本來就把它當成沒有 token）；`open_capped_log` 加 `O_NONBLOCK` 並對同一個 descriptor `fstat`；`observe._path_state` 對不是 regular file 的 DB 路徑回 `unreadable`（即 `unrecognized`，不開啟）。符號連結照舊會被追蹤到它指向的檔案，判斷的是被指向的東西。Task 10 的 `doctor` 經由 `read_token` 得到 `unusable`，它自己的 `_read_log_tail` 用同樣的 `O_NONBLOCK`＋`fstat`。
   - 既有測試以 monkeypatch `Path.read_bytes` 注入 `status.json` 讀取失敗，`read_status` 不再經過它；三個測試檔的注入改到 `status.read_regular_file`（Step 4），斷言不變。
-- **文字輸出的語言**：報告、建議與 `COOLDOWN_ADVICE` 用英文，沿用 CLI 其他使用者可見訊息與 log 的語言（`_fatal_message`、log 行）；骨架對 cooldown 建議的要求是語意（沒有 worker 在處理、檢查權限／檔案系統／I/O、期滿後重試），測試固定的是這些語意詞。若要改成中文，只改 `doctor.py` 的字串與測試中的 `needle`。
-- **CLI**：`doctor` 的 `--config-dir`／`--local-config` 與其他子指令相同，`--json` 輸出縮排的 JSON，否則輸出文字；沒有 `--wait`。`_run_doctor_command` 在函式內才 import `doctor`（它會載入 `pipeline`，不能讓 `import agent_context.cli` 付這個代價；`test_importing_the_cli_does_not_load_doctor_or_the_sync_core` 固定），沿用既有的 `ConfigError`→2 處理。
 
 **測試對照（裁決 → 測試）：**
-- 每種 observed state 一個 JSON 快照加 exit code：`clean`、`running`、`requested`（`reconcile_request`、`dirty_markers`、`never_reconciled`）、`failed`（`full_sync_failed`、`incremental_failed[failed|partial]`、`stale_worker`、`status_corrupt` 的損壞與讀不到兩種、`state_unreadable`）、`unavailable`（`no_index`、older、newer、外來／損壞／非 WAL 三種）→ `test_doctor_states.py` 中各狀態的測試與 `test_json_and_text_both_state_the_observed_state_and_agree_on_the_exit_code[6 種]`；損壞的 pending 檔案計入 `corrupt`、`requests` → `test_damaged_pending_files_are_counted_as_corrupt`；`unavailable` 仍顯示 `status_generation` 與 track → `test_an_unavailable_index_still_reports_the_status_generation_and_tracks`；index 內容讀不出來不拋例外 → `test_an_index_whose_tables_cannot_be_read_is_reported_not_raised`；`state_dir` 本身是檔案 → `test_a_state_dir_that_is_a_file_is_reported_without_raising`。
-- exit code 與 identity invariant → 上述各快照內的 `exit_code`、`test_a_discovery_identity_violation_is_exit_3_whatever_the_state`、`test_an_identity_invariant_violation_exits_3_but_still_prints_the_report`、`test_a_configuration_error_exits_2_with_one_line_on_stderr_and_nothing_on_stdout`。
-- worker token 與 cooldown 分開顯示、年齡與剩餘時間、建議文字 → `test_a_live_worker_token_says_a_worker_is_responsible_...`、`test_a_live_cooldown_says_no_worker_is_handling_the_work_and_what_to_check`；cooldown 的存活／邊界／過期（live、剛好 60 秒、60.001 秒、1 小時，兩種身分各一，並與 `try_launch` 對同一個 token 的結果比對）→ `test_the_expiry_boundary_is_the_launchers[12 組]`、`test_an_expired_token_says_the_next_trigger_replaces_it`、未來時間戳、無法使用的 token（4 種內容、路徑不是檔案、`stat` 本身失敗 → `test_a_token_that_cannot_even_be_examined_is_unusable_not_absent`；`state_dir` 是檔案時沒有 token）。
-- worker log：缺檔、是目錄、分類與順序、上限（最新的 10 筆）、尾端讀取、窗口從行中間開始（第一行丟掉）與剛好從行首（含從換行字元本身）開始（第一行保留）→ `test_the_first_line_of_the_window_is_dropped_only_when_the_window_starts_inside_it[3 種]`、長行與非文字位元組、不讀備份、真實 `worker_main`／`run_writer` 產生的三類 → `test_doctor_wake_and_log.py` 後半。
-- discovery：新增、消失、scan root 讀不到不判消失、空 manifest 加乾淨基準後出現的第一批 repo 算新增、無 baseline（不報新增）、無可用 index、ambiguous（有／無 baseline、主要 checkout 被排除後轉為 ambiguous 且不算新增）、歸屬改變（真實的兩個 scan root，以及直接改 manifest 的 `scan_root_id`／`main_checkout_relative` 各一）、identity 與 `OSError`、不快取、各 root 的列舉時間、無法解析的時間戳與未來的時間戳 → `test_doctor_discovery.py`。
-- 唯讀（C19）：DB 在 `state_dir` 之外／之內 × 三種狀態目錄內容（閒置、全部損壞、忙碌）、沒有建立 lock 檔與 log、缺少的 `state_dir` 與 DB 目錄不被建立、外來／截斷／損壞／非 WAL 的 DB 完全不留痕跡、discovery 不寫 DB、writer lock 與 guard lock 被持有（同程序，且 `fcntl.flock` 被停用；另一個程序）、不干擾之後的 launcher 與 writer → `test_doctor_readonly.py`。
-- CLI：`--json`、文字、exit 0／1／2／3、不啟動 worker、不改狀態、不在 import `cli` 時載入 `doctor` → `test_doctor_cli.py`。
-- 特殊檔案：FIFO 與指向 FIFO 的符號連結，各放在 `wake.token`、`worker.log`、`status.json`、DB 路徑、`dirty/` 的 marker，端到端執行 `python -m agent_context.cli doctor --json`（timeout 10 秒），報告必須是 `unusable`／沒有事件／`unreadable`／`unrecognized`／被忽略 → `test_doctor_special_files.py`（10 組）；共用讀取點：`read_token`、`try_launch`、`install_cooldown`、`release_own_token`、`wake_if_due`、`read_status`、`observe`、`run_writer`、`log_event`、`open_capped_log`（含已有讀端的 FIFO 也必須拒絕，不寫入）、`classify_db`、`observe` 的 DB 路徑，各以子程序加 timeout 跑 → `test_special_files.py`（26 組）；`read_regular_file` 的單元行為（regular、符號連結到 regular、不存在、目錄、`/dev/null`、FIFO）。
+- 共用讀取點：`read_token`、`try_launch`、`install_cooldown`、`release_own_token`、`wake_if_due`、`read_status`、`observe`、`run_writer`、`log_event`、`open_capped_log`（含已有讀端的 FIFO 也必須拒絕，不寫入）、`classify_db`、`observe` 的 DB 路徑，FIFO 與指向 FIFO 的符號連結各一，以子程序加 10 秒 timeout 跑 → `test_special_files.py`（26 組）；`read_regular_file` 的單元行為（regular、符號連結到 regular、不存在、目錄、`/dev/null`、FIFO，共 6 個）。
+- 既有的 status 讀取失敗注入（EIO、EACCES）仍然驗證同樣的行為 → `test_coordinator_status_repair.py`、`test_trigger_status_repair.py`、`test_worker_cooldown.py`。
 
+**殘餘風險（明列）：**
+- **DB 路徑的檢查與開啟之間**：`classify_db` 先以 `os.stat` 確認是 regular file，`schema.open_reader` 之後才以路徑開 sqlite；兩步之間若有人把 regular file 換成 FIFO，sqlite 的開檔仍會等下去（codex-reviewer 以替換探針重現）。這一輪**不**加有時間上限的 sqlite 開檔；防護的保證是「路徑類型穩定（沒有被同時換掉）時，不會卡住」。
+- `pending.py` 的讀取先檢查 `is_file()` 再讀取，同樣有檢查與讀取之間被換成 FIFO 的窗口，沒有處理。
+- `wake.lock`、`writer.lock` 是 FIFO 時 `open` 以 `OSError` 失敗而不是等待，沒有另外處理。
+- 這些窗口都需要有人在檢查與開啟之間的瞬間替換路徑；沒有量測過它在實際環境中發生的可能性。
 
-- [ ] **Step 1：寫共用讀取的特殊檔案測試**
+- [ ] **Step 1：寫特殊檔案的測試**
 
 建立 `tests/runtime/test_special_files.py`：
 
 ```python
-"""A FIFO (or a symlink to one) at a state-file path must never make a reader, a launcher, a
+"""A FIFO (or a symlink to one) at a state-file path must not make a reader, a launcher, a
 worker or the coordinator wait forever: opening a FIFO for reading or writing blocks until
-somebody opens the other end. Every scenario runs in a child process with a timeout, so a
-regression fails this test instead of hanging the suite."""
+somebody opens the other end. The guarantee holds while the path's type is stable; a path that
+is swapped for a FIFO between a check and the open that follows it is not covered (the checks
+that run before an open by path, such as the index path's, leave that window). Every scenario
+runs in a child process with a timeout, so a regression fails this test instead of hanging the
+suite."""
 import os
 import subprocess
 import sys
@@ -16053,7 +16025,7 @@ diff --git a/src/agent_context/runtime/observe.py b/src/agent_context/runtime/ob
  from dataclasses import dataclass
  from datetime import datetime, timedelta
  from pathlib import Path
-@@ -60,12 +61,14 @@ def _path_state(db_path: Path) -> Literal["missing", "present", "unreadable"]:
+@@ -60,12 +61,15 @@ def _path_state(db_path: Path) -> Literal["missing", "present", "unreadable"]:
      # os.stat rather than Path.exists(): exists() swallows PermissionError on 3.14 but raises
      # it on 3.13, and an unreadable path must never be mistaken for "no index yet".
      try:
@@ -16065,7 +16037,8 @@ diff --git a/src/agent_context/runtime/observe.py b/src/agent_context/runtime/ob
          return "unreadable"
 -    return "present"
 +    # Opening a FIFO with sqlite would wait for a writer; anything that is not a regular file
-+    # cannot be our index and must not be opened.
++    # cannot be our index and must not be opened. The check and the later open by path are two
++    # steps: a regular file swapped for a FIFO in between still blocks (documented residual risk).
 +    return "present" if stat.S_ISREG(mode) else "unreadable"
  
  
@@ -16224,7 +16197,100 @@ PYTHONPATH=src .venv/bin/pytest tests -q -W error
 
 預期：第一行 `73 passed`；全套 `1664 passed`（Task 11 結束時 1632 個，本階段新增 32 個，既有測試沒有增減）。
 
-- [ ] **Step 6：寫狀態快照與 exit code 的測試**
+- [ ] **Step 6：全套測試與重複執行**
+
+```bash
+PYTHONPATH=src .venv/bin/pytest -q -W error
+PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
+```
+
+預期：兩個環境都是 `1664 passed`。
+
+特殊檔案與受影響的既有測試在每個環境各重複 3 次：
+
+```bash
+for i in 1 2 3; do
+  PYTHONPATH=src .venv/bin/pytest tests/runtime/test_special_files.py tests/runtime/test_coordinator_status_repair.py tests/runtime/test_trigger_status_repair.py tests/runtime/test_worker_cooldown.py -q -W error
+  PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest tests/runtime/test_special_files.py tests/runtime/test_coordinator_status_repair.py tests/runtime/test_trigger_status_repair.py tests/runtime/test_worker_cooldown.py -q -W error
+done
+```
+
+預期：六次執行每次都是 `73 passed`。
+
+另外確認變更範圍：
+
+```bash
+git status --short
+git diff --stat -- src tests
+```
+
+預期：`src` 的變更只有 `runtime/` 底下的 `statefiles.py`、`status.py`、`wake.py`、`worklog.py`、`observe.py`；測試是新檔 `test_special_files.py`，加上 3 個既有測試檔的 status 讀取注入（沒有改動任何斷言）。
+
+- [ ] **Step 7：commit**
+
+```bash
+git add src/agent_context/runtime tests/runtime
+git commit -m "Stop state-file readers from blocking on special files" -m "A FIFO at status.json, wake.token, worker.log or the index path used to make the reader, launcher, worker or coordinator wait for a writer that never comes. State files are now opened non-blocking and checked with fstat on the same descriptor, so anything that is not a regular file is treated as unreadable. The check and a later open by path are still two steps, so a path swapped concurrently is not covered."
+```
+
+### Task 10：`doctor`
+
+`doctor` 把前面各 Task 留下的狀態一次呈現出來：observed state 與原因、兩條 track、pending work、wake token（worker token 與 cooldown 分開）、worker log 的近期紀錄、各 source root 的列舉時間，以及 discovery 與 DB repo manifest 的差異。它是 reader（spec 6.7）：唯讀、不取得任何 lock、不修復任何東西。展開時的依據是 spec 6.1、6.4、6.7、6.10、3.3 與 C14、C19、C24；Part C 的細節與偏離見上方「Part C 展開說明（Task 10）」。
+
+**前置：** 本 Task 依賴 Task 12（`read_token`、`read_status`、`open_capped_log`、`classify_db` 在路徑類型穩定時已不會被 FIFO 等特殊檔案卡住）；`test_doctor_special_files.py` 在沒有 Task 12 的樹上會逾時失敗。
+
+**Part C 驗收阻擋項已由 Task 11 完成**（契約見 C24）：損壞的 `status.json` 由下一個取得 writer lock 的程序修復（DB 不是 fatal 時，下一個 hook 會自動喚醒 repair worker），持續發生的 `state_io_failed` 由 wake cooldown 節流。骨架在這裡原本把兩項寫成未完成的阻擋項，並把 `status_corrupt` 的建議寫成「下一次 writer 會重建」；兩者都已過時。`doctor` 只負責把這些狀態與修復路徑顯示出來。
+
+**Files:**
+- Create: `src/agent_context/runtime/doctor.py`
+- Modify: `src/agent_context/cli.py`（`doctor [--json]`）
+- Create: `tests/runtime/test_doctor_states.py`、`tests/runtime/test_doctor_wake_and_log.py`、`tests/runtime/test_doctor_discovery.py`、`tests/runtime/test_doctor_readonly.py`、`tests/runtime/test_doctor_cli.py`、`tests/runtime/test_doctor_special_files.py`
+- Modify: `docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md`（6.1、6.10 與修訂紀錄）
+
+**Interfaces:**
+- Produces（`agent_context.runtime.doctor`）：
+  - `DoctorReport`（`@dataclass(frozen=True)`，欄位都是凍結的資料型別或 tuple）：`generated_at`、`state`、`reason`、`status_generation`、`state_dir`、`db_path`、`db_state`（`missing`／`ok`／`older`／`newer`／`unrecognized`）、`index_error`、`status`（`file` 為 `ok`／`absent`／`corrupt`／`unreadable`，另有 `state`／`operation`／`run_id`／`heartbeat_age_seconds`）、`full_sync`／`incremental`（`last_result`／`consecutive_failures`／`next_retry_after`／`reason`／`message`／`failed_sources`；`status.json` 讀不到時為 `None`）、`pending`（`full_sync_work`／`incremental_work`／`corrupt`／`processing`／`requests`／`oldest_created_at`；目錄無法列舉時為 `None`，原因在 `pending_error`）、`wake`（`state` 為 `none`／`worker`／`cooldown`／`worker_expired`／`cooldown_expired`／`unusable`，另有 `created_at`／`owner_pid`／`age_seconds`／`stale_seconds`／`remaining_seconds`）、`log_events`（`category` 為 `spawn`／`cooldown`／`repair`，加上 `line`）、`source_roots`（`source_root_id`／`kind`／`last_enum_status`／`last_enum_at`／`age_seconds`）、`discovery`（`baseline` 為 `present`／`none`／`unavailable`，`complete`、`observed_repos`、`new`／`vanished`／`ownership_changed`／`ambiguous`、`scan_root_errors`、`identity_error`、`error`）、`suggestions`（句子，指令放在反引號內）。
+  - `collect(config, *, clock) -> DoctorReport`；`exit_code(report) -> int`（C14）；`to_dict(report)`（欄位原樣加上 `exit_code`）；`render_json(report) -> str`（排序鍵、縮排、UTF-8、時間戳為 UTC ISO）；`render_text(report) -> str`。
+  - 常數 `LOG_TAIL_BYTES`（256 KiB）、`LOG_EVENT_LIMIT`（10）、`COOLDOWN_ADVICE`（cooldown 的固定建議文字）、`STATE_UNREADABLE`。
+  - CLI：`agent-context doctor [--config-dir D] [--local-config P] [--json]`。
+- Consumes：`observe`／`classify_db`（observed state 與 DB 狀態，原樣採用，不重新判定）、`read_status`、`pending_summary`、`read_token`／`_is_live`（與 launcher 同一個 token 存活規則）、`worklog.LOG_NAME`、`pipeline.plan_run`（與 reconcile 同一份 discovery）、`schema.open_reader`／`read_meta`。
+- 輸出的 observed state 欄位在 JSON 是 `state`／`reason`（spec 6.1：腳本讀 `state` 欄位），文字輸出的第一行是 `state: <state> (<reason>)`，第二行是 `exit code: N`。
+
+**設計要點：**
+- **一次 `collect` 的讀取順序與一致性**：先 `observe`（observed state 的唯一來源），再各自讀 `status.json`、DB 狀態、pending、token、log、index 內容，最後做 discovery。各項是獨立的唯讀快照，不保證彼此之間的一致性（writer 可能在中間完成一次執行）；這是 reader 的既有性質（spec 6.7），`doctor` 不為它加鎖。
+- **observed state 完全沿用 `observe`**；唯一的例外是 `observe` 因為 pending census 的 `OSError`（例如 `dirty/` 不是目錄、沒有讀取權限）而拋出時，`doctor` 報告 `failed`／`state_unreadable`（exit 1），並在 `pending_error` 與建議中寫出原因。這一列不在 spec 6.7 的判定表裡，只出現在 `doctor`（見「偏離」第 1 點）。
+- **`status.json` 三種異常分開顯示**：`absent`（從未寫過，兩條 track 以初始狀態顯示）、`corrupt`（讀得到但無法解析）、`unreadable`（讀不到：EIO、EACCES）。後兩種在 `observe` 都是 `failed`／`status_corrupt`（`StatusUnreadableError` 是 `StatusCorruptError` 的子類別），但建議不同：損壞時說明 repair worker 會自動啟動、`agent-context reconcile` 可以立刻修復、舊的退避資訊無法保留；讀不到時說明 writer 不會覆寫它（Task 11：只有讀得到但無法解析的檔案會被重建），要檢查權限與檔案系統。兩種情況的 `full_sync`／`incremental` 都是 `None`（內容未知，不編造）。
+- **wake token 六種狀態**：`none`；`worker`／`cooldown`（未過期，存活判定是 `wake._is_live`，與 `try_launch` 同一個函式：`abs(now - created_at) <= stale_seconds`，等號仍有效，未來時間戳以距離計算）；`worker_expired`／`cooldown_expired`（下一次觸發會取代並啟動 worker）；`unusable`（檔案存在但讀不出：損壞、欄位不全、沒有 UTC offset、`cooldown` 不是布林、路徑不是檔案或 `stat` 失敗；launcher 會視為失效並取代）。`state_dir` 本身是檔案時，token 路徑不可能存在，視為 `none`（與 `observe` 對 DB 路徑的處理一致）。`remaining_seconds` 是 `stale_seconds` 減去年齡的距離，期滿或過期為 0。文字輸出把兩種身分寫成不同的句子：`a worker is responsible for the pending work` 與 `NO worker is handling the work`。cooldown 未過期時，建議固定加上 `COOLDOWN_ADVICE`（目前沒有 worker 在處理、請檢查 `state_dir` 的權限、檔案系統與 I/O、cooldown 期滿後再重試）；過期的 cooldown 與一般 token 都不加。
+- **worker log 只做有上限的尾端讀取**：以 `O_NONBLOCK` 開啟 `logs/worker.log`（唯讀、不建立）、對同一個 descriptor `fstat` 確認是 regular file，僅讀取最後 `LOG_TAIL_BYTES` 個位元組；只有窗口從行中間開始時才丟掉第一行（窗口前一個位元組不是換行才算；剛好從行首開始的第一行是完整的事件，要保留）；以 `errors="replace"` 解碼；每行截到 300 字元；只保留最近 `LOG_EVENT_LIMIT` 筆分類為 `repair`（`status.json is corrupt`、`status.json was rebuilt`、`repaired status`）、`cooldown`（含 `cooldown`）、`spawn`（`worker start took`、`spawning the worker`）的行，依時間先後排列。檔案不存在、是目錄、FIFO 或裝置、讀取失敗都是「沒有紀錄」，不拋例外、不建立 `logs/`；輪替出去的 `worker.log.1` 不讀。分類字串與寫 log 的程式碼分開維護，所以測試用真正的 `worker_main`／`run_writer` 產生三類各一筆（`test_a_slow_worker_start_...`、`test_a_repair_is_reported_...`、`test_a_cooldown_is_reported_...`），log 措辭改了會在這裡失敗。
+- **各 source root 距離上次列舉的時間**：讀 `source_roots.last_enum_at`；解析不了的時間戳顯示為「未知」而不是錯誤；目前設定會列舉、但 index 還沒有紀錄的 source（例如剛出現的 repo）列為「尚未列舉」，不是 0 秒。
+- **discovery 用 `plan_run`**：和 reconcile 是同一份 discovery（`observe_repos`／`classify_repo_evidence`，含 scan root 讀不到的處理），沒有另寫一份。每次 `collect` 都重新執行，不快取；成本與一次 reconcile 的 planning 相同，在真實來源上可能要幾十秒，這對手動指令可以接受。`plan_run` 同時給出各 source 的 id，用來列出尚未列舉的 root。
+- **discovery 與 manifest 的比對**（`repos` 表）：
+  - **baseline**：manifest 有任何一列，或 `meta.last_clean_generation` 已設定（一次完整且乾淨的同步，rebuild 也算，會寫下整份 manifest，所以空的 manifest 是真的「沒有 repo」）→ `present`；否則 `none`（尚無 baseline）；DB 不可用或 index 內容讀不出來 → `unavailable`（無法比對）。只有 `present` 才會產生 `new`／`vanished`／`ownership_changed`；`none` 與 `unavailable` 只列觀察到的 repo 數與 `ambiguous`，**不把任何 repo 報成新增**。
+  - `new`：目前觀察到、manifest 沒有的 `repo_identity`。`ownership_changed`：兩邊都是 `ok`，但 `scan_root_id` 或 `main_checkout_relative` 不同（entry 帶 `previous_*`）。`ambiguous`：目前狀態為 `ambiguous` 的 repo，與 baseline 無關，永遠列出；它可以同時出現在 `new`。
+  - `vanished`：manifest 有、目前沒觀察到，**而且** `discovery_complete`（沒有任何 scan root 讀不到）；有 scan root 讀不到時一律不判定（spec 3.3：只有完整、無錯誤的 discovery 才能認定來源消失），改列出讀不到的 scan root 與原因。
+  - `git_error` 的 repo 不在這四類內（spec 3.3 只要求回報四類）；它們已經以失敗的 source 出現在 `full_sync.failed_sources`。
+  - identity invariant（`RepoIdentityCollisionError`、`DuplicateSourceRootIdError`）不丟出 `collect`：寫進 `discovery.identity_error`，報告照常輸出，`exit_code` 回 3（C14）。其他 `OSError` 寫進 `discovery.error`，不影響 exit code（沒有 observed state 以外的失敗來源）。設定檔錯誤在 `collect` 之前（`load_config`）就由 CLI 以 stderr 一行與 exit 2 結束。
+- **建議文字依狀態而定**（`_suggestions`）：
+  - `unavailable`／`no_index` → `agent-context rebuild`；`schema_mismatch` 且 DB 為 `older` → `agent-context rebuild`；`schema_mismatch` 其他（外來或損壞，`unrecognized`）→ 不會自動刪除，人工確認後移除檔案再 `rebuild`；`schema_newer` → 不降版，改用較新的版本，或確認可以丟棄後人工移除再 `rebuild`。
+  - `failed`：`full_sync_failed`／`incremental_failed` → 檢視原因後 `agent-context reconcile --ignore-backoff`；`stale_worker` → 下一個 writer 會復原，要立刻復原就執行 `agent-context reconcile`；`status_corrupt` → 見上（**取代**骨架的「下一次 writer 會重建」，Task 11 之後 repair worker 會自動啟動）；`state_unreadable` → 檢查 `state_dir` 的權限與檔案系統。
+  - `requested` → `agent-context reconcile` 立即處理，或等下一個 hook；`never_reconciled` → `agent-context reconcile`。`running` → 不需要處理。`clean` → 沒有建議。
+  - 另外：cooldown 未過期 → `COOLDOWN_ADVICE`；discovery 有新增／消失／歸屬改變 → `agent-context reconcile` 會套用；有 `ambiguous` → 說明沒有唯一的主要 checkout，在解決之前會持續出現在失敗的 source 中。
+- **唯讀**（C19）：`doctor.py` 不 import `WriterLock`、`coordinator`、`log_event`，不呼叫 `ensure_dirs`；token 以 `os.stat`＋`read_token` 無鎖讀取（不進 guard lock）；DB 只經 `classify_db`／`schema.open_reader`（`ok` 之外的狀態不再開第二次）。測試把 `fcntl.flock` 換成一個一呼叫就失敗的函式，並在另一個程序真的持有 `writer.lock` 與 `wake.lock` 時執行 `collect`。
+- **文字輸出的語言**：報告、建議與 `COOLDOWN_ADVICE` 用英文，沿用 CLI 其他使用者可見訊息與 log 的語言（`_fatal_message`、log 行）；骨架對 cooldown 建議的要求是語意（沒有 worker 在處理、檢查權限／檔案系統／I/O、期滿後重試），測試固定的是這些語意詞。若要改成中文，只改 `doctor.py` 的字串與測試中的 `needle`。
+- **CLI**：`doctor` 的 `--config-dir`／`--local-config` 與其他子指令相同，`--json` 輸出縮排的 JSON，否則輸出文字；沒有 `--wait`。`_run_doctor_command` 在函式內才 import `doctor`（它會載入 `pipeline`，不能讓 `import agent_context.cli` 付這個代價；`test_importing_the_cli_does_not_load_doctor_or_the_sync_core` 固定），沿用既有的 `ConfigError`→2 處理。
+
+**測試對照（裁決 → 測試）：**
+- 每種 observed state 一個 JSON 快照加 exit code：`clean`、`running`、`requested`（`reconcile_request`、`dirty_markers`、`never_reconciled`）、`failed`（`full_sync_failed`、`incremental_failed[failed|partial]`、`stale_worker`、`status_corrupt` 的損壞與讀不到兩種、`state_unreadable`）、`unavailable`（`no_index`、older、newer、外來／損壞／非 WAL 三種）→ `test_doctor_states.py` 中各狀態的測試與 `test_json_and_text_both_state_the_observed_state_and_agree_on_the_exit_code[6 種]`；損壞的 pending 檔案計入 `corrupt`、`requests` → `test_damaged_pending_files_are_counted_as_corrupt`；`unavailable` 仍顯示 `status_generation` 與 track → `test_an_unavailable_index_still_reports_the_status_generation_and_tracks`；index 內容讀不出來不拋例外 → `test_an_index_whose_tables_cannot_be_read_is_reported_not_raised`；`state_dir` 本身是檔案 → `test_a_state_dir_that_is_a_file_is_reported_without_raising`。
+- exit code 與 identity invariant → 上述各快照內的 `exit_code`、`test_a_discovery_identity_violation_is_exit_3_whatever_the_state`、`test_an_identity_invariant_violation_exits_3_but_still_prints_the_report`、`test_a_configuration_error_exits_2_with_one_line_on_stderr_and_nothing_on_stdout`。
+- worker token 與 cooldown 分開顯示、年齡與剩餘時間、建議文字 → `test_a_live_worker_token_says_a_worker_is_responsible_...`、`test_a_live_cooldown_says_no_worker_is_handling_the_work_and_what_to_check`；cooldown 的存活／邊界／過期（live、剛好 60 秒、60.001 秒、1 小時，兩種身分各一，並與 `try_launch` 對同一個 token 的結果比對）→ `test_the_expiry_boundary_is_the_launchers[12 組]`、`test_an_expired_token_says_the_next_trigger_replaces_it`、未來時間戳、無法使用的 token（4 種內容、路徑不是檔案、`stat` 本身失敗 → `test_a_token_that_cannot_even_be_examined_is_unusable_not_absent`；`state_dir` 是檔案時沒有 token）。
+- worker log：缺檔、是目錄、分類與順序、上限（最新的 10 筆）、尾端讀取、窗口從行中間開始（第一行丟掉）與剛好從行首（含從換行字元本身）開始（第一行保留）→ `test_the_first_line_of_the_window_is_dropped_only_when_the_window_starts_inside_it[3 種]`、長行與非文字位元組、不讀備份、真實 `worker_main`／`run_writer` 產生的三類 → `test_doctor_wake_and_log.py` 後半。
+- discovery：新增、消失、scan root 讀不到不判消失、空 manifest 加乾淨基準後出現的第一批 repo 算新增、無 baseline（不報新增）、無可用 index、ambiguous（有／無 baseline、主要 checkout 被排除後轉為 ambiguous 且不算新增）、歸屬改變（真實的兩個 scan root，以及直接改 manifest 的 `scan_root_id`／`main_checkout_relative` 各一）、identity 與 `OSError`、不快取、各 root 的列舉時間、無法解析的時間戳與未來的時間戳 → `test_doctor_discovery.py`。
+- 唯讀（C19）：DB 在 `state_dir` 之外／之內 × 三種狀態目錄內容（閒置、全部損壞、忙碌）、沒有建立 lock 檔與 log、缺少的 `state_dir` 與 DB 目錄不被建立、外來／截斷／損壞／非 WAL 的 DB 完全不留痕跡、discovery 不寫 DB、writer lock 與 guard lock 被持有（同程序，且 `fcntl.flock` 被停用；另一個程序）、不干擾之後的 launcher 與 writer → `test_doctor_readonly.py`。
+- CLI：`--json`、文字、exit 0／1／2／3、不啟動 worker、不改狀態、不在 import `cli` 時載入 `doctor` → `test_doctor_cli.py`。
+- 特殊檔案：FIFO 與指向 FIFO 的符號連結，各放在 `wake.token`、`worker.log`、`status.json`、DB 路徑、`dirty/` 的 marker，端到端執行 `python -m agent_context.cli doctor --json`（timeout 10 秒），報告必須是 `unusable`／沒有事件／`unreadable`／`unrecognized`／被忽略 → `test_doctor_special_files.py`（10 組）。共用讀取點本身的行為與測試在 Task 12。
+
+
+- [ ] **Step 1：寫狀態快照與 exit code 的測試**
 
 建立 `tests/runtime/test_doctor_states.py`：
 
@@ -16699,7 +16765,7 @@ def test_a_discovery_identity_violation_is_exit_3_whatever_the_state(project, cl
     assert render_text(violated).splitlines()[0] == "state: clean"
 ```
 
-- [ ] **Step 7：寫 wake token 與 worker log 的測試**
+- [ ] **Step 2：寫 wake token 與 worker log 的測試**
 
 建立 `tests/runtime/test_doctor_wake_and_log.py`：
 
@@ -17024,7 +17090,7 @@ def test_a_cooldown_is_reported_as_cooldown_lines_and_as_a_live_cooldown_token(p
     assert COOLDOWN_ADVICE.format(state_dir=project.state_dir) in report.suggestions
 ```
 
-- [ ] **Step 8：寫 discovery 的測試**
+- [ ] **Step 3：寫 discovery 的測試**
 
 建立 `tests/runtime/test_doctor_discovery.py`：
 
@@ -17376,7 +17442,7 @@ def test_a_timestamp_in_the_future_is_shown_as_such_not_as_zero(world, clock):
     assert "30s in the future" in render_text(report)
 ```
 
-- [ ] **Step 9：寫唯讀的測試**
+- [ ] **Step 4：寫唯讀的測試**
 
 建立 `tests/runtime/test_doctor_readonly.py`：
 
@@ -17640,7 +17706,7 @@ def test_doctor_completes_while_another_process_holds_the_writer_lock_and_the_wa
         finish_child(child)
 ```
 
-- [ ] **Step 10：執行並確認失敗**
+- [ ] **Step 5：執行並確認失敗**
 
 ```bash
 PYTHONPATH=src .venv/bin/pytest tests/runtime/test_doctor_states.py tests/runtime/test_doctor_wake_and_log.py tests/runtime/test_doctor_discovery.py tests/runtime/test_doctor_readonly.py -q -W error --tb=no
@@ -17657,7 +17723,7 @@ ERROR tests/runtime/test_doctor_readonly.py
 4 errors
 ```
 
-- [ ] **Step 11：實作 `doctor.py`**
+- [ ] **Step 6：實作 `doctor.py`**
 
 建立 `src/agent_context/runtime/doctor.py`：
 
@@ -18320,16 +18386,16 @@ def render_text(report: DoctorReport) -> str:
     return "\n".join(lines)
 ```
 
-- [ ] **Step 12：執行並確認通過**
+- [ ] **Step 7：執行並確認通過**
 
 ```bash
 PYTHONPATH=src .venv/bin/pytest tests/runtime/test_doctor_states.py tests/runtime/test_doctor_wake_and_log.py tests/runtime/test_doctor_discovery.py tests/runtime/test_doctor_readonly.py -q -W error
 PYTHONPATH=src .venv/bin/pytest tests -q -W error
 ```
 
-預期：第一行 `106 passed`；全套 `1770 passed`。
+預期：第一行 `106 passed`；全套 `1770 passed`（Task 12 結束時 1664 passed 個，本階段新增 106 個）。
 
-- [ ] **Step 13：寫 CLI 的測試**
+- [ ] **Step 8：寫 CLI 的測試**
 
 建立 `tests/runtime/test_doctor_cli.py`：
 
@@ -18474,8 +18540,9 @@ def test_importing_the_cli_does_not_load_doctor_or_the_sync_core(child_env):
 
 ```python
 """doctor must report a FIFO (or a symlink to one) at any path it reads instead of waiting for a
-writer that never comes (spec 6.1: a problem is reported, the command is not interrupted).
-Each run is a child process with a timeout, so a regression fails the test instead of hanging it."""
+writer that never comes (spec 6.1: a problem is reported, the command is not interrupted), as long
+as the path's type is stable while doctor runs. Each run is a child process with a timeout, so a
+regression fails the test instead of hanging it."""
 import json
 import os
 import subprocess
@@ -18544,7 +18611,7 @@ def test_a_special_file_at_a_path_doctor_reads_is_reported_not_waited_on(
     assert report["exit_code"] == completed.returncode
 ```
 
-- [ ] **Step 14：執行並確認失敗**
+- [ ] **Step 9：執行並確認失敗**
 
 ```bash
 PYTHONPATH=src .venv/bin/pytest tests/runtime/test_doctor_cli.py tests/runtime/test_doctor_special_files.py -q -W error --tb=no
@@ -18575,7 +18642,7 @@ FAILED tests/runtime/test_doctor_special_files.py::test_a_special_file_at_a_path
 18 failed, 1 passed
 ```
 
-- [ ] **Step 15：接上 CLI**
+- [ ] **Step 10：接上 CLI**
 
 `src/agent_context/cli.py`：
 
@@ -18629,16 +18696,16 @@ diff --git a/src/agent_context/cli.py b/src/agent_context/cli.py
              # M1: every config problem (missing file, bad YAML, unknown key, ...) is a
 ```
 
-- [ ] **Step 16：執行並確認通過**
+- [ ] **Step 11：執行並確認通過**
 
 ```bash
 PYTHONPATH=src .venv/bin/pytest tests/runtime/test_doctor_cli.py tests/runtime/test_doctor_special_files.py -q -W error
 PYTHONPATH=src .venv/bin/pytest tests -q -W error
 ```
 
-預期：第一行 `19 passed`；全套 `1789 passed`。
+預期：第一行 `19 passed`；全套 `1789 passed`（本階段新增 19 個）。
 
-- [ ] **Step 17：全套測試與重複執行**
+- [ ] **Step 12：全套測試與重複執行**
 
 ```bash
 PYTHONPATH=src .venv/bin/pytest -q -W error
@@ -18647,7 +18714,7 @@ PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W erro
 
 預期：兩個環境都是 `1789 passed`。
 
-`doctor` 與特殊檔案的測試在每個環境各重複 3 次：
+Task 10 的 6 個測試檔加上 Task 12 的 `test_special_files.py` 在每個環境各重複 3 次：
 
 ```bash
 for i in 1 2 3; do
@@ -18665,9 +18732,9 @@ git status --short
 git diff --stat -- src tests
 ```
 
-預期：`src` 的變更是新檔 `runtime/doctor.py`，加上 `cli.py`、`runtime/statefiles.py`、`status.py`、`wake.py`、`worklog.py`、`observe.py`；測試是上述 7 個新檔，加上 `test_coordinator_status_repair.py`、`test_trigger_status_repair.py`、`test_worker_cooldown.py` 的 status 讀取注入（沒有改動任何斷言）。
+預期：`src` 的變更只有新檔 `runtime/doctor.py` 與 `cli.py`；測試是 Task 10 的 6 個新檔（`test_doctor_states`、`test_doctor_wake_and_log`、`test_doctor_discovery`、`test_doctor_readonly`、`test_doctor_cli`、`test_doctor_special_files`）；沒有改動任何既有測試。上面重複執行的 157 個測試包含 Task 12 的 `test_special_files.py`（32 個）。
 
-- [ ] **Step 18：更新 spec v3.7**
+- [ ] **Step 13：更新 spec v3.7**
 
 行為寫法，不寫實作名稱：6.1 的 `doctor` 列補上內容，並新增一段說明 `doctor` 是 reader、狀態有問題時寫進報告而不是讓指令中斷、wake token 與 cooldown 的顯示、`status.json` 損壞與讀不到的區別、`state_unreadable`、discovery 比對的規則；6.10 改成各 source root 距離上次列舉的時間；修訂紀錄補一行。
 
@@ -18688,7 +18755,7 @@ diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.m
  
  `doctor` 的 exit code：observed state（6.7）為 `clean`、`running`、`requested` 時為 0；`failed`、`unavailable` 時為 1；設定檔錯誤為 2；identity invariant 違反為 3。JSON 與文字輸出都明列 observed state；需要「只接受 clean」的腳本應讀輸出中的 state 欄位，不能只看 exit code。
  
-+`doctor` 是 reader（6.7）：不取得 writer lock 與 wake guard lock，不建立也不修改任何狀態檔，不寫 log，也不建立不存在的 `state_dir`；DB 只以 6.7 規定的方式探測。其他程序持有任一 lock 時 `doctor` 照常完成。狀態檔或 DB 有問題（`status.json` 損壞或讀不到、wake token 損壞、request 損壞、DB 不存在、外來或較新的 DB）時，一律寫進報告，指令不會因此中斷。報告包含：
++`doctor` 是 reader（6.7）：不取得 writer lock 與 wake guard lock，不建立也不修改任何狀態檔，不寫 log，也不建立不存在的 `state_dir`；DB 只以 6.7 規定的方式探測。其他程序持有任一 lock 時 `doctor` 照常完成。狀態檔或 DB 有問題（`status.json` 損壞或讀不到、wake token 損壞、request 損壞、DB 不存在、外來或較新的 DB）時，一律寫進報告，指令不會因此中斷（檔案類型在檢查與開啟之間被同時換掉的競爭窗口除外）。報告包含：
 +
 +- wake token：標明年齡與剩餘時間。未過期的一般 token 表示有 worker 負責處理；未過期的冷卻 token（6.4）表示沒有 worker 在處理，剩餘時間是 `wake.stale_seconds` 減去年齡，並建議檢查 `state_dir` 的權限、檔案系統與 I/O，待冷卻期滿後再重試。已過期的 token 標為過期，下一次觸發會取代它。
 +- `status.json`：無法解析與讀不到內容都觀察為 `failed`／`status_corrupt`（6.7），報告另外標明是哪一種。無法解析時，建議等待自動啟動的 repair worker，或執行 `agent-context reconcile` 立即修復；讀不到時，說明 writer 不會覆寫它，應檢查權限與檔案系統。
@@ -18725,11 +18792,11 @@ zhtw-mcp lint $spec | tail -4
 
 預期：`grep` 沒有輸出；`zhtw-mcp lint` 的 issue 數與修改前相同（88，皆為既有的用詞慣例與提示）。
 
-- [ ] **Step 19：commit**
+- [ ] **Step 14：commit**
 
 ```bash
-git add src/agent_context tests/runtime docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md
-git commit -m "Add a read-only doctor report and stop state-file readers from blocking on special files" -m "doctor reports the observed state, both tracks, pending work, the wake token (a worker token and a cooldown are shown apart), recent spawn, cooldown and repair log lines, the time since each source root was enumerated and the discovery changes against the repo manifest. It takes no lock, writes nothing and reports odd state instead of raising. The shared readers of status.json and wake.token, the worker log open and the index path check no longer wait on a FIFO."
+git add src/agent_context/runtime/doctor.py src/agent_context/cli.py tests/runtime docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md
+git commit -m "Add a read-only doctor report with wake cooldown, log events and discovery changes" -m "doctor reports the observed state, both tracks, pending work, the wake token (a worker token and a cooldown are shown apart), recent spawn, cooldown and repair log lines, the time since each source root was enumerated and the discovery changes against the repo manifest. It takes no lock, writes nothing and reports odd state instead of raising."
 ```
 
 ---
@@ -18750,12 +18817,13 @@ git commit -m "Add a read-only doctor report and stop state-file readers from bl
 
 ## 修訂紀錄
 
-- r10（2026-10-10）：Part C 展開 Task 10 `doctor`。
-  - Task 10 由骨架展開成逐步的 TDD 計畫（三個階段各自先紅後綠，157 個新測試）：新增 `runtime/doctor.py`（報告內容、worker token 與 cooldown 分開顯示、worker log 近期紀錄、各 source root 的列舉時間、discovery 與 repo manifest 比對、唯讀）與 CLI `doctor [--json]`。
+- r10（2026-10-10）：Part C 展開 Task 12 與 Task 10 `doctor`。
+  - Part C 的順序是 Task 11 → Task 12 → Task 10。Task 10 由骨架展開成逐步的 TDD 計畫（兩個階段各自先紅後綠）：新增 `runtime/doctor.py`（報告內容、worker token 與 cooldown 分開顯示、worker log 近期紀錄、各 source root 的列舉時間、discovery 與 repo manifest 比對、唯讀）與 CLI `doctor [--json]`。
+  - 新增 Task 12（狀態檔特殊檔案防護，Task 10 的前置；codex-reviewer 審查 Task 10 時發現 FIFO 會讓共用讀取點卡住，再審查要求拆成獨立 Task）：`statefiles.read_regular_file`、`status.py`／`wake.py`／`worklog.py`／`observe.py` 的非阻塞讀取與開檔；保證限定在路徑類型穩定（沒有被同時換掉）時，DB 路徑的 `stat` 與 sqlite 開檔之間的替換窗口列為殘餘風險。共 157 個新測試（Task 12 為 32，Task 10 為 106 加 19）。
   - 阻擋項段落與 `status_corrupt`／`stale_worker` 的建議文字改寫為 Task 11 之後的現況；C14 補一句：identity invariant 由 `doctor` 的 discovery 發現時報告仍輸出、exit 3。
   - spec 6.1（`doctor` 的內容、reader 保證、`state_unreadable`、discovery 比對規則）、6.10 與修訂紀錄由 Task 10 Step 13 的 patch 更新。
-  - 新的決定（codex-reviewer 已接受第 1–7 點）：見「Part C 展開說明（Task 10）」的偏離。
-  - codex-reviewer 審查（8ccb452）後修正：共用的狀態檔讀取不再被 FIFO 等特殊檔案卡住（偏離第 9 點）、log 尾端窗口恰好從行首開始時保留第一行、spec 修訂紀錄對 baseline 的敘述改為與規則一致。
+  - 新的決定（codex-reviewer 已接受第 1–7 點）：見「Part C 展開說明（Task 12、Task 10）」的偏離。
+  - codex-reviewer 審查（8ccb452、6c2814d）後修正：特殊檔案防護（偏離第 9 點）、log 尾端窗口恰好從行首開始時保留第一行、spec 修訂紀錄對 baseline 的敘述改為與規則一致、拆出 Task 12。
 - r9（2026-10-10）：Part C 展開 Task 11（codex-reviewer msg 1138 的兩項裁決）。
   - 新增 C24：損壞 `status.json` 的修復（取得 lease 後、任何其他步驟之前；不算失敗；`status_generation` 以 UTC epoch 微秒數作為 seed；讀取失敗不重建，且本身不單獨喚醒（另有到期工作時照既有判定）；`wake_if_due` 對解析失敗的 status 在沒有 pending work 時也啟動一個 repair worker，fatal DB 不喚醒），以及 detached worker 在狀態無法被記錄時留下 wake cooldown（新的 `token_id`、`cooldown: true`、不覆蓋他人的有效 token、`LaunchOutcome` 新增 `cooldown`、不寫任何 track）。C7、C16 R1／R3 同步改寫引用 C24。
   - 新增 Task 11（排在 Task 10 之前，分兩個階段各自先紅後綠）；Task 10 的 Interfaces 補一行：`doctor` 要分開顯示 worker token 與 cooldown。
