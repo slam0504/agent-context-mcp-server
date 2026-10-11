@@ -62,6 +62,11 @@ def build_parser() -> argparse.ArgumentParser:
         "(manual use only -- hooks pass their payload cwd).",
     )
 
+    doctor_parser = subparsers.add_parser("doctor", help="Read-only health check (spec 6.1)")
+    doctor_parser.add_argument("--config-dir", type=Path, default=_default_config_dir())
+    doctor_parser.add_argument("--local-config", type=Path, default=_default_local_config_path())
+    doctor_parser.add_argument("--json", action="store_true", help="Print the report as JSON instead of text")
+
     return parser
 
 
@@ -116,6 +121,17 @@ def _run_inventory_command(args: argparse.Namespace) -> int:
 
     has_enumeration_error = any(s.enumeration_error is not None for s in report.sources)
     return 1 if has_enumeration_error or report.slug_index_errors else 0
+
+
+def _run_doctor_command(args: argparse.Namespace) -> int:
+    from agent_context.config.loader import load_config
+    from agent_context.runtime import doctor
+    from agent_context.runtime.statefiles import SYSTEM_CLOCK
+
+    config = load_config(args.config_dir, args.local_config)
+    report = doctor.collect(config, clock=SYSTEM_CLOCK)
+    print(doctor.render_json(report) if args.json else doctor.render_text(report))
+    return doctor.exit_code(report)
 
 
 def _exit_code(outcome: str, reason_code: str | None) -> int:
@@ -203,10 +219,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(arguments)
 
-    if args.command in ("inventory", "rebuild", "reconcile", "index"):
+    if args.command in ("inventory", "rebuild", "reconcile", "index", "doctor"):
         try:
             if args.command == "inventory":
                 return _run_inventory_command(args)
+            if args.command == "doctor":
+                return _run_doctor_command(args)
             return _run_sync_command(args)
         except ConfigError as exc:
             # M1: every config problem (missing file, bad YAML, unknown key, ...) is a

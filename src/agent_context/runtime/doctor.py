@@ -1,0 +1,677 @@
+"""doctor: the read-only health report (spec 6.1, 6.7, 6.10, 3.3).
+
+It reads the same files a reader may read and nothing else: it never takes the writer lock or
+the wake guard, never creates a directory or a state file, never writes a log line, and opens
+the database only through schema.open_reader (C19). The one thing it does that no other reader
+does is discovery (spec 3.3: only reconcile and doctor run it); that is slow on real sources and
+is not cached.
+
+Odd state is reported, not raised: an unreadable state directory, a damaged status.json, wake
+token or request, a missing, foreign or newer database. The two exceptions are the C14 exit
+codes: a configuration error never gets this far (the CLI turns it into exit 2), and an identity
+invariant violation found by discovery is part of the report and makes the exit code 3.
+"""
+from __future__ import annotations
+
+import errno
+import json
+import os
+import sqlite3
+import stat
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal
+
+from agent_context.adapters.discovery import RepoRecord
+from agent_context.ownership.identity import RepoIdentityCollisionError
+from agent_context.pipeline import DuplicateSourceRootIdError, PlannedRun, plan_run
+from agent_context.runtime.observe import DbState, Observation, classify_db, observe
+from agent_context.runtime.pending import PendingSummary, pending_summary
+from agent_context.runtime.statefiles import Clock, StateLayout, format_utc, parse_utc
+from agent_context.runtime.status import (
+    HEARTBEAT_STALE_SECONDS,
+    StatusCorruptError,
+    StatusFile,
+    StatusUnreadableError,
+    TrackState,
+    read_status,
+)
+from agent_context.runtime.wake import WakeToken, _is_live, read_token
+from agent_context.runtime.worklog import LOG_NAME
+from agent_context.store import schema
+
+if TYPE_CHECKING:
+    from agent_context.config.models import AppConfig
+
+StatusFileState = Literal["ok", "absent", "corrupt", "unreadable"]
+WakeState = Literal["none", "worker", "cooldown", "worker_expired", "cooldown_expired", "unusable"]
+LogCategory = Literal["spawn", "cooldown", "repair"]
+Baseline = Literal["present", "none", "unavailable"]
+
+# observe() lets an OSError from the pending census escape; a doctor that cannot read the state
+# directory has nothing better to say than this, and it is not a row of the spec 6.7 table.
+STATE_UNREADABLE = "state_unreadable"
+
+# Only the tail of the capped log is read, so a log at its cap costs a bounded read.
+LOG_TAIL_BYTES = 256 * 1024
+LOG_EVENT_LIMIT = 10
+_LOG_LINE_LIMIT = 300
+
+# worklog.open_capped_log refuses a worker.log that is not a regular file, so spawn_detached fails
+# and every hook retries without a log to show for it. Manual reconcile and rebuild never spawn.
+WORKER_LOG_NOT_REGULAR = "worker.log is not a regular file; automatic detached workers cannot start"
+
+COOLDOWN_ADVICE = (
+    "No worker is handling the pending work right now: the wake cooldown is holding launchers back "
+    "because the state directory could not record the last run. Check the permissions, the filesystem "
+    "and the I/O health of {state_dir}, then retry after the cooldown expires."
+)
+
+
+@dataclass(frozen=True)
+class StatusReport:
+    file: StatusFileState
+    state: str | None
+    operation: str | None
+    run_id: str | None
+    heartbeat_age_seconds: float | None
+
+
+@dataclass(frozen=True)
+class TrackReport:
+    last_result: str | None
+    consecutive_failures: int
+    next_retry_after: datetime | None
+    reason: str | None
+    message: str | None
+    failed_sources: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PendingReport:
+    full_sync_work: int
+    incremental_work: int
+    corrupt: int
+    processing: int
+    requests: int
+    oldest_created_at: datetime | None
+
+
+@dataclass(frozen=True)
+class WakeReport:
+    state: WakeState
+    created_at: datetime | None
+    owner_pid: int | None
+    age_seconds: float | None
+    stale_seconds: int
+    remaining_seconds: float | None
+
+
+@dataclass(frozen=True)
+class LogEvent:
+    category: LogCategory
+    line: str
+
+
+@dataclass(frozen=True)
+class RootEnumeration:
+    source_root_id: str
+    kind: str | None
+    last_enum_status: str | None
+    last_enum_at: datetime | None
+    age_seconds: float | None
+
+
+@dataclass(frozen=True)
+class RepoEntry:
+    repo_identity: str
+    common_dir: str
+    scan_root_id: str
+    main_checkout_relative: str | None
+    status: str
+    previous_scan_root_id: str | None = None
+    previous_main_checkout_relative: str | None = None
+
+
+@dataclass(frozen=True)
+class DiscoveryReport:
+    baseline: Baseline
+    complete: bool | None
+    observed_repos: int
+    new: tuple[RepoEntry, ...]
+    vanished: tuple[RepoEntry, ...]
+    ownership_changed: tuple[RepoEntry, ...]
+    ambiguous: tuple[RepoEntry, ...]
+    scan_root_errors: tuple[tuple[str, str], ...]
+    identity_error: str | None
+    error: str | None
+
+
+@dataclass(frozen=True)
+class DoctorReport:
+    generated_at: datetime
+    state: str
+    reason: str | None
+    status_generation: int | None
+    state_dir: str
+    db_path: str
+    db_state: DbState
+    index_error: str | None
+    status: StatusReport
+    full_sync: TrackReport | None
+    incremental: TrackReport | None
+    pending: PendingReport | None
+    pending_error: str | None
+    wake: WakeReport
+    log_events: tuple[LogEvent, ...]
+    worker_log_error: str | None
+    source_roots: tuple[RootEnumeration, ...]
+    discovery: DiscoveryReport
+    suggestions: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _Index:
+    roots: tuple[RootEnumeration, ...]
+    manifest: dict[str, RepoEntry]
+    has_baseline: bool
+
+
+def exit_code(report: DoctorReport) -> int:
+    """C14. A configuration error (2) is raised before a report exists."""
+    if report.discovery.identity_error is not None:
+        return 3
+    return 1 if report.state in ("failed", "unavailable") else 0
+
+
+def collect(config: AppConfig, *, clock: Clock) -> DoctorReport:
+    layout = StateLayout.for_config(config)
+    now = clock.now()
+    db_path = config.local.db_path
+
+    try:
+        observation = observe(config, layout, clock=clock)
+    except OSError as exc:
+        observation = Observation("failed", STATE_UNREADABLE, None)
+        unreadable_detail: str | None = str(exc)
+    else:
+        unreadable_detail = None
+
+    status_state, status = _read_status(layout)
+    db_state = classify_db(db_path)
+    index, index_error = _read_index(db_path, now) if db_state == "ok" else (None, None)
+    pending, pending_error = _read_pending(layout)
+    wake = _wake_report(layout, config.local.wake.stale_seconds, now)
+    discovery, planned_ids = _discover(config, index, now)
+    roots = _source_roots(index, planned_ids, now)
+
+    report = DoctorReport(
+        generated_at=now,
+        state=observation.state,
+        reason=observation.reason,
+        status_generation=observation.status_generation,
+        state_dir=str(layout.root),
+        db_path=str(db_path),
+        db_state=db_state,
+        index_error=index_error,
+        status=_status_report(status_state, status, now),
+        full_sync=_track_report(status.full_sync) if status is not None else None,
+        incremental=_track_report(status.incremental) if status is not None else None,
+        pending=pending,
+        pending_error=pending_error or unreadable_detail,
+        wake=wake,
+        log_events=_log_events(layout),
+        worker_log_error=_worker_log_error(layout),
+        source_roots=roots,
+        discovery=discovery,
+        suggestions=(),
+    )
+    return replace(report, suggestions=tuple(_suggestions(report)))
+
+
+# --- status.json, pending work, wake token --------------------------------------------------------
+
+def _read_status(layout: StateLayout) -> tuple[StatusFileState, StatusFile | None]:
+    """An absent status.json is the initial state, which is what a writer would start from."""
+    try:
+        status = read_status(layout)
+    except StatusUnreadableError:
+        return "unreadable", None
+    except StatusCorruptError:
+        return "corrupt", None
+    if status is None:
+        return "absent", StatusFile.initial()
+    return "ok", status
+
+
+def _status_report(state: StatusFileState, status: StatusFile | None, now: datetime) -> StatusReport:
+    if state != "ok" or status is None:
+        return StatusReport(state, None, None, None, None)
+    heartbeat_age = (now - status.heartbeat_at).total_seconds() if status.heartbeat_at is not None else None
+    return StatusReport("ok", status.state, status.operation, status.run_id, _rounded(heartbeat_age))
+
+
+def _track_report(track: TrackState) -> TrackReport:
+    return TrackReport(
+        track.last_result, track.consecutive_failures, track.next_retry_after, track.last_reason_code,
+        track.last_message, track.failed_sources,
+    )
+
+
+def _read_pending(layout: StateLayout) -> tuple[PendingReport | None, str | None]:
+    try:
+        summary: PendingSummary = pending_summary(layout)
+    except OSError as exc:
+        return None, str(exc)
+    return PendingReport(
+        summary.full_sync_work, summary.incremental_work, summary.corrupt, summary.processing, summary.requests,
+        summary.oldest_created_at,
+    ), None
+
+
+def _wake_report(layout: StateLayout, stale_seconds: int, now: datetime) -> WakeReport:
+    """The token as an unlocked reader sees it. A live worker token means a worker is
+    responsible; a live cooldown token means nobody is."""
+    try:
+        os.stat(layout.wake_token)
+    except (FileNotFoundError, NotADirectoryError):
+        return WakeReport("none", None, None, None, stale_seconds, None)
+    except OSError:
+        return WakeReport("unusable", None, None, None, stale_seconds, None)
+    token: WakeToken | None = read_token(layout)
+    if token is None:
+        return WakeReport("unusable", None, None, None, stale_seconds, None)
+    age = (now - token.created_at).total_seconds()
+    if _is_live(token, now, stale_seconds):
+        state: WakeState = "cooldown" if token.cooldown else "worker"
+        remaining: float | None = max(0.0, stale_seconds - abs(age))
+    else:
+        state = "cooldown_expired" if token.cooldown else "worker_expired"
+        remaining = 0.0
+    return WakeReport(state, token.created_at, token.owner_pid, _rounded(age), stale_seconds, _rounded(remaining))
+
+
+# --- worker.log -----------------------------------------------------------------------------------
+
+def _log_category(line: str) -> LogCategory | None:
+    if "status.json is corrupt" in line or "status.json was rebuilt" in line or "repaired status" in line:
+        return "repair"
+    if "cooldown" in line:
+        return "cooldown"
+    if "worker start took" in line or "spawning the worker" in line:
+        return "spawn"
+    return None
+
+
+def _read_log_tail(path: Path) -> tuple[bytes, bool]:
+    """(the last LOG_TAIL_BYTES of the log, whether that window starts in the middle of a line).
+    The file is opened non-blocking and the same descriptor is checked to be a regular file, so a
+    FIFO or a device at this path is simply no log."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        size = handle.seek(0, os.SEEK_END)
+        start = max(0, size - LOG_TAIL_BYTES)
+        if start == 0:
+            handle.seek(0)
+            return handle.read(LOG_TAIL_BYTES), False
+        # One byte before the window tells whether the window begins on a line start.
+        handle.seek(start - 1)
+        raw = handle.read(LOG_TAIL_BYTES + 1)
+        return raw[1:], raw[:1] != b"\n"
+
+
+def _log_events(layout: StateLayout) -> tuple[LogEvent, ...]:
+    """The newest spawn-timeout, cooldown and repair lines of the capped worker log. A bounded
+    read of its tail; a log that is missing, unreadable, not a regular file or not text is simply
+    no lines."""
+    try:
+        raw, cut = _read_log_tail(layout.logs_dir / LOG_NAME)
+    except OSError:
+        return ()
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    if cut:
+        lines = lines[1:]
+    events = [
+        LogEvent(category, line[:_LOG_LINE_LIMIT]) for line in lines if (category := _log_category(line)) is not None
+    ]
+    return tuple(events[-LOG_EVENT_LIMIT:])
+
+
+def _worker_log_error(layout: StateLayout) -> str | None:
+    """WORKER_LOG_NOT_REGULAR when logs/worker.log exists but, symlinks followed (as
+    open_capped_log follows them), is not a regular file: a FIFO, a device, a directory, a
+    symlink to /dev/null. Anything else is None: a regular file, a missing or dangling path (the
+    log would be created), and a path that cannot even be examined (EACCES, ELOOP, EIO), where
+    nothing can be said about the log."""
+    try:
+        mode = os.stat(layout.logs_dir / LOG_NAME).st_mode
+    except OSError:
+        return None
+    return None if stat.S_ISREG(mode) else WORKER_LOG_NOT_REGULAR
+
+
+# --- the index: manifest and per-root enumeration times -------------------------------------------
+
+def _read_index(db_path: Path, now: datetime) -> tuple[_Index | None, str | None]:
+    try:
+        conn = schema.open_reader(db_path)
+    except (schema.SchemaMismatchError, schema.JournalModeError, sqlite3.Error, OSError) as exc:
+        return None, str(exc)
+    try:
+        meta = schema.read_meta(conn)
+        root_rows = conn.execute(
+            "SELECT source_root_id, kind, last_enum_status, last_enum_at FROM source_roots ORDER BY source_root_id"
+        ).fetchall()
+        repo_rows = conn.execute(
+            "SELECT repo_identity, common_dir, scan_root_id, main_checkout_relative, status FROM repos "
+            "ORDER BY repo_identity"
+        ).fetchall()
+    except (sqlite3.Error, TypeError, KeyError) as exc:
+        return None, str(exc)
+    finally:
+        conn.close()
+    manifest = {row[0]: RepoEntry(row[0], row[1], row[2], row[3], row[4]) for row in repo_rows}
+    # A clean full sync (rebuild included) writes the whole manifest, so an empty manifest after
+    # one is a real "no repos" baseline; before the first one it is "nothing recorded yet".
+    has_baseline = bool(manifest) or meta["last_clean_generation"] is not None
+    roots = tuple(
+        RootEnumeration(row[0], row[1], row[2], _parse_time(row[3]), _age(row[3], now)) for row in root_rows
+    )
+    return _Index(roots, manifest, has_baseline), None
+
+
+def _parse_time(value: object) -> datetime | None:
+    try:
+        return parse_utc(value)
+    except ValueError:
+        return None
+
+
+def _age(value: object, now: datetime) -> float | None:
+    parsed = _parse_time(value)
+    return None if parsed is None else _rounded((now - parsed).total_seconds())
+
+
+def _source_roots(
+    index: _Index | None, planned: dict[str, str], now: datetime,
+) -> tuple[RootEnumeration, ...]:
+    """Every source root the index knows, plus every one the current configuration would
+    enumerate that the index has never seen (spec 6.10)."""
+    known = {root.source_root_id: root for root in index.roots} if index is not None else {}
+    missing = [
+        RootEnumeration(source_root_id, kind, None, None, None)
+        for source_root_id, kind in sorted(planned.items()) if source_root_id not in known
+    ]
+    return tuple(sorted([*known.values(), *missing], key=lambda root: root.source_root_id))
+
+
+# --- discovery (spec 3.3) -------------------------------------------------------------------------
+
+def _entry(repo: RepoRecord) -> RepoEntry:
+    return RepoEntry(repo.repo_identity, str(repo.common_dir), repo.scan_root_id, repo.main_checkout_relative, repo.status)
+
+
+def _discover(config: AppConfig, index: _Index | None, now: datetime) -> tuple[DiscoveryReport, dict[str, str]]:
+    """What reconcile would see right now, compared with the manifest the index recorded.
+    Returns the report and {source_root_id: kind} of the planned sources."""
+    baseline: Baseline = "unavailable" if index is None else ("present" if index.has_baseline else "none")
+    try:
+        run: PlannedRun = plan_run(config)
+    except (DuplicateSourceRootIdError, RepoIdentityCollisionError) as exc:
+        return _discovery_failure(baseline, identity_error=str(exc)), {}
+    except OSError as exc:
+        return _discovery_failure(baseline, error=str(exc)), {}
+
+    complete = run.discovery_complete
+    current = {repo.repo_identity: _entry(repo) for repo in run.repos}
+    manifest = index.manifest if index is not None else {}
+    new: list[RepoEntry] = []
+    changed: list[RepoEntry] = []
+    vanished: list[RepoEntry] = []
+    if baseline == "present":
+        for identity, entry in sorted(current.items()):
+            previous = manifest.get(identity)
+            if previous is None:
+                new.append(entry)
+            elif previous.status == "ok" and entry.status == "ok" and (
+                previous.scan_root_id, previous.main_checkout_relative,
+            ) != (entry.scan_root_id, entry.main_checkout_relative):
+                changed.append(
+                    RepoEntry(
+                        entry.repo_identity, entry.common_dir, entry.scan_root_id, entry.main_checkout_relative,
+                        entry.status, previous.scan_root_id, previous.main_checkout_relative,
+                    )
+                )
+        # A repo that is merely not seen is only gone when every scan root could be read.
+        if complete:
+            vanished = [entry for identity, entry in sorted(manifest.items()) if identity not in current]
+    ambiguous = [entry for _, entry in sorted(current.items()) if entry.status == "ambiguous"]
+    report = DiscoveryReport(
+        baseline=baseline, complete=complete, observed_repos=len(current), new=tuple(new), vanished=tuple(vanished),
+        ownership_changed=tuple(changed), ambiguous=tuple(ambiguous),
+        scan_root_errors=tuple(sorted(run.scan_root_errors.items())), identity_error=None, error=None,
+    )
+    return report, {plan.source_root_id: plan.kind for plan in run.sources}
+
+
+def _discovery_failure(baseline: Baseline, *, identity_error: str | None = None, error: str | None = None) -> DiscoveryReport:
+    return DiscoveryReport(baseline, None, 0, (), (), (), (), (), identity_error, error)
+
+
+# --- suggestions ----------------------------------------------------------------------------------
+
+def _suggestions(report: DoctorReport) -> list[str]:
+    state, reason = report.state, report.reason
+    out: list[str] = []
+    if state == "unavailable":
+        if reason == "no_index":
+            out.append("There is no index yet: build it with `agent-context rebuild`.")
+        elif reason == "schema_newer":
+            out.append(
+                f"{report.db_path} was written by a newer agent-context and is never downgraded: use the newer "
+                "version, or once you have confirmed the file can go, remove it by hand and run "
+                "`agent-context rebuild`."
+            )
+        elif report.db_state == "older":
+            out.append("The index was written by an older schema: `agent-context rebuild` recreates it.")
+        else:
+            out.append(
+                f"Cannot confirm that {report.db_path} is an index created by this tool (its schema version "
+                "cannot be read, or it is not in WAL journal mode). Nothing is deleted automatically: once you "
+                "have confirmed the file can go, remove it by hand and run `agent-context rebuild`."
+            )
+    elif state == "failed":
+        if reason in ("full_sync_failed", "incremental_failed"):
+            out.append(
+                "Check the reason and the failed sources above, then run `agent-context reconcile "
+                "--ignore-backoff` to retry now; otherwise the retry waits for next_retry_after and the next hook."
+            )
+        elif reason == "stale_worker":
+            out.append(
+                f"A writer stopped without finishing (no heartbeat for over {HEARTBEAT_STALE_SECONDS}s). The next "
+                "writer recovers its leftover work and rewrites status.json; run `agent-context reconcile` to "
+                "recover now."
+            )
+        elif reason == "status_corrupt" and report.status.file == "unreadable":
+            out.append(
+                f"status.json cannot be read (I/O error or permission), so no writer will overwrite it. Check the "
+                f"permissions and the filesystem of {report.state_dir}."
+            )
+        elif reason == "status_corrupt":
+            out.append(
+                "status.json cannot be parsed. A writer repairs it: the next hook wakes a repair worker "
+                "automatically, and `agent-context reconcile` repairs it now. The backoff information it held "
+                "cannot be recovered."
+            )
+        elif reason == STATE_UNREADABLE:
+            out.append(
+                f"The state directory cannot be read ({report.pending_error}). Check the permissions and the "
+                f"filesystem of {report.state_dir}."
+            )
+    elif state == "requested":
+        if reason == "never_reconciled":
+            out.append("No reconcile has completed yet: run `agent-context reconcile`.")
+        else:
+            out.append(
+                "Pending work is waiting. The next hook wakes a worker for it; run `agent-context reconcile` "
+                "to process it now."
+            )
+    elif state == "running":
+        out.append(
+            f"A writer is running; no action is needed. If its heartbeat stops for more than "
+            f"{HEARTBEAT_STALE_SECONDS}s doctor reports stale_worker."
+        )
+    if report.wake.state == "cooldown":
+        out.append(COOLDOWN_ADVICE.format(state_dir=report.state_dir))
+    discovery = report.discovery
+    if discovery.new or discovery.vanished or discovery.ownership_changed:
+        out.append("Discovery found changes: `agent-context reconcile` applies them.")
+    if discovery.ambiguous:
+        out.append(
+            "Ambiguous repos have no unique main checkout (only worktrees were seen, or several main "
+            "checkouts): reconcile keeps reporting them as failed sources until that is resolved."
+        )
+    return out
+
+
+# --- rendering ------------------------------------------------------------------------------------
+
+def _rounded(value: float | None) -> float | None:
+    return None if value is None else round(value, 3)
+
+
+def _json_default(value: object) -> str:
+    if isinstance(value, datetime):
+        return format_utc(value)
+    raise TypeError(f"cannot serialize {type(value).__name__}")
+
+
+def to_dict(report: DoctorReport) -> dict[str, object]:
+    """The report's fields as plain data, plus the exit code; datetimes are left for render_json."""
+    return {**asdict(report), "exit_code": exit_code(report)}
+
+
+def render_json(report: DoctorReport) -> str:
+    return json.dumps(to_dict(report), sort_keys=True, ensure_ascii=False, indent=2, default=_json_default)
+
+
+def _span(seconds: float | None) -> str:
+    if seconds is None:
+        return "unknown"
+    if seconds < 0:
+        return f"{-seconds:.0f}s in the future"
+    if seconds < 120:
+        return f"{seconds:.0f}s"
+    if seconds < 7200:
+        return f"{seconds / 60:.0f}min"
+    if seconds < 172800:
+        return f"{seconds / 3600:.1f}h"
+    return f"{seconds / 86400:.1f}d"
+
+
+def _track_lines(name: str, track: TrackReport | None, status_file: StatusFileState) -> list[str]:
+    if track is None:
+        return [f"{name}: unknown (status.json is {status_file})"]
+    line = f"{name}: last_result={track.last_result or 'none'} consecutive_failures={track.consecutive_failures}"
+    if track.next_retry_after is not None:
+        line += f" next_retry_after={format_utc(track.next_retry_after)}"
+    lines = [line]
+    if track.reason is not None or track.message is not None:
+        lines.append(f"  reason: {track.reason or '-'}" + (f" ({track.message})" if track.message else ""))
+    if track.failed_sources:
+        lines.append(f"  failed_sources: {', '.join(track.failed_sources)}")
+    return lines
+
+
+def _wake_lines(wake: WakeReport) -> list[str]:
+    if wake.state == "none":
+        return ["wake token: none (no worker is on its way)"]
+    if wake.state == "unusable":
+        return ["wake token: present but unusable (unreadable, incomplete or no UTC offset); the next launcher replaces it"]
+    age, remaining = _span(wake.age_seconds), _span(wake.remaining_seconds)
+    detail = f"pid={wake.owner_pid} age={age}"
+    if wake.state == "worker":
+        return [f"wake token: worker token, a worker is responsible for the pending work ({detail}, remaining {remaining} of {wake.stale_seconds}s)"]
+    if wake.state == "cooldown":
+        return [
+            f"wake cooldown: NO worker is handling the work ({detail}, remaining {remaining} of {wake.stale_seconds}s)",
+            "  the cooldown holds launchers back after a run whose outcome could not be recorded",
+        ]
+    kind = "cooldown" if wake.state == "cooldown_expired" else "worker token"
+    return [f"wake token: expired {kind} ({detail}); the next trigger replaces it and starts a worker"]
+
+
+def _entry_text(entry: RepoEntry) -> str:
+    where = f"{entry.scan_root_id}:{entry.main_checkout_relative}" if entry.main_checkout_relative else entry.scan_root_id
+    text = f"{entry.repo_identity} ({entry.common_dir}; {where})"
+    if entry.previous_scan_root_id is not None or entry.previous_main_checkout_relative is not None:
+        before = f"{entry.previous_scan_root_id}:{entry.previous_main_checkout_relative}"
+        text += f" was {before}"
+    return text
+
+
+def _discovery_lines(discovery: DiscoveryReport) -> list[str]:
+    if discovery.identity_error is not None:
+        return [f"discovery: identity invariant violated: {discovery.identity_error}"]
+    if discovery.error is not None:
+        return [f"discovery: failed: {discovery.error}"]
+    lines = [f"discovery: {discovery.observed_repos} repos observed ({'complete' if discovery.complete else 'INCOMPLETE'})"]
+    if discovery.baseline == "none":
+        lines.append("  no baseline yet: the index has no repo manifest, so nothing is reported as new")
+    elif discovery.baseline == "unavailable":
+        lines.append("  no baseline available: the index cannot be read, so changes cannot be compared")
+    for label, entries in (
+        ("new", discovery.new), ("vanished", discovery.vanished), ("ownership changed", discovery.ownership_changed),
+        ("ambiguous", discovery.ambiguous),
+    ):
+        lines.extend(f"  {label}: {_entry_text(entry)}" for entry in entries)
+    if not discovery.complete:
+        lines.append("  vanished repos cannot be determined while a scan root is unreadable")
+    lines.extend(f"  scan root {scan_root_id} unreadable: {message}" for scan_root_id, message in discovery.scan_root_errors)
+    return lines
+
+
+def render_text(report: DoctorReport) -> str:
+    lines = [f"state: {report.state}" + (f" ({report.reason})" if report.reason else "")]
+    lines.append(f"exit code: {exit_code(report)}")
+    lines.append(f"status_generation: {report.status_generation if report.status_generation is not None else '-'}")
+    lines.append(f"state_dir: {report.state_dir}")
+    lines.append(f"index: {report.db_path} ({report.db_state})" + (f" error: {report.index_error}" if report.index_error else ""))
+    status = report.status
+    status_line = f"status.json: {status.file}"
+    if status.state is not None:
+        status_line += f" state={status.state}"
+        if status.state == "running":
+            status_line += f" operation={status.operation} heartbeat {_span(status.heartbeat_age_seconds)} ago"
+    lines.append(status_line)
+    lines.extend(_track_lines("full_sync", report.full_sync, status.file))
+    lines.extend(_track_lines("incremental", report.incremental, status.file))
+    pending = report.pending
+    if pending is None:
+        lines.append(f"pending: unreadable ({report.pending_error})")
+    else:
+        lines.append(
+            f"pending: full_sync_work={pending.full_sync_work} incremental_work={pending.incremental_work} "
+            f"requests={pending.requests} processing={pending.processing} corrupt={pending.corrupt}"
+        )
+    lines.extend(_wake_lines(report.wake))
+    if report.worker_log_error is not None:
+        lines.append(report.worker_log_error)
+    if report.log_events:
+        lines.append("recent worker log events:")
+        lines.extend(f"  [{event.category}] {event.line}" for event in report.log_events)
+    if report.source_roots:
+        lines.append("source roots (time since last enumeration):")
+        for root in report.source_roots:
+            when = "never enumerated" if root.last_enum_at is None else f"{_span(root.age_seconds)} ago"
+            lines.append(f"  {root.source_root_id}: {when} ({root.last_enum_status or '-'})")
+    lines.extend(_discovery_lines(report.discovery))
+    if report.suggestions:
+        lines.append("suggestions:")
+        lines.extend(f"  - {suggestion}" for suggestion in report.suggestions)
+    else:
+        lines.append("suggestions: none")
+    return "\n".join(lines)

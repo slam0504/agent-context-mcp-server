@@ -1,0 +1,345 @@
+"""doctor's discovery section (spec 3.3, 6.10): what discovery finds now, compared with the repo
+manifest the index recorded. The first inventory is a baseline, not an alarm."""
+import json
+import shutil
+import sqlite3
+from dataclasses import replace
+from datetime import timedelta
+
+import pytest
+
+from agent_context.config.models import DiscoveredSource, ScanRoot, SourceKindPolicy
+from agent_context.metadata.enums import Authority, RetrievalPolicy, Scope
+from agent_context.ownership.identity import RepoIdentityCollisionError
+from agent_context.pipeline import DuplicateSourceRootIdError
+from agent_context.runtime import doctor
+from agent_context.runtime.doctor import collect, exit_code, render_json, render_text
+from agent_context.runtime.statefiles import format_utc
+from agent_context.store import sync
+
+SUPERPOWERS = SourceKindPolicy(
+    source_kind="superpowers_docs", authority_ceiling=Authority.ARTIFACT, default_authority=Authority.ARTIFACT,
+    default_scope=Scope.PROJECT, default_policy=RetrievalPolicy.MANUAL_ONLY,
+    include_globs=("docs/superpowers/plans/*.md",), exclude_globs=(), status_map={}, max_file_bytes=1_000_000,
+    chunked=False,
+)
+
+
+def _scan_config(project, tmp_path, *scan_roots, discovered=("scan",)):
+    base = project.load()
+    return replace(
+        base,
+        policies={**base.policies, "superpowers_docs": SUPERPOWERS},
+        local=replace(
+            base.local, scan_roots=tuple(scan_roots),
+            discovered_sources=tuple(DiscoveredSource(kind="superpowers_docs", scan_root_id=item) for item in discovered),
+        ),
+    )
+
+
+def _scan(tmp_path, scan_root_id="scan", sub="scan"):
+    return ScanRoot(scan_root_id=scan_root_id, path=tmp_path / sub, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+
+
+def _repo(gitutil, tmp_path, name, sub="scan"):
+    repo = tmp_path / sub / name
+    gitutil.init_repo(repo)
+    plan = repo / "docs" / "superpowers" / "plans" / "p.md"
+    plan.parent.mkdir(parents=True)
+    plan.write_text("---\nname: p\n---\nA plan.\n", encoding="utf-8")
+    return repo
+
+
+def _built(project, config):
+    project.write_doc("a.md")
+    assert sync.rebuild(config).outcome == "succeeded"
+    project.layout.ensure_dirs()
+
+
+def _discovery(config, clock):
+    return collect(config, clock=clock).discovery
+
+
+def _ids(entries):
+    return [entry.main_checkout_relative for entry in entries]
+
+
+@pytest.fixture
+def world(project, gitutil, tmp_path):
+    """An index built over the approved-memory root and one repo, `repo-a`, under the scan root `scan`."""
+    config = _scan_config(project, tmp_path, _scan(tmp_path))
+    _repo(gitutil, tmp_path, "repo-a")
+    _built(project, config)
+    return config
+
+
+# --- nothing changed ---------------------------------------------------------------------------------------
+
+def test_a_discovery_that_matches_the_manifest_reports_nothing(world, clock):
+    discovery = _discovery(world, clock)
+
+    assert discovery.baseline == "present" and discovery.complete is True and discovery.observed_repos == 1
+    assert (discovery.new, discovery.vanished, discovery.ownership_changed, discovery.ambiguous) == ((), (), (), ())
+    assert discovery.scan_root_errors == () and discovery.identity_error is None and discovery.error is None
+    assert "discovery: 1 repos observed (complete)" in render_text(collect(world, clock=clock))
+
+
+# --- new, vanished -----------------------------------------------------------------------------------------
+
+def test_a_repo_that_appeared_after_the_baseline_is_new_and_its_source_was_never_enumerated(world, gitutil, tmp_path, clock):
+    _repo(gitutil, tmp_path, "repo-b")
+
+    report = collect(world, clock=clock)
+
+    [entry] = report.discovery.new
+    assert entry.main_checkout_relative == "repo-b" and entry.scan_root_id == "scan" and entry.status == "ok"
+    assert entry.repo_identity.startswith("repo-local:") and entry.common_dir.endswith("repo-b/.git")
+    assert (report.discovery.vanished, report.discovery.ownership_changed) == ((), ())
+    [never] = [root for root in report.source_roots if root.source_root_id.endswith(entry.repo_identity)]
+    assert never.last_enum_at is None and never.age_seconds is None
+    assert json.loads(render_json(report))["discovery"]["new"] == [{
+        "repo_identity": entry.repo_identity, "common_dir": entry.common_dir, "scan_root_id": "scan",
+        "main_checkout_relative": "repo-b", "status": "ok", "previous_scan_root_id": None,
+        "previous_main_checkout_relative": None,
+    }]
+    assert any(f"new: {entry.repo_identity}" in line for line in render_text(report).splitlines())
+    assert any("`agent-context reconcile`" in suggestion for suggestion in report.suggestions)
+
+
+def test_a_repo_that_disappeared_from_a_complete_discovery_is_vanished_with_the_manifest_values(world, tmp_path, clock):
+    shutil.rmtree(tmp_path / "scan" / "repo-a")
+
+    discovery = _discovery(world, clock)
+
+    [entry] = discovery.vanished
+    assert entry.main_checkout_relative == "repo-a" and entry.scan_root_id == "scan"
+    assert discovery.complete is True and discovery.observed_repos == 0
+    assert (discovery.new, discovery.ownership_changed) == ((), ())
+
+
+def test_a_repo_that_cannot_be_seen_because_its_scan_root_is_unreadable_is_not_called_vanished(world, tmp_path, clock):
+    (tmp_path / "scan").rename(tmp_path / "scan-away")
+
+    report = collect(world, clock=clock)
+
+    discovery = report.discovery
+    assert discovery.complete is False and discovery.vanished == ()
+    [(scan_root_id, message)] = discovery.scan_root_errors
+    assert scan_root_id == "scan" and message
+    text = render_text(report)
+    assert "INCOMPLETE" in text and "vanished repos cannot be determined while a scan root is unreadable" in text
+    assert f"scan root scan unreadable: {message}" in text
+    assert json.loads(render_json(report))["discovery"]["scan_root_errors"] == [["scan", message]]
+
+
+def test_the_first_repos_after_a_baseline_without_any_are_new(project, gitutil, tmp_path, clock):
+    config = _scan_config(project, tmp_path, _scan(tmp_path))
+    (tmp_path / "scan").mkdir()
+    _built(project, config)
+    _repo(gitutil, tmp_path, "repo-a")
+
+    discovery = _discovery(config, clock)
+
+    assert discovery.baseline == "present" and _ids(discovery.new) == ["repo-a"]
+
+
+# --- the baseline -----------------------------------------------------------------------------------------
+
+def test_an_index_with_no_manifest_yet_is_a_baseline_and_reports_nothing_as_new(project, gitutil, tmp_path, clock, make_db):
+    config = _scan_config(project, tmp_path, _scan(tmp_path))
+    _repo(gitutil, tmp_path, "repo-a")
+    _repo(gitutil, tmp_path, "repo-b")
+    make_db(project.db_path, last_clean_generation=None)
+
+    report = collect(config, clock=clock)
+
+    discovery = report.discovery
+    assert discovery.baseline == "none" and discovery.observed_repos == 2
+    assert (discovery.new, discovery.vanished, discovery.ownership_changed, discovery.ambiguous) == ((), (), (), ())
+    text = render_text(report)
+    assert "no baseline yet" in text and "nothing is reported as new" in text
+    assert not any("Discovery found changes" in suggestion for suggestion in report.suggestions)
+    assert exit_code(report) == 0
+
+
+def test_without_a_usable_index_there_is_nothing_to_compare_with(project, gitutil, tmp_path, clock):
+    config = _scan_config(project, tmp_path, _scan(tmp_path))
+    _repo(gitutil, tmp_path, "repo-a")
+
+    report = collect(config, clock=clock)
+
+    assert report.discovery.baseline == "unavailable" and report.discovery.observed_repos == 1
+    assert (report.discovery.new, report.discovery.vanished) == ((), ())
+    assert "no baseline available: the index cannot be read" in render_text(report)
+
+
+# --- ambiguous --------------------------------------------------------------------------------------------
+
+def test_a_repo_seen_only_through_a_worktree_is_ambiguous_with_or_without_a_baseline(project, gitutil, tmp_path, clock, make_db):
+    outside = tmp_path / "outside" / "main-repo"
+    gitutil.init_repo(outside)
+    gitutil.add_worktree(outside, tmp_path / "scan" / "wt", "wt-branch")
+    config = _scan_config(project, tmp_path, _scan(tmp_path))
+    make_db(project.db_path, last_clean_generation=None)
+
+    without_baseline = _discovery(config, clock)
+
+    assert without_baseline.baseline == "none" and without_baseline.new == ()
+    [entry] = without_baseline.ambiguous
+    assert entry.status == "ambiguous" and entry.main_checkout_relative is None
+
+    plain = replace(config, local=replace(config.local, scan_roots=(), discovered_sources=()))
+    _built(project, plain)
+    report = collect(config, clock=clock)
+
+    assert report.discovery.baseline == "present"
+    assert [item.repo_identity for item in report.discovery.ambiguous] == [entry.repo_identity]
+    assert [item.repo_identity for item in report.discovery.new] == [entry.repo_identity]
+    assert any(f"ambiguous: {entry.repo_identity}" in line for line in render_text(report).splitlines())
+    assert any("no unique main checkout" in suggestion for suggestion in report.suggestions)
+
+
+def test_a_repo_whose_main_checkout_is_no_longer_seen_turns_ambiguous_and_is_not_called_new(world, gitutil, tmp_path, clock):
+    gitutil.add_worktree(tmp_path / "scan" / "repo-a", tmp_path / "scan" / "wt-a", "wt-branch")
+    [hidden] = [replace(root, exclude_dirs=("repo-a",)) for root in world.local.scan_roots]
+    hiding = replace(world, local=replace(world.local, scan_roots=(hidden,)))
+
+    discovery = _discovery(hiding, clock)
+
+    [entry] = discovery.ambiguous
+    assert entry.status == "ambiguous" and entry.main_checkout_relative is None
+    assert (discovery.new, discovery.vanished, discovery.ownership_changed) == ((), (), ())
+
+
+# --- ownership changed -------------------------------------------------------------------------------------
+
+def test_a_repo_now_observed_through_another_scan_root_is_ownership_changed_with_its_previous_owner(
+    project, gitutil, tmp_path, clock,
+):
+    config = _scan_config(project, tmp_path, _scan(tmp_path, "z-scan", "scan"), discovered=("z-scan",))
+    _repo(gitutil, tmp_path, "repo-a")
+    _built(project, config)
+    above = ScanRoot(scan_root_id="a-scan", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    wider = replace(config, local=replace(config.local, scan_roots=(*config.local.scan_roots, above)))
+
+    discovery = _discovery(wider, clock)
+
+    [entry] = discovery.ownership_changed
+    assert (entry.scan_root_id, entry.main_checkout_relative) == ("a-scan", "scan/repo-a")
+    assert (entry.previous_scan_root_id, entry.previous_main_checkout_relative) == ("z-scan", "repo-a")
+    [as_json] = json.loads(render_json(collect(wider, clock=clock)))["discovery"]["ownership_changed"]
+    assert (as_json["previous_scan_root_id"], as_json["previous_main_checkout_relative"]) == ("z-scan", "repo-a")
+    assert (discovery.new, discovery.vanished) == ((), ())
+
+
+@pytest.mark.parametrize(
+    ("column", "recorded"), [("main_checkout_relative", "old/place"), ("scan_root_id", "elsewhere")],
+)
+def test_a_manifest_row_that_differs_in_either_owner_field_is_ownership_changed(world, clock, column, recorded):
+    conn = sqlite3.connect(world.local.db_path)
+    conn.execute(f"UPDATE repos SET {column} = ?", (recorded,))
+    conn.commit()
+    conn.close()
+
+    [entry] = _discovery(world, clock).ownership_changed
+
+    assert (entry.scan_root_id, entry.main_checkout_relative) == ("scan", "repo-a")
+    previous = {"main_checkout_relative": "repo-a", "scan_root_id": "scan", column: recorded}
+    assert (entry.previous_scan_root_id, entry.previous_main_checkout_relative) == (
+        previous["scan_root_id"], previous["main_checkout_relative"],
+    )
+
+
+def test_a_manifest_row_that_matches_is_not_ownership_changed(world, clock):
+    assert _discovery(world, clock).ownership_changed == ()
+
+
+# --- failures of discovery itself --------------------------------------------------------------------------
+
+def test_an_identity_invariant_violation_is_reported_with_the_state_and_makes_exit_code_3(world, clock, monkeypatch):
+    def collision(config):
+        raise RepoIdentityCollisionError("repo-local:abc", [world.local.scan_roots[0].path / "x", world.local.scan_roots[0].path / "y"])
+
+    monkeypatch.setattr(doctor, "plan_run", collision)
+
+    report = collect(world, clock=clock)
+
+    assert report.discovery.identity_error is not None and "repo-local:abc" in report.discovery.identity_error
+    assert report.state == "clean" and exit_code(report) == 3
+    data = json.loads(render_json(report))
+    assert data["state"] == "clean" and data["exit_code"] == 3 and data["discovery"]["identity_error"]
+
+
+def test_a_duplicate_source_root_id_is_also_exit_code_3(world, clock, monkeypatch):
+    def duplicate(config):
+        raise DuplicateSourceRootIdError(["approved-memory"])
+
+    monkeypatch.setattr(doctor, "plan_run", duplicate)
+
+    report = collect(world, clock=clock)
+
+    assert "approved-memory" in report.discovery.identity_error and exit_code(report) == 3
+
+
+def test_a_discovery_that_fails_with_an_os_error_is_reported_and_does_not_change_the_exit_code(world, clock, monkeypatch):
+    def broken(config):
+        raise PermissionError("scan root denied")
+
+    monkeypatch.setattr(doctor, "plan_run", broken)
+
+    report = collect(world, clock=clock)
+
+    assert report.discovery.error == "scan root denied" and report.discovery.complete is None
+    assert exit_code(report) == 0
+    assert "discovery: failed: scan root denied" in render_text(report)
+
+
+def test_discovery_runs_on_every_call_and_is_never_cached(world, gitutil, tmp_path, clock):
+    assert _discovery(world, clock).new == ()
+    _repo(gitutil, tmp_path, "repo-b")
+    assert _ids(_discovery(world, clock).new) == ["repo-b"]
+    shutil.rmtree(tmp_path / "scan" / "repo-b")
+    assert _discovery(world, clock).new == ()
+
+
+# --- time since the last enumeration (spec 6.10) -----------------------------------------------------------
+
+def test_every_source_root_shows_the_time_since_its_last_enumeration(world, tmp_path, clock):
+    conn = sqlite3.connect(world.local.db_path)
+    conn.execute("UPDATE source_roots SET last_enum_at = ? WHERE kind = 'approved_memory'", (format_utc(clock.now() - timedelta(hours=3)),))
+    conn.execute("UPDATE source_roots SET last_enum_at = ?, last_enum_status = 'error' WHERE kind = 'superpowers_docs'", (format_utc(clock.now() - timedelta(seconds=45)),))
+    conn.commit()
+    conn.close()
+
+    report = collect(world, clock=clock)
+
+    by_kind = {root.kind: root for root in report.source_roots}
+    assert by_kind["approved_memory"].age_seconds == 10800.0 and by_kind["approved_memory"].last_enum_status == "ok"
+    assert by_kind["superpowers_docs"].age_seconds == 45.0 and by_kind["superpowers_docs"].last_enum_status == "error"
+    text = render_text(report)
+    assert "approved-memory: 3.0h ago (ok)" in text
+    assert "45s ago (error)" in text
+
+
+def test_a_timestamp_that_cannot_be_read_is_unknown_not_an_error(world, clock):
+    conn = sqlite3.connect(world.local.db_path)
+    conn.execute("UPDATE source_roots SET last_enum_at = 'yesterday-ish'")
+    conn.commit()
+    conn.close()
+
+    report = collect(world, clock=clock)
+
+    assert all(root.last_enum_at is None and root.age_seconds is None for root in report.source_roots)
+    assert "never enumerated" in render_text(report)
+
+
+def test_a_timestamp_in_the_future_is_shown_as_such_not_as_zero(world, clock):
+    conn = sqlite3.connect(world.local.db_path)
+    conn.execute("UPDATE source_roots SET last_enum_at = ?", (format_utc(clock.now() + timedelta(seconds=30)),))
+    conn.commit()
+    conn.close()
+
+    report = collect(world, clock=clock)
+
+    assert all(root.age_seconds == -30.0 for root in report.source_roots)
+    assert "30s in the future" in render_text(report)
