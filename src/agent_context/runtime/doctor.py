@@ -16,6 +16,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import sqlite3
 import stat
 from dataclasses import asdict, dataclass, replace
@@ -554,8 +555,17 @@ def to_dict(report: DoctorReport) -> dict[str, object]:
     return {**asdict(report), "exit_code": exit_code(report)}
 
 
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _printable(text: str) -> str:
+    """The output stream may be strict UTF-8, which cannot encode a lone surrogate (a hand-edited
+    status.json can still carry one); every other character is kept."""
+    return _LONE_SURROGATE.sub("\ufffd", text)
+
+
 def render_json(report: DoctorReport) -> str:
-    return json.dumps(to_dict(report), sort_keys=True, ensure_ascii=False, indent=2, default=_json_default)
+    return _printable(json.dumps(to_dict(report), sort_keys=True, ensure_ascii=False, indent=2, default=_json_default))
 
 
 def _span(seconds: float | None) -> str:
@@ -679,4 +689,4 @@ def render_text(report: DoctorReport) -> str:
         lines.extend(f"  - {suggestion}" for suggestion in report.suggestions)
     else:
         lines.append("suggestions: none")
-    return "\n".join(lines)
+    return _printable("\n".join(lines))

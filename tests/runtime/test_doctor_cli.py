@@ -4,12 +4,14 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 
 import pytest
 
 from agent_context.cli import build_parser, main
 from agent_context.ownership.identity import RepoIdentityCollisionError
 from agent_context.runtime import doctor, worker
+from agent_context.runtime.status import StatusFile, TrackState, write_status
 from agent_context.store import sync
 
 
@@ -101,6 +103,37 @@ def test_a_worker_log_that_is_not_a_regular_file_is_reported_in_both_formats_and
     assert (report["state"], report["exit_code"], report["worker_log_error"], report["log_events"]) == ("clean", 0, problem, [])
     assert out_text.splitlines()[:2] == ["state: clean", "exit code: 0"]
     assert problem in out_text.splitlines()
+
+
+@pytest.mark.parametrize("fmt", ["json", "text"])
+def test_a_lone_surrogate_in_a_parseable_status_json_is_printed_as_the_replacement_character(project, child_env, fmt):
+    # A hand edit can leave a lone surrogate that JSON accepts; a strict UTF-8 stdout must still get the report.
+    _build(project)
+    message = "bad MARK byte \u00e9\u96ea\U0001f600"
+    write_status(
+        project.layout, replace(StatusFile.initial(), full_sync=TrackState("failed", 1, None, "transaction_failed", message, ())),
+    )
+    raw = project.layout.status.read_text(encoding="utf-8")
+    assert raw.count("MARK") == 1
+    project.layout.status.write_text(raw.replace("MARK", "\\ud800"), encoding="utf-8")
+    assert json.loads(project.layout.status.read_text(encoding="utf-8"))["full_sync"]["last_message"][4] == "\ud800"
+
+    completed = subprocess.run(
+        [sys.executable, "-m", "agent_context.cli", "doctor", *(["--json"] if fmt == "json" else []),
+         "--config-dir", str(project.config_dir), "--local-config", str(project.local_config)],
+        env={**child_env, "PYTHONIOENCODING": "utf-8:strict"}, stdin=subprocess.DEVNULL, capture_output=True, check=False,
+        timeout=30,
+    )
+
+    assert completed.stderr == b"", completed.stderr.decode("utf-8", errors="replace")
+    out = completed.stdout.decode("utf-8")
+    assert "bad \ufffd byte \u00e9\u96ea\U0001f600" in out
+    assert not any(0xD800 <= ord(char) <= 0xDFFF for char in out)
+    if fmt == "json":
+        assert json.loads(out)["exit_code"] == completed.returncode
+        assert json.loads(out)["full_sync"]["message"] == "bad \ufffd byte \u00e9\u96ea\U0001f600"
+    else:
+        assert f"exit code: {completed.returncode}" in out.splitlines()
 
 
 def test_a_configuration_error_exits_2_with_one_line_on_stderr_and_nothing_on_stdout(project, capsys):
