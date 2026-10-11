@@ -16333,7 +16333,7 @@ diff --git a/tests/test_pipeline.py b/tests/test_pipeline.py
 --- a/tests/test_pipeline.py
 +++ b/tests/test_pipeline.py
 @@ -453,3 +453,30 @@ def test_run_inventory_reads_each_document_snapshot_exactly_once(tmp_path, write
- 
+
      assert report.sources[0].parsed_file_count == 1
      assert calls["count"] == 1
 +
@@ -16519,7 +16519,7 @@ diff --git a/src/agent_context/pipeline.py b/src/agent_context/pipeline.py
 +        ownership_complete=not slug_index.errors,
          project_resolver=project_resolver, policy_resolver=policy_resolver,
      )
- 
+
 ```
 
 ```bash
@@ -19547,19 +19547,19 @@ diff --git a/src/agent_context/cli.py b/src/agent_context/cli.py
 @@ -62,6 +62,11 @@ def build_parser() -> argparse.ArgumentParser:
          "(manual use only -- hooks pass their payload cwd).",
      )
- 
+
 +    doctor_parser = subparsers.add_parser("doctor", help="Read-only health check (spec 6.1)")
 +    doctor_parser.add_argument("--config-dir", type=Path, default=_default_config_dir())
 +    doctor_parser.add_argument("--local-config", type=Path, default=_default_local_config_path())
 +    doctor_parser.add_argument("--json", action="store_true", help="Print the report as JSON instead of text")
 +
      return parser
- 
- 
+
+
 @@ -118,6 +123,17 @@ def _run_inventory_command(args: argparse.Namespace) -> int:
      return 1 if has_enumeration_error or report.slug_index_errors else 0
- 
- 
+
+
 +def _run_doctor_command(args: argparse.Namespace) -> int:
 +    from agent_context.config.loader import load_config
 +    from agent_context.runtime import doctor
@@ -19577,7 +19577,7 @@ diff --git a/src/agent_context/cli.py b/src/agent_context/cli.py
 @@ -203,10 +219,12 @@ def main(argv: Sequence[str] | None = None) -> int:
      parser = build_parser()
      args = parser.parse_args(arguments)
- 
+
 -    if args.command in ("inventory", "rebuild", "reconcile", "index"):
 +    if args.command in ("inventory", "rebuild", "reconcile", "index", "doctor"):
          try:
@@ -19653,11 +19653,11 @@ diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.m
 +| `doctor` | 否 | 唯讀健康檢查：observed state 與原因、兩條 track 的狀態、下次重試時間、pending work 摘要（含損壞的 pending 檔案）、建議指令、discovery 變化；另顯示 `status_generation`、wake token 與冷卻 token、worker log 的近期紀錄，以及各 source root 的列舉時間；輸出明列 observed state，exit code 見下方 |
  | `search` | 否 | 與 MCP 相同的查詢 |
  | `get` | 否 | 與 MCP 相同的取得正文 |
- 
+
 @@ -555,6 +555,15 @@ DB 為 fatal（6.3）時，手動 `reconcile`／`rebuild` 不執行，以 `outco
- 
+
  `doctor` 的 exit code：observed state（6.7）為 `clean`、`running`、`requested` 時為 0；`failed`、`unavailable` 時為 1；設定檔錯誤為 2；identity invariant 違反為 3。JSON 與文字輸出都明列 observed state；需要「只接受 clean」的腳本應讀輸出中的 state 欄位，不能只看 exit code。
- 
+
 +`doctor` 是 reader（6.7）：不取得 writer lock 與 wake guard lock，不建立也不修改任何狀態檔，不寫 log，也不建立不存在的 `state_dir`；DB 只以 6.7 規定的方式探測。其他程序持有任一 lock 時 `doctor` 照常完成。狀態檔或 DB 有問題（`status.json` 損壞或讀不到、wake token 損壞、request 損壞、DB 不存在、外來或較新的 DB、被手動改到欄位值不是預期文字的 DB）時，一律寫進報告，指令不會因此中斷（檔案類型在檢查與開啟之間被同時換掉的競爭窗口除外）。報告包含：
 +
 +- wake token：標明年齡與剩餘時間。未過期的一般 token 表示有 worker 負責處理；未過期的冷卻 token（6.4）表示沒有 worker 在處理，剩餘時間是 `wake.stale_seconds` 減去年齡，並建議檢查 `state_dir` 的權限、檔案系統與 I/O，待冷卻期滿後再重試。已過期的 token 標為過期，下一次觸發會取代它。`wake.token` 路徑本身是目錄時（符號連結指向目錄不算，FIFO 與裝置也不算，launcher 會取代它們），launcher 無法在該處建立 token，自動啟動的 detached worker 因此都起不來，每次 hook 重試。報告以欄位 `wake_token_error`（JSON）與一行 `wake.token is a directory; launchers cannot install a token, so automatic detached workers cannot start`（文字）標明，其他情況為 null；wake token 的狀態、observed state 與 exit code 不變，手動 `reconcile`／`rebuild` 不受影響。
@@ -19668,23 +19668,23 @@ diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.m
 +- 輸出編碼：文字與 JSON 輸出中的 lone surrogate code point 一律替換為 U+FFFD，其他 Unicode 原樣保留，stdout 為嚴格 UTF-8 時也能完整輸出。
 +
  ### 6.2 `index --paths`（PostToolUse 路徑）
- 
+
  1. 以**每種工具各自的 decoder** 從 hook payload 取得路徑，不假設所有 payload 都使用 `tool_input.file_path`。MVP matcher 為 `Write|Edit|MultiEdit|NotebookEdit`；各工具的真實 payload 存成 fixture。
 @@ -906,7 +915,7 @@ Detached process 的要求：
- 
+
  ### 6.10 已知限制
- 
+
 -Codex 這側沒有 hook，Codex 來源只會在 Claude 觸發 SessionStart 或手動執行 reconcile 時更新。`doctor` 顯示各 root 距離上次 reconcile 的時間。
 +Codex 這側沒有 hook，Codex 來源只會在 Claude 觸發 SessionStart 或手動執行 reconcile 時更新。`doctor` 顯示各 source root 距離上次列舉的時間（尚未列舉過的 root 標示為尚未列舉）。
- 
+
  ---
- 
+
 @@ -1265,6 +1274,7 @@ eval/
    - Plan 2b Part B 程式碼審查後的補充（codex-reviewer）：6.9 第 1 步由「建立 request」改為「確保有一筆 pending request 涵蓋這次需求」，已有涵蓋的 pending request 時不重複建立，`processing/` 內的 request 不算涵蓋，使 fatal DB 或持續部分失敗時連續的 SessionStart 不會讓 request 無限累積。
    - Plan 2b Part B 文件同步後的補充：6.7 規定寫入 `status.json` 的每個自由文字欄位，其中的 lone surrogate code point 在序列化時一律替換為 U+FFFD，其他 Unicode 原樣保留；原本只在 `internal_error` 的訊息上處理，現在涵蓋所有自由文字欄位。
    - Plan 2b Part C 審查後的補充（codex-reviewer）：6.7 規定無法解析的 `status.json` 由下一次取得 writer lock 的執行在做任何其他事之前修復，不論有沒有工作；兩條 track 回到初始狀態且不算失敗，重建後的 `status_generation` 以 UTC Unix epoch 微秒數作為 seed 而不是從 1 重新開始；讀不到內容不是損壞，不得重建，也不會單獨喚醒 worker；無法解析且 DB 不是 fatal 時，沒有 pending work 也會啟動一個 worker 修復。6.4、6.6、6.8 新增喚醒冷卻：detached worker 的執行因狀態目錄 I/O 失敗、status 寫入失敗或處置套用失敗而無法持久記錄結果時，留下帶 `cooldown` 標記的 token，期間內 launcher 不啟動 worker，不改變任何 track；冷卻期間沒有 worker 在處理 pending work，6.4 因此把冷卻與退避並列為 pending work 可以有期限地等待的兩種情況。
 +  - Plan 2b Part C（`doctor`）的補充：6.1 明定 `doctor` 的內容（`status_generation`、wake token 與冷卻分開顯示、worker log 中最近的 spawn 逾時、冷卻與修復紀錄、各 source root 距離上次列舉的時間），以及 `doctor` 作為 reader 不取得 lock、不寫任何檔案，狀態有問題時寫進報告而不是讓指令中斷；discovery 變化的判定（新增、消失、歸屬改變、`ambiguous`；尚未寫入過 manifest 時尚無 baseline，manifest 非空或已完成過乾淨的同步（即使沒有任何 repo）時才有 baseline，scan root 讀不到或 Git 拒絕 repo 時不判定消失）；狀態目錄無法列舉時的 `state_unreadable`；`logs/worker.log` 不是一般檔案、`wake.token` 本身是目錄時，分別以 `worker_log_error`、`wake_token_error` 標明自動啟動的 detached worker 無法啟動。輸出中的 lone surrogate code point 替換為 U+FFFD。3.3 明定任何被 Git 拒絕的 repo 都使 discovery 不完整，不論有沒有 source 使用它所在的 scan root（`reconcile` 為 `partial` 且不移除任何東西，`rebuild` 拒絕執行）。6.10 改為各 source root 距離上次列舉的時間。
- 
+
  - v3.6（2026-10-08）：依真實資料量測結果修正（使用者決定）。
    - 3.7：ownership resolver 指紋的拓撲部分，從「整個 slug index」縮小為「該文件自己的 `claude_slug` 對應的 slug」。每列納入 canonical 目錄字串；pre-read slug 與 `parse()` 的 hint 共用同一個 adapter 方法，每個 adapter 都要明確實作（codex-reviewer msg 993）。v3.5 的做法在真實資料上，每次執行都要對約 20,000 個目錄執行 git（約 505 秒）；這只涉及被引用的 slug，正確性不變。
 ```
