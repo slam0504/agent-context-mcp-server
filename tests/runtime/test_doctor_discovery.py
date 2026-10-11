@@ -196,6 +196,7 @@ def test_a_repo_seen_only_through_a_worktree_is_ambiguous_with_or_without_a_base
     assert report.discovery.baseline == "present"
     assert [item.repo_identity for item in report.discovery.ambiguous] == [entry.repo_identity]
     assert [item.repo_identity for item in report.discovery.new] == [entry.repo_identity]
+    assert report.discovery.git_errors == () and report.discovery.complete is True
     assert any(f"ambiguous: {entry.repo_identity}" in line for line in render_text(report).splitlines())
     assert any("no unique main checkout" in suggestion for suggestion in report.suggestions)
 
@@ -210,6 +211,7 @@ def test_a_repo_whose_main_checkout_is_no_longer_seen_turns_ambiguous_and_is_not
     [entry] = discovery.ambiguous
     assert entry.status == "ambiguous" and entry.main_checkout_relative is None
     assert (discovery.new, discovery.vanished, discovery.ownership_changed) == ((), (), ())
+    assert discovery.git_errors == () and discovery.complete is True
 
 
 # --- a repo git rejects (spec 3.3: never a reason to delete or to announce changes) -----------------------
@@ -247,15 +249,52 @@ def test_a_repo_git_starts_rejecting_is_a_git_error_not_a_new_or_a_vanished_repo
     assert "discovery: 1 repos observed (INCOMPLETE)" in lines
     assert f"  git error: {doctor._entry_text(entry)}" in lines
     assert f"  {VANISHED_UNKNOWN}" in lines
+    assert not any("scan root" in line for line in lines), "no scan root is unreadable"
     assert not any(line.startswith(("  new:", "  vanished:", "  ownership changed:", "  ambiguous:")) for line in lines)
 
 
-def test_the_advice_for_a_git_error_says_nothing_is_removed(world, tmp_path, clock):
+def test_the_advice_for_a_git_error_claims_only_what_holds_with_and_without_a_source_for_the_repo(
+    world, project, gitutil, tmp_path, clock,
+):
     _reject(tmp_path, "repo-a")
 
     [advice] = collect(world, clock=clock).suggestions
 
-    assert "Git rejected" in advice and "failed source" in advice and "nothing is removed" in advice
+    assert advice == (
+        "Git rejected a repo (see the git errors above): fix the repository. Any source indexed from it fails to "
+        "enumerate, and nothing indexed for it is removed until Git accepts it again."
+    )
+
+
+def test_a_real_reconcile_keeps_what_is_indexed_for_a_rejected_repo_whether_or_not_a_source_uses_it(
+    project, gitutil, tmp_path, clock,
+):
+    def documents(config):
+        conn = sqlite3.connect(config.local.db_path)
+        try:
+            return conn.execute("SELECT source_root_id, relative_path FROM documents ORDER BY 1, 2").fetchall()
+        finally:
+            conn.close()
+
+    # A scan root that a source uses: the rejected repo's source fails to enumerate and keeps its documents.
+    used = _scan_config(project, tmp_path, _scan(tmp_path))
+    _repo(gitutil, tmp_path, "repo-a")
+    _built(project, used)
+    before = documents(used)
+    assert any("repo" in source_root_id for source_root_id, _ in before)
+    _reject(tmp_path, "repo-a")
+    result = sync.reconcile(used)
+    assert result.outcome == "partial" and len(result.failed_sources) == 1 and "git-error" in result.failed_sources[0]
+    assert documents(used) == before
+
+    # A scan root no source uses: the run is clean, and there is nothing indexed for the repo to remove.
+    unused = _scan_config(project, tmp_path, _scan(tmp_path), discovered=())
+    assert sync.rebuild(unused).outcome == "succeeded"
+    before = documents(unused)
+    result = sync.reconcile(unused)
+    assert result.outcome == "succeeded" and result.failed_sources == () and documents(unused) == before
+    [advice] = collect(unused, clock=clock).suggestions
+    assert "failed source" not in advice and "manifest" not in advice
 
 
 def test_a_git_error_without_a_baseline_is_not_new_either(project, gitutil, tmp_path, clock, make_db):

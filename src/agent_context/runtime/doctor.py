@@ -589,9 +589,8 @@ def _suggestions(report: DoctorReport) -> list[str]:
         out.append("Discovery found changes: `agent-context reconcile` applies them.")
     if discovery.git_errors:
         out.append(
-            "Git rejected a repo (see the git errors above): fix the repository. `agent-context reconcile` reports "
-            "it as a failed source and keeps the data already indexed; nothing is removed until Git accepts it "
-            "and discovery completes without errors."
+            "Git rejected a repo (see the git errors above): fix the repository. Any source indexed from it fails to "
+            "enumerate, and nothing indexed for it is removed until Git accepts it again."
         )
     if discovery.ambiguous:
         out.append(
