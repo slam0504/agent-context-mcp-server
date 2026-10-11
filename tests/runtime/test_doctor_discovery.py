@@ -266,7 +266,7 @@ def test_the_advice_for_a_git_error_claims_only_what_holds_with_and_without_a_so
     )
 
 
-def test_a_real_reconcile_keeps_what_is_indexed_for_a_rejected_repo_whether_or_not_a_source_uses_it(
+def test_a_real_reconcile_keeps_what_is_indexed_for_a_rejected_repo_whether_or_not_a_source_uses_its_scan_root(
     project, gitutil, tmp_path, clock,
 ):
     def documents(config):
@@ -287,12 +287,11 @@ def test_a_real_reconcile_keeps_what_is_indexed_for_a_rejected_repo_whether_or_n
     assert result.outcome == "partial" and len(result.failed_sources) == 1 and "git-error" in result.failed_sources[0]
     assert documents(used) == before
 
-    # A scan root no source uses: the run is clean, and there is nothing indexed for the repo to remove.
+    # The configuration no longer has a source for that scan root: Git still rejects the repo, so the run is not
+    # clean (spec 3.3) and what was indexed from it is kept.
     unused = _scan_config(project, tmp_path, _scan(tmp_path), discovered=())
-    assert sync.rebuild(unused).outcome == "succeeded"
-    before = documents(unused)
     result = sync.reconcile(unused)
-    assert result.outcome == "succeeded" and result.failed_sources == () and documents(unused) == before
+    assert result.outcome == "partial" and result.clean is False and documents(unused) == before
     [advice] = collect(unused, clock=clock).suggestions
     assert "failed source" not in advice and "manifest" not in advice
 

@@ -89,9 +89,12 @@ class PlannedRun:
     the observed repo path). A marker path under one of them cannot be proven to belong to no
     source (C2); an unrelated path in the same scan root is unaffected."""
     discovery_complete: bool
-    """True iff EVERY config.local.scan_root completed observe_repos with no error --
-    independent of whether any discovered_sources entry references it, so an unreferenced
-    broken scan root still makes this False (never a vacuous success)."""
+    """True iff EVERY config.local.scan_root completed observe_repos with no error AND Git
+    accepted every repo it found -- independent of whether any discovered_sources entry
+    references them, so an unreferenced broken scan root or an unreferenced git_error repo
+    still makes this False (never a vacuous success). A repo Git rejects gets a new
+    git-error identity, so the repo it replaces looks gone while nothing about it is known
+    (spec 3.3)."""
     ownership_complete: bool
     project_resolver: ProjectResolver
     policy_resolver: PolicyResolver
@@ -208,7 +211,8 @@ def plan_run(config: AppConfig) -> PlannedRun:
         sources=tuple(sources), repos=tuple(global_repos), slug_index_errors=slug_index.errors,
         scan_root_errors=dict(repo_cache_errors), scan_root_paths=scan_root_paths,
         blocked_repo_paths=blocked_repo_paths(all_evidence, global_repos),
-        discovery_complete=not repo_cache_errors, ownership_complete=not slug_index.errors,
+        discovery_complete=not repo_cache_errors and all(repo.status != "git_error" for repo in global_repos),
+        ownership_complete=not slug_index.errors,
         project_resolver=project_resolver, policy_resolver=policy_resolver,
     )
 
