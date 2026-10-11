@@ -14038,10 +14038,10 @@ Part C 的順序是 Task 11 → Task 12 → Task 10。Task 12（狀態檔特殊�
 | Task／階段 | 新增測試 | 其中 | 全套（Task 11 結束時為 1632 個） |
 |---|---|---|---|
 | Task 12：特殊檔案防護 | 32 | `test_special_files` 32；改動 3 個既有測試檔的 status 讀取注入點（斷言不變） | 1664 |
-| Task 10 階段 1：報告內容與唯讀 | 162 | `test_doctor_states` 31、`test_doctor_wake_and_log` 79、`test_doctor_discovery` 35、`test_doctor_readonly` 17 | 1826 |
-| Task 10 階段 2：CLI 與特殊檔案 | 22 | `test_doctor_cli` 12、`test_doctor_special_files` 10 | 1848 |
+| Task 10 階段 1：報告內容與唯讀 | 163 | `test_doctor_states` 31、`test_doctor_wake_and_log` 79、`test_doctor_discovery` 36、`test_doctor_readonly` 17 | 1827 |
+| Task 10 階段 2：CLI 與特殊檔案 | 22 | `test_doctor_cli` 12、`test_doctor_special_files` 10 | 1849 |
 
-另以變異檢查確認關鍵斷言有效：對 `doctor.py` 的 43 處核心邏輯各植入一個錯誤，全部被測試抓到。涵蓋：exit code（失敗、`unavailable` 各一、identity invariant 不回 3、JSON 的 `exit_code` 寫死）；wake token（worker 與 cooldown 對調、存活的等號邊界、剩餘時間不用距離、過期後剩餘時間不為 0、`stat` 失敗與路徑不在目錄內的分類）；discovery（baseline 永遠成立或只看 manifest、無 baseline 仍報新增、scan root 讀不到仍判定消失、不報消失、歸屬改變忽略相對路徑或忽略 scan root 或把 `ambiguous` 算進去、`ambiguous` 受 baseline 限制）；log（尾端窗口不丟被截斷的第一行、不限筆數、取最舊的、新到舊、不截長行、整檔讀取、缺檔就拋、`repair` 或 `spawn` 分類遺失）；status（讀不到當成損壞、不存在當成有檔案、舊的 `status_corrupt` 建議、`stale_worker` 建議缺字）；pending 的 `OSError` 不攔截、設定有但 index 沒有的 root 被漏掉、時間差正負相反或未來時間被夾成 0；cooldown 建議漏掉或套到一般 token；唯讀（取得 writer lock、建立 `logs/`、建立 `state_dir`、對非 `ok` 的 DB 再開 reader）。第一輪有 3 個存活（只差 `scan_root_id` 的歸屬改變、未來時間戳、`wake.token` 的 `stat` 失敗），補了對應測試後全部被抓到。codex-reviewer 的審查之後另對新增的部分做 9 處：log 窗口一律丟第一行或從不丟、`read_regular_file` 以阻塞方式開檔或不檢查 `fstat`、`open_capped_log` 阻塞開檔或不檢查 `fstat`（含已有讀端的 FIFO）、DB 路徑是 FIFO 仍當成檔案、`read_token`／`read_status` 改回直接讀取，全部被抓到。裁決 A2 之後另對 `worker_log_error` 做 15 處：永遠 `null`、永遠有值、檔案不存在時有值、`stat` 失敗時有值、訊息少了「automatic」或分號變逗號、不解析符號連結、只認 FIFO、不認目錄、文字輸出少了那一行或加了字首、報告不帶這個欄位、欄位會改變 exit code、會改變 observed state、會讓 `log_events` 變成非空，全部被抓到。實作之後的程式碼審查（Opus，b1b1286..e632bee）與 codex-reviewer 裁決（msg 1253）的修正輪另做 20 處：`no_worker` 只呼叫 spawner 工廠或連 spawner 一起呼叫各一（原本的 fixture 對前者不會失敗）、事件上限先於分類套用、不列出 index 記得但設定不再列舉的 root、discovery 建議只看 `new` 或漏掉 `vanished` 或漏掉 `ownership_changed`、文字輸出少了 `failed_sources` 那一行、log 解碼 `errors="replace"` 改成 `"ignore"`、文字或 JSON 其中一種輸出少了 surrogate 替換、`wake_token_error` 改用 `os.stat` 或改成「不是一般檔案」或文字輸出少了那一行、型別檢查接受任何型別或漏掉 `last_enum_at` 或 `common_dir` 的檢查、heartbeat 或列舉時間仍加 `ago` 或 `_since` 一律加 `ago`，全部被抓到。codex-reviewer 的程式碼審查（msg 1264）之後對 discovery 的 Git 拒絕處理另做 9 處：`git_error` 重新進入 `new`、`vanished` 改用舊的 `discovery_complete`、`git_errors` 永遠為空、`complete` 忽略 `git_errors`、manifest 的 `git_error` 列算 vanished、只有 `git_errors` 也建議 reconcile、文字輸出少了 `git error:` 的列或少了 vanished 無法判定的那一句、少了 Git 拒絕的建議，全部被抓到。
+另以變異檢查確認關鍵斷言有效：對 `doctor.py` 的 43 處核心邏輯各植入一個錯誤，全部被測試抓到。涵蓋：exit code（失敗、`unavailable` 各一、identity invariant 不回 3、JSON 的 `exit_code` 寫死）；wake token（worker 與 cooldown 對調、存活的等號邊界、剩餘時間不用距離、過期後剩餘時間不為 0、`stat` 失敗與路徑不在目錄內的分類）；discovery（baseline 永遠成立或只看 manifest、無 baseline 仍報新增、scan root 讀不到仍判定消失、不報消失、歸屬改變忽略相對路徑或忽略 scan root 或把 `ambiguous` 算進去、`ambiguous` 受 baseline 限制）；log（尾端窗口不丟被截斷的第一行、不限筆數、取最舊的、新到舊、不截長行、整檔讀取、缺檔就拋、`repair` 或 `spawn` 分類遺失）；status（讀不到當成損壞、不存在當成有檔案、舊的 `status_corrupt` 建議、`stale_worker` 建議缺字）；pending 的 `OSError` 不攔截、設定有但 index 沒有的 root 被漏掉、時間差正負相反或未來時間被夾成 0；cooldown 建議漏掉或套到一般 token；唯讀（取得 writer lock、建立 `logs/`、建立 `state_dir`、對非 `ok` 的 DB 再開 reader）。第一輪有 3 個存活（只差 `scan_root_id` 的歸屬改變、未來時間戳、`wake.token` 的 `stat` 失敗），補了對應測試後全部被抓到。codex-reviewer 的審查之後另對新增的部分做 9 處：log 窗口一律丟第一行或從不丟、`read_regular_file` 以阻塞方式開檔或不檢查 `fstat`、`open_capped_log` 阻塞開檔或不檢查 `fstat`（含已有讀端的 FIFO）、DB 路徑是 FIFO 仍當成檔案、`read_token`／`read_status` 改回直接讀取，全部被抓到。裁決 A2 之後另對 `worker_log_error` 做 15 處：永遠 `null`、永遠有值、檔案不存在時有值、`stat` 失敗時有值、訊息少了「automatic」或分號變逗號、不解析符號連結、只認 FIFO、不認目錄、文字輸出少了那一行或加了字首、報告不帶這個欄位、欄位會改變 exit code、會改變 observed state、會讓 `log_events` 變成非空，全部被抓到。實作之後的程式碼審查（Opus，b1b1286..e632bee）與 codex-reviewer 裁決（msg 1253）的修正輪另做 20 處：`no_worker` 只呼叫 spawner 工廠或連 spawner 一起呼叫各一（原本的 fixture 對前者不會失敗）、事件上限先於分類套用、不列出 index 記得但設定不再列舉的 root、discovery 建議只看 `new` 或漏掉 `vanished` 或漏掉 `ownership_changed`、文字輸出少了 `failed_sources` 那一行、log 解碼 `errors="replace"` 改成 `"ignore"`、文字或 JSON 其中一種輸出少了 surrogate 替換、`wake_token_error` 改用 `os.stat` 或改成「不是一般檔案」或文字輸出少了那一行、型別檢查接受任何型別或漏掉 `last_enum_at` 或 `common_dir` 的檢查、heartbeat 或列舉時間仍加 `ago` 或 `_since` 一律加 `ago`，全部被抓到。codex-reviewer 的程式碼審查（msg 1264）之後對 discovery 的 Git 拒絕處理另做 9 處：`git_error` 重新進入 `new`、`vanished` 改用舊的 `discovery_complete`、`git_errors` 永遠為空、`complete` 忽略 `git_errors`、manifest 的 `git_error` 列算 vanished、只有 `git_errors` 也建議 reconcile、文字輸出少了 `git error:` 的列或少了 vanished 無法判定的那一句、少了 Git 拒絕的建議，全部被抓到；re-review 2 之後再加 2 處：scan root 的註記改回依 `complete` 判斷、`git_errors` 的篩選改成「不是 `ok`」，各被新增的斷言抓到。
 
 **相對骨架補上的細節（不改變任何契約）**
 - Task 10 新增 `runtime/doctor.py`、修改 `cli.py`；Task 12 修改共用讀取點（`statefiles.read_regular_file`、`status.py`、`wake.py`、`worklog.py`、`observe.py`，見下方偏離第 9 點）。兩者都沒有 sidecar 檔、沒有新設定。`doctor.py` 在頂層 import `pipeline`（為了 discovery），所以不在 `test_runtime_import_layering.py` 的清單內；`cli.py` 只在 `_run_doctor_command` 內 import 它，`test_importing_the_cli_does_not_load_doctor_or_the_sync_core` 固定這一點。
@@ -14071,7 +14071,7 @@ Part C 的順序是 Task 11 → Task 12 → Task 10。Task 12（狀態檔特殊�
 
 14. **其餘修正輪的測試調整**（Minor 5、6、7，裁決 M5–M7）。`test_doctor_cli.py` 的 `no_worker` fixture 原本是 `lambda config_args, layout: calls.append`，回傳綁定方法卻不呼叫，`no_worker == []` 不可能失敗；現在記錄工廠與 spawner 兩種呼叫，並以變異確認（只呼叫工廠、連 spawner 一起呼叫都會失敗）。變異檢查找到的 6 個存活者中，5 個補了測試（事件上限在分類之後、不再設定的 root 仍列出、`vanished` 與 `ownership_changed` 的 discovery 建議、`failed_sources` 文字行、非 UTF-8 的 log 位元組變成 U+FFFD）；第 6 個 `sort_keys` 依裁決不補。未來的 heartbeat 與列舉時間原本寫成「in the future ago」，現在寫成 `Ns in the future`，測試比對整行；未來的時間跨度仍不換算成分、時、日（純外觀，沒有裁決要求）。
 
-15. **Git 拒絕 repo 時 discovery 視為不完整**（codex-reviewer msg 1264，controller 裁決）。`DiscoveryReport.git_errors` 是被 Git 拒絕的 repo（`RepoEntry`，依 `repo_identity` 排序）；`complete` 現在是 `discovery_complete` 且沒有 `git_errors`，`vanished` 只在 `complete` 時計算；`git_error` 的 repo 不進 `new`；manifest 中狀態為 `git_error` 的列不算 vanished。建議多一句（只在有 `git_errors` 時）：Git rejected a repo，reconcile 把它記為失敗的 source 並保留已索引的資料，Git 接受且 discovery 沒有錯誤之前不移除任何東西；這句話對照 `store/sync.py` 的實際行為寫成（失敗的 source 使執行不乾淨；`can_remove_vanished` 與 `update_repos(complete=True)` 都要求乾淨；觀察到的 repo 只以 `complete=False` upsert，所以 manifest 會多一列 `git_error`，原本的列保留）。「Git 的錯誤訊息」不在報告裡，因為 `RepoRecord` 沒有保留它。
+15. **Git 拒絕 repo 時 discovery 視為不完整**（codex-reviewer msg 1264，controller 裁決）。`DiscoveryReport.git_errors` 是被 Git 拒絕的 repo（`RepoEntry`，依 `repo_identity` 排序）；`complete` 現在是 `discovery_complete` 且沒有 `git_errors`，`vanished` 只在 `complete` 時計算；`git_error` 的 repo 不進 `new`；manifest 中狀態為 `git_error` 的列不算 vanished。建議多一句（只在有 `git_errors` 時）：`Git rejected a repo (see the git errors above): fix the repository. Any source indexed from it fails to enumerate, and nothing indexed for it is removed until Git accepts it again.` 第一版寫成「reconcile 把它記為失敗的 source，Git 接受之前不移除任何東西」，被審查指出兩處不實（re-review 2 的 m1、m2）：一是 scan root 沒有任何 source 使用時，git_error 的 repo 不會成為失敗的 source，`reconcile` 是乾淨的成功並取代 manifest；二是「任何東西」被讀成整次執行不刪除，但其他健康 repo 的逐檔刪除不受影響。現在的句子只說該 repo 的事，並以真實的 reconcile 在兩種情況（scan root 有 source 使用：`partial`、失敗的 source 是 `git-error:…`、文件不變；沒有 source 使用：`succeeded`、無失敗的 source、文件不變）驗證。reconcile 在沒有 source 使用時取代 manifest（與 spec 3.3「Git 恢復並完成無錯誤的 discovery 之後才取代」的第二個子句不合）屬於 `store/sync.py`，不在這一輪的範圍，已另行回報。「Git 的錯誤訊息」不在報告裡，因為 `RepoRecord` 沒有保留它。
 
 **未驗證項目與剩餘風險（明列）**
 - **DB 路徑的 `stat` 與 sqlite 開檔之間的替換窗口**：`classify_db` 確認是 regular file 之後，`schema.open_reader` 才以路徑開檔；兩步之間被換成 FIFO 仍會卡住（codex-reviewer 以替換探針重現）。這一輪不加有時間上限的 sqlite 開檔，Task 12 的保證與所有相關文字都限定為「路徑類型穩定時」。
@@ -16291,7 +16291,7 @@ git commit -m "Stop state-file readers from blocking on special files" -m "A FIF
   - `unavailable`／`no_index` → `agent-context rebuild`；`schema_mismatch` 且 DB 為 `older` → `agent-context rebuild`；`schema_mismatch` 其他（外來或損壞，`unrecognized`）→ 不會自動刪除，人工確認後移除檔案再 `rebuild`；`schema_newer` → 不降版，改用較新的版本，或確認可以丟棄後人工移除再 `rebuild`。
   - `failed`：`full_sync_failed`／`incremental_failed` → 檢視原因後 `agent-context reconcile --ignore-backoff`；`stale_worker` → 下一個 writer 會復原，要立刻復原就執行 `agent-context reconcile`；`status_corrupt` → 見上（**取代**骨架的「下一次 writer 會重建」，Task 11 之後 repair worker 會自動啟動）；`state_unreadable` → 檢查 `state_dir` 的權限與檔案系統。
   - `requested` → `agent-context reconcile` 立即處理，或等下一個 hook；`never_reconciled` → `agent-context reconcile`。`running` → 不需要處理。`clean` → 沒有建議。
-  - 另外：cooldown 未過期 → `COOLDOWN_ADVICE`；discovery 有新增／消失／歸屬改變 → `agent-context reconcile` 會套用；有 `ambiguous` → 說明沒有唯一的主要 checkout，在解決之前會持續出現在失敗的 source 中；有 `git_errors` → 說明請修復該 repository，`agent-context reconcile` 會把它記為失敗的 source 並保留已索引的資料，Git 接受它且 discovery 沒有錯誤之前不會移除任何東西（reconcile 的行為見 `store/sync.py`：失敗的 source 使這次執行不乾淨，不乾淨的執行不刪除消失的 source，也不取代 manifest）。只有 `git_errors` 時不會出現「reconcile 會套用」那一句。
+  - 另外：cooldown 未過期 → `COOLDOWN_ADVICE`；discovery 有新增／消失／歸屬改變 → `agent-context reconcile` 會套用；有 `ambiguous` → 說明沒有唯一的主要 checkout，在解決之前會持續出現在失敗的 source 中；有 `git_errors` → 固定的一句 `Git rejected a repo (see the git errors above): fix the repository. Any source indexed from it fails to enumerate, and nothing indexed for it is removed until Git accepts it again.`：只陳述一定成立的事，不談 reconcile 的整體結果，也不談 manifest（有 source 使用該 scan root 時，被拒絕的 repo 的 source 會帶著 planned error 而 enumerate 失敗、執行不乾淨、已索引的文件不刪；沒有 source 使用時，reconcile 是乾淨的成功，那個 repo 沒有文件可刪，所以說法依然成立，但「記為失敗的 source」與「不取代 manifest」就不成立了）。只有 `git_errors` 時不會出現「reconcile 會套用」那一句。
 - **唯讀**（C19）：`doctor.py` 不 import `WriterLock`、`coordinator`、`log_event`，不呼叫 `ensure_dirs`；token 以 `os.stat`＋`read_token` 無鎖讀取（不進 guard lock）；DB 只經 `classify_db`／`schema.open_reader`（`ok` 之外的狀態不再開第二次）。測試把 `fcntl.flock` 換成一個一呼叫就失敗的函式，並在另一個程序真的持有 `writer.lock` 與 `wake.lock` 時執行 `collect`。
 - **文字輸出的語言**：報告、建議與 `COOLDOWN_ADVICE` 用英文，沿用 CLI 其他使用者可見訊息與 log 的語言（`_fatal_message`、log 行）；骨架對 cooldown 建議的要求是語意（沒有 worker 在處理、檢查權限／檔案系統／I/O、期滿後重試），測試固定的是這些語意詞。若要改成中文，只改 `doctor.py` 的字串與測試中的 `needle`。
 - **CLI**：`doctor` 的 `--config-dir`／`--local-config` 與其他子指令相同，`--json` 輸出縮排的 JSON，否則輸出文字；沒有 `--wait`。`_run_doctor_command` 在函式內才 import `doctor`（它會載入 `pipeline`，不能讓 `import agent_context.cli` 付這個代價；`test_importing_the_cli_does_not_load_doctor_or_the_sync_core` 固定），沿用既有的 `ConfigError`→2 處理。
@@ -16303,7 +16303,7 @@ git commit -m "Stop state-file readers from blocking on special files" -m "A FIF
 - worker log：缺檔、是目錄、分類與順序、上限（最新的 10 筆）、尾端讀取、窗口從行中間開始（第一行丟掉）與剛好從行首（含從換行字元本身）開始（第一行保留）→ `test_the_first_line_of_the_window_is_dropped_only_when_the_window_starts_inside_it[3 種]`、長行與非文字位元組、不讀備份、真實 `worker_main`／`run_writer` 產生的三類 → `test_doctor_wake_and_log.py` 後半。
 - `worker.log` 不是一般檔案（裁決 A2）：JSON 欄位、文字輸出的那一行（逐字比對整行）與 `log_events` 為空（目錄、FIFO、指向 `/dev/null`、FIFO、目錄的符號連結，5 種）→ `test_a_worker_log_that_is_not_a_regular_file_is_reported_in_json_and_in_text[5 種]`；一般檔案（空、有事件）、沒有 `logs/`、沒有檔案、指向一般檔案的符號連結、懸空的符號連結都是 `null` 且文字沒有那句 → `test_a_worker_log_the_launcher_can_append_to_is_not_a_problem[6 種]`；mode `0o200` 的一般檔案是 `null` → `test_a_regular_worker_log_that_doctor_cannot_read_is_not_a_problem`；`stat` 失敗（EACCES、ELOOP、EIO）是 `null` → `test_a_worker_log_that_cannot_be_examined_is_not_claimed_to_be_a_non_regular_file[3 種]`；observed state 為 `requested`、exit 0 不變，且整份報告只有這個欄位不同 → `test_the_log_problem_changes_neither_the_observed_state_nor_the_exit_code`；正常情況下欄位為 `null` 另由 `test_doctor_states.py` 的每個 JSON 快照固定。
 - 真實的 `try_launch` 加 `spawn_detached`（只把 `subprocess.Popen` 換成記錄器，用來確認有沒有被呼叫），`worker.log` 在上述 5 種非一般檔案時：回 `spawn_failed`、`Popen` 沒被呼叫、wake token 被清掉、pending marker 與 `worker.log`（含符號連結的目標）原封不動、`doctor` 報告該欄位 → `test_a_launch_with_a_non_regular_worker_log_fails_to_spawn_and_doctor_says_why[5 種]`；反向，上述 6 種可附加的 `worker.log` 都回 `spawned`、`Popen` 被呼叫一次、`doctor` 的欄位為 `null`（懸空的符號連結的目標被建立）→ `test_a_launch_with_an_appendable_worker_log_spawns_and_doctor_reports_no_problem[6 種]`。兩邊一起固定「`doctor` 報告問題」與「launcher 真的起不來」是同一個條件。
-- discovery：Git 拒絕 repo（真實的 git repo 與真實的 `plan_run`，`.git/HEAD` 改成無效內容，不 monkeypatch discovery）：該 repo 不是 new、vanished、ownership_changed 或 ambiguous，`complete` 為 `false`，`git_errors` 列出它，沒有「reconcile 會套用」的建議（JSON 與文字兩種輸出）→ `test_a_repo_git_starts_rejecting_is_a_git_error_not_a_new_or_a_vanished_repo`；建議文字 → `test_the_advice_for_a_git_error_says_nothing_is_removed`；沒有 baseline 時也不算新增 → `test_a_git_error_without_a_baseline_is_not_new_either`；與無關的新 repo 同時存在時新 repo 仍是 new → `test_a_git_error_does_not_hide_an_unrelated_new_repo`；真實 reconcile 在 Git 拒絕時記下 `git_error` 的列並保留原本的列，Git 恢復後 doctor 不把那一列報成 vanished → `test_a_git_error_the_index_recorded_is_not_a_vanished_repo_once_git_accepts_it_again`；新增、消失、scan root 讀不到不判消失、空 manifest 加乾淨基準後出現的第一批 repo 算新增、無 baseline（不報新增）、無可用 index、ambiguous（有／無 baseline、主要 checkout 被排除後轉為 ambiguous 且不算新增）、歸屬改變（真實的兩個 scan root，以及直接改 manifest 的 `scan_root_id`／`main_checkout_relative` 各一）、identity 與 `OSError`、不快取、各 root 的列舉時間、無法解析的時間戳與未來的時間戳 → `test_doctor_discovery.py`。
+- discovery：Git 拒絕 repo（真實的 git repo 與真實的 `plan_run`，`.git/HEAD` 改成無效內容，不 monkeypatch discovery）：該 repo 不是 new、vanished、ownership_changed 或 ambiguous，`complete` 為 `false`，`git_errors` 列出它，沒有「reconcile 會套用」的建議（JSON 與文字兩種輸出）→ `test_a_repo_git_starts_rejecting_is_a_git_error_not_a_new_or_a_vanished_repo`；建議文字逐字比對 → `test_the_advice_for_a_git_error_claims_only_what_holds_with_and_without_a_source_for_the_repo`；真實 reconcile 在 scan root 有 source 使用與沒有時，已索引的文件都不變，沒有 source 時建議不含「failed source」或「manifest」 → `test_a_real_reconcile_keeps_what_is_indexed_for_a_rejected_repo_whether_or_not_a_source_uses_it`；只有 Git 拒絕時文字輸出沒有「scan root is unreadable」那一句、ambiguous 的 repo 不是 git error 且 discovery 仍完整（加進原有的測試）；沒有 baseline 時也不算新增 → `test_a_git_error_without_a_baseline_is_not_new_either`；與無關的新 repo 同時存在時新 repo 仍是 new → `test_a_git_error_does_not_hide_an_unrelated_new_repo`；真實 reconcile 在 Git 拒絕時記下 `git_error` 的列並保留原本的列，Git 恢復後 doctor 不把那一列報成 vanished → `test_a_git_error_the_index_recorded_is_not_a_vanished_repo_once_git_accepts_it_again`；新增、消失、scan root 讀不到不判消失、空 manifest 加乾淨基準後出現的第一批 repo 算新增、無 baseline（不報新增）、無可用 index、ambiguous（有／無 baseline、主要 checkout 被排除後轉為 ambiguous 且不算新增）、歸屬改變（真實的兩個 scan root，以及直接改 manifest 的 `scan_root_id`／`main_checkout_relative` 各一）、identity 與 `OSError`、不快取、各 root 的列舉時間、無法解析的時間戳與未來的時間戳 → `test_doctor_discovery.py`。
 - 唯讀（C19）：DB 在 `state_dir` 之外／之內 × 三種狀態目錄內容（閒置、全部損壞、忙碌）、沒有建立 lock 檔與 log、缺少的 `state_dir` 與 DB 目錄不被建立、外來／截斷／損壞／非 WAL 的 DB 完全不留痕跡、discovery 不寫 DB、writer lock 與 guard lock 被持有（同程序，且 `fcntl.flock` 被停用；另一個程序）、不干擾之後的 launcher 與 writer → `test_doctor_readonly.py`。
 - 真實的 `try_launch` 加 `spawn_detached`（只把 `Popen` 換成記錄器），`wake.token` 的三種路徑（裁決 M1）：目錄 → 以 `IsADirectoryError` 失敗、`Popen` 沒被呼叫、目錄與 pending marker 原封不動，`wake_token_error` 是那一句（JSON 欄位、文字整行逐字比對），`wake` 狀態仍是 `unusable`、observed state 與 exit code 不變 → `test_a_wake_token_that_is_a_directory_stops_every_launch_and_doctor_says_so`；FIFO 與指向目錄的符號連結 → `spawned`、`Popen` 一次、欄位為 `null`、符號連結的目標目錄不動、token 變成一般檔案 → `test_a_wake_token_the_launcher_replaces_is_not_a_problem_and_the_launch_spawns[2 種]`；`lstat` 失敗（EACCES、ELOOP、EIO）為 `null` → `test_a_wake_token_that_cannot_be_examined_is_not_claimed_to_be_a_directory[3 種]`；`wake` 那一行只有目錄是 `wake token: present but unusable (see below)`，FIFO、指向目錄的符號連結與損壞的檔案維持原句（整行逐字比對）→ `test_the_wake_line_claims_a_replacement_only_when_the_launcher_can_replace_the_token[4 種]`；正常情況下為 `null` 另由每個 JSON 快照與 `test_doctor_special_files.py` 的 `wake.token` 兩組固定。
 - index 內容的欄位型別（裁決 M4）：9 個文字或可空欄位各放一個 BLOB，都是 `index_error`（訊息點名 `<table>.<column>`）、baseline `unavailable`、JSON 與文字照常輸出、observed state 與 exit code 不變 → `test_a_non_text_value_in_an_index_that_otherwise_works_is_an_index_error_in_both_formats[9 種]`。
@@ -17626,6 +17626,7 @@ def test_a_repo_seen_only_through_a_worktree_is_ambiguous_with_or_without_a_base
     assert report.discovery.baseline == "present"
     assert [item.repo_identity for item in report.discovery.ambiguous] == [entry.repo_identity]
     assert [item.repo_identity for item in report.discovery.new] == [entry.repo_identity]
+    assert report.discovery.git_errors == () and report.discovery.complete is True
     assert any(f"ambiguous: {entry.repo_identity}" in line for line in render_text(report).splitlines())
     assert any("no unique main checkout" in suggestion for suggestion in report.suggestions)
 
@@ -17640,6 +17641,7 @@ def test_a_repo_whose_main_checkout_is_no_longer_seen_turns_ambiguous_and_is_not
     [entry] = discovery.ambiguous
     assert entry.status == "ambiguous" and entry.main_checkout_relative is None
     assert (discovery.new, discovery.vanished, discovery.ownership_changed) == ((), (), ())
+    assert discovery.git_errors == () and discovery.complete is True
 
 
 # --- a repo git rejects (spec 3.3: never a reason to delete or to announce changes) -----------------------
@@ -17677,15 +17679,52 @@ def test_a_repo_git_starts_rejecting_is_a_git_error_not_a_new_or_a_vanished_repo
     assert "discovery: 1 repos observed (INCOMPLETE)" in lines
     assert f"  git error: {doctor._entry_text(entry)}" in lines
     assert f"  {VANISHED_UNKNOWN}" in lines
+    assert not any("scan root" in line for line in lines), "no scan root is unreadable"
     assert not any(line.startswith(("  new:", "  vanished:", "  ownership changed:", "  ambiguous:")) for line in lines)
 
 
-def test_the_advice_for_a_git_error_says_nothing_is_removed(world, tmp_path, clock):
+def test_the_advice_for_a_git_error_claims_only_what_holds_with_and_without_a_source_for_the_repo(
+    world, project, gitutil, tmp_path, clock,
+):
     _reject(tmp_path, "repo-a")
 
     [advice] = collect(world, clock=clock).suggestions
 
-    assert "Git rejected" in advice and "failed source" in advice and "nothing is removed" in advice
+    assert advice == (
+        "Git rejected a repo (see the git errors above): fix the repository. Any source indexed from it fails to "
+        "enumerate, and nothing indexed for it is removed until Git accepts it again."
+    )
+
+
+def test_a_real_reconcile_keeps_what_is_indexed_for_a_rejected_repo_whether_or_not_a_source_uses_it(
+    project, gitutil, tmp_path, clock,
+):
+    def documents(config):
+        conn = sqlite3.connect(config.local.db_path)
+        try:
+            return conn.execute("SELECT source_root_id, relative_path FROM documents ORDER BY 1, 2").fetchall()
+        finally:
+            conn.close()
+
+    # A scan root that a source uses: the rejected repo's source fails to enumerate and keeps its documents.
+    used = _scan_config(project, tmp_path, _scan(tmp_path))
+    _repo(gitutil, tmp_path, "repo-a")
+    _built(project, used)
+    before = documents(used)
+    assert any("repo" in source_root_id for source_root_id, _ in before)
+    _reject(tmp_path, "repo-a")
+    result = sync.reconcile(used)
+    assert result.outcome == "partial" and len(result.failed_sources) == 1 and "git-error" in result.failed_sources[0]
+    assert documents(used) == before
+
+    # A scan root no source uses: the run is clean, and there is nothing indexed for the repo to remove.
+    unused = _scan_config(project, tmp_path, _scan(tmp_path), discovered=())
+    assert sync.rebuild(unused).outcome == "succeeded"
+    before = documents(unused)
+    result = sync.reconcile(unused)
+    assert result.outcome == "succeeded" and result.failed_sources == () and documents(unused) == before
+    [advice] = collect(unused, clock=clock).suggestions
+    assert "failed source" not in advice and "manifest" not in advice
 
 
 def test_a_git_error_without_a_baseline_is_not_new_either(project, gitutil, tmp_path, clock, make_db):
@@ -18783,9 +18822,8 @@ def _suggestions(report: DoctorReport) -> list[str]:
         out.append("Discovery found changes: `agent-context reconcile` applies them.")
     if discovery.git_errors:
         out.append(
-            "Git rejected a repo (see the git errors above): fix the repository. `agent-context reconcile` reports "
-            "it as a failed source and keeps the data already indexed; nothing is removed until Git accepts it "
-            "and discovery completes without errors."
+            "Git rejected a repo (see the git errors above): fix the repository. Any source indexed from it fails to "
+            "enumerate, and nothing indexed for it is removed until Git accepts it again."
         )
     if discovery.ambiguous:
         out.append(
@@ -18963,7 +19001,7 @@ PYTHONPATH=src .venv/bin/pytest tests/runtime/test_doctor_states.py tests/runtim
 PYTHONPATH=src .venv/bin/pytest tests -q -W error
 ```
 
-預期：第一行 `162 passed`；全套 `1826 passed`（Task 12 結束時 1664 個，本階段新增 162 個）。
+預期：第一行 `163 passed`；全套 `1827 passed`（Task 12 結束時 1664 個，本階段新增 163 個）。
 
 - [ ] **Step 8：寫 CLI 的測試**
 
@@ -19344,7 +19382,7 @@ PYTHONPATH=src .venv/bin/pytest tests/runtime/test_doctor_cli.py tests/runtime/t
 PYTHONPATH=src .venv/bin/pytest tests -q -W error
 ```
 
-預期：第一行 `22 passed`；全套 `1848 passed`（本階段新增 22 個）。
+預期：第一行 `22 passed`；全套 `1849 passed`（本階段新增 22 個）。
 
 - [ ] **Step 12：全套測試與重複執行**
 
@@ -19353,7 +19391,7 @@ PYTHONPATH=src .venv/bin/pytest -q -W error
 PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
 ```
 
-預期：兩個環境都是 `1848 passed`。
+預期：兩個環境都是 `1849 passed`。
 
 Task 10 的 6 個測試檔加上 Task 12 的 `test_special_files.py` 在每個環境各重複 3 次：
 
@@ -19364,7 +19402,7 @@ for i in 1 2 3; do
 done
 ```
 
-預期：六次執行每次都是 `216 passed`。
+預期：六次執行每次都是 `217 passed`。
 
 另外確認變更範圍：
 
@@ -19373,7 +19411,7 @@ git status --short
 git diff --stat -- src tests
 ```
 
-預期：`src` 的變更只有新檔 `runtime/doctor.py` 與 `cli.py`；測試是 Task 10 的 6 個新檔（`test_doctor_states`、`test_doctor_wake_and_log`、`test_doctor_discovery`、`test_doctor_readonly`、`test_doctor_cli`、`test_doctor_special_files`）；沒有改動任何既有測試。上面重複執行的 216 個測試包含 Task 12 的 `test_special_files.py`（32 個）。
+預期：`src` 的變更只有新檔 `runtime/doctor.py` 與 `cli.py`；測試是 Task 10 的 6 個新檔（`test_doctor_states`、`test_doctor_wake_and_log`、`test_doctor_discovery`、`test_doctor_readonly`、`test_doctor_cli`、`test_doctor_special_files`）；沒有改動任何既有測試。上面重複執行的 217 個測試包含 Task 12 的 `test_special_files.py`（32 個）。
 
 - [ ] **Step 13：更新 spec v3.7**
 
@@ -19402,7 +19440,7 @@ diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.m
 +- worker log：僅讀取 `logs/worker.log` 尾端有上限的一段，列出最近的 spawn 逾時、冷卻與修復紀錄。`logs/worker.log` 存在但（解析符號連結之後）不是一般檔案時（FIFO、裝置、目錄、指向 `/dev/null` 的符號連結等），launcher 無法開啟它作為 detached worker 的輸出，自動啟動的 detached worker 因此都起不來，每次 hook 重試，卻沒有任何 log 可看。報告以欄位 `worker_log_error`（JSON）與一行 `worker.log is not a regular file; automatic detached workers cannot start`（文字）標明。這個欄位在 worker.log 是一般檔案、不存在（含指向不存在目標的符號連結，開啟時會建立目標）或無法檢查時為 null，無法判斷時不下結論。它不改變 observed state 與 exit code，近期紀錄維持為空；手動 `reconcile`／`rebuild` 不啟動 detached worker，不受影響。
 +- `status.json`：無法解析與讀不到內容都觀察為 `failed`／`status_corrupt`（6.7），報告另外標明是哪一種。無法解析時，建議等待自動啟動的 repair worker，或執行 `agent-context reconcile` 立即修復；讀不到時，說明 writer 不會覆寫它，應檢查權限與檔案系統。
 +- 狀態目錄本身無法列舉（例如 pending 目錄不是目錄，或沒有讀取權限）時，報告 `failed`，原因為 `state_unreadable`，exit 1；這個原因只出現在 `doctor`。
-+- discovery（3.3）：`doctor` 每次執行都重新做 discovery，不快取，並與 DB 的 repo manifest 比對，列出新增、消失、歸屬改變（所屬的 scan root 或相對路徑不同）與 `ambiguous` 的 repo。DB 尚未寫入過 manifest 時回報「尚無 baseline」，不把任何 repo 報成新增；manifest 非空，或已完成過一次乾淨的同步（即使沒有任何 repo）時才有 baseline；DB 不可用時回報無法比對。任何 scan root 讀不到，或 Git 拒絕任何一個 repo 時，這次 discovery 不完整，不判定消失（3.3），並列出讀不到的 scan root 與被 Git 拒絕的 repo。被 Git 拒絕的 repo 不算新增、歸屬改變或 `ambiguous`，也不改變 observed state 與 exit code；manifest 中因 Git 拒絕而記錄的列不是 repo，Git 恢復後不算消失。`ambiguous` 的 repo 不依賴 baseline，一律列出。discovery 違反 identity invariant 時報告仍然輸出，exit code 為 3。
++- discovery（3.3）：`doctor` 每次執行都重新做 discovery，不快取，並與 DB 的 repo manifest 比對，列出新增、消失、歸屬改變（所屬的 scan root 或相對路徑不同）與 `ambiguous` 的 repo。DB 尚未寫入過 manifest 時回報「尚無 baseline」，不把任何 repo 報成新增；manifest 非空，或已完成過一次乾淨的同步（即使沒有任何 repo）時才有 baseline；DB 不可用時回報無法比對。任何 scan root 讀不到，或 Git 拒絕任何一個 repo 時，這次 discovery 不完整，不判定消失（3.3），並列出讀不到的 scan root 與被 Git 拒絕的 repo。被 Git 拒絕的 repo 不算新增、歸屬改變或 `ambiguous`，也不改變 observed state 與 exit code；manifest 中因 Git 拒絕而記錄的列不是 repo，永遠不算消失。`ambiguous` 的 repo 不依賴 baseline，一律列出。discovery 違反 identity invariant 時報告仍然輸出，exit code 為 3。
 +- 輸出編碼：文字與 JSON 輸出中的 lone surrogate code point 一律替換為 U+FFFD，其他 Unicode 原樣保留，stdout 為嚴格 UTF-8 時也能完整輸出。
 +
  ### 6.2 `index --paths`（PostToolUse 路徑）
@@ -19460,12 +19498,13 @@ git commit -m "Add a read-only doctor report with wake cooldown, log events and 
 
 ## 修訂紀錄
 
-- r12（2026-10-11）：依 Task 10 實作後的程式碼審查（Opus，b1b1286..e632bee，沒有 Critical 或 Important，8 個 Minor）與 codex-reviewer 的裁決（msg 1253）修正 Task 10；FIX_BASE e632bee，修正 commit 為 c1479e2、b5e8464、be15a80、884d064、6ded751、de2483f、9625f0d、ec58884。
+- r12（2026-10-11）：依 Task 10 實作後的程式碼審查（Opus，b1b1286..e632bee，沒有 Critical 或 Important，8 個 Minor）與 codex-reviewer 的裁決（msg 1253）修正 Task 10；FIX_BASE e632bee，修正 commit 為 c1479e2、b5e8464、be15a80、884d064、6ded751、de2483f、9625f0d、ec58884、c7b3185。
   - 修正：M1 `DoctorReport.wake_token_error`（`wake.token` 本身是目錄時是固定的一句 `wake.token is a directory; launchers cannot install a token, so automatic detached workers cannot start`，JSON 欄位與文字輸出的獨立一行；`os.lstat` 加 `S_ISDIR`，FIFO 與指向目錄的符號連結不算；`wake` 狀態與 exit code 不變）；M3 兩種輸出都把 lone surrogate 換成 U+FFFD（測試走真實 CLI 的嚴格 UTF-8 stdout）；M4 `_read_index` 讀取時檢查 9 個欄位的型別，收斂成 `index_error`、baseline `unavailable`；M5 `no_worker` fixture 記錄工廠與 spawner 的呼叫；M6 補 4 個測試與 2 處斷言（變異檢查找到的缺口）；M7 未來的 heartbeat 與列舉時間不再寫成「in the future ago」。
   - 不改程式碼、列入殘餘風險：M2（`logs/` 本身不是目錄時 `worker_log_error` 為 `null`，延伸「stat 檢查不了就不下結論」）、M8（pending 普查在 `collect` 路徑上做兩次、每個 marker 完整讀取，20,000 個 marker 約 29 秒，量測有雜訊；後續效能工作）。
-  - 測試：Task 10 階段 1 為 162（全套 1826），階段 2 為 22（全套 1848）；Task 10 加 Task 12 的新測試共 216。新增 31 個：`test_doctor_states` 2、`test_doctor_wake_and_log` 12、`test_doctor_discovery` 15、`test_doctor_cli` 2；`test_doctor_special_files` 的 `wake.token` 兩組同時斷言新欄位。
+  - 測試：Task 10 階段 1 為 163（全套 1827），階段 2 為 22（全套 1849）；Task 10 加 Task 12 的新測試共 217。新增 32 個：`test_doctor_states` 2、`test_doctor_wake_and_log` 12、`test_doctor_discovery` 16、`test_doctor_cli` 2；`test_doctor_special_files` 的 `wake.token` 兩組同時斷言新欄位。
   - spec 6.1：wake token 一項補上 `wake_token_error`（目錄的情況與固定的那一句）、index 欄位值不是文字時寫進報告、新增輸出編碼一項，修訂紀錄同步；zhtw-mcp 的 issue 數維持 88。
   - ec58884（codex-reviewer 程式碼審查 msg 1264，Important；controller 裁決）：Git 拒絕 repo 時（`.git/HEAD` 無效等），合成的 `git-error:…` identity 被報成 `new`、被它取代的健康 repo 被報成 `vanished`、`complete` 仍為真，還建議 reconcile 套用。現在 `DiscoveryReport.git_errors`（`RepoEntry` 的 tuple）列出被拒絕的 repo，`complete` 要求沒有 `git_errors`，`vanished` 只在 `complete` 時計算，`git_error` 的 repo 不是 `new`，manifest 中的 `git_error` 列不算 vanished；文字輸出列出 `git error:` 並說明無法判定 vanished，JSON 的 `git_errors` 一律存在；只有 `git_errors` 時沒有「reconcile 會套用」的建議，改為一句不會移除任何資料的說明。spec 6.1 同步。observed state 與 exit code 不變。`test_doctor_discovery.py` 新增 5 個（全部用真實的 git repo 與 `plan_run`，也包含真實 reconcile 後 Git 恢復的情況），`test_doctor_states.py` 的 JSON 快照多一個 `git_errors` 欄位。
+  - c7b3185（re-review 2 的 5 個 Minor）：Git 拒絕的建議改成只陳述一定成立的事（第一版在 scan root 沒有 source 使用時不實，且「不移除任何東西」過度概括），以真實的 reconcile 在兩種情況驗證；補兩個測試缺口（只有 Git 拒絕時不出現 scan root 的註記、ambiguous 的 repo 不是 git error）；spec 6.1 改成 manifest 中因 Git 拒絕而記錄的列「永遠不算消失」。`test_doctor_discovery.py` 淨增 1 個。
   - 9625f0d（scoped re-review）：M3 的測試加入低位 surrogate `\udc80`，只認高位範圍的 pattern 變異現在會被抓到；`last_enum_at` 無法解析時的文字敘述更正為實際輸出 `never enumerated`（行為不變）。
   - de2483f（controller 追加裁決）：`wake_token_error` 有值時，文字輸出的 `wake` 那一行改為 `wake token: present but unusable (see below)`，不再說 launcher 會取代 token；其他 `unusable` 的情況維持原句；JSON 欄位、wake 狀態與 exit code 不變。`test_doctor_wake_and_log.py` 因此再加 4 個（目錄與三個維持原句的情況）。
 - r11（2026-10-11）：依 codex-reviewer 對 Task 12 審查的 Minor 1（裁決 A2）修正 Task 10。
