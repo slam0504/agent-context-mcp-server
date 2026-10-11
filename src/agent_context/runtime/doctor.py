@@ -153,6 +153,7 @@ class DiscoveryReport:
     ownership_changed: tuple[RepoEntry, ...]
     ambiguous: tuple[RepoEntry, ...]
     scan_root_errors: tuple[tuple[str, str], ...]
+    git_errors: tuple[RepoEntry, ...]
     identity_error: str | None
     error: str | None
 
@@ -471,7 +472,11 @@ def _discover(config: AppConfig, index: _Index | None, now: datetime) -> tuple[D
     except OSError as exc:
         return _discovery_failure(baseline, error=str(exc)), {}
 
-    complete = run.discovery_complete
+    # Git rejecting a repo gives it a synthetic git-error identity, so the repo it replaces looks gone
+    # while nothing about it is known: like an unreadable scan root, that is not a complete discovery
+    # (spec 3.3), and the rejected repo is neither new nor changed.
+    git_errors = [_entry(repo) for repo in sorted(run.repos, key=lambda r: r.repo_identity) if repo.status == "git_error"]
+    complete = run.discovery_complete and not git_errors
     current = {repo.repo_identity: _entry(repo) for repo in run.repos}
     manifest = index.manifest if index is not None else {}
     new: list[RepoEntry] = []
@@ -479,6 +484,8 @@ def _discover(config: AppConfig, index: _Index | None, now: datetime) -> tuple[D
     vanished: list[RepoEntry] = []
     if baseline == "present":
         for identity, entry in sorted(current.items()):
+            if entry.status == "git_error":
+                continue
             previous = manifest.get(identity)
             if previous is None:
                 new.append(entry)
@@ -491,20 +498,25 @@ def _discover(config: AppConfig, index: _Index | None, now: datetime) -> tuple[D
                         entry.status, previous.scan_root_id, previous.main_checkout_relative,
                     )
                 )
-        # A repo that is merely not seen is only gone when every scan root could be read.
+        # A repo that is merely not seen is only gone when every scan root could be read and Git accepted
+        # every repo. A manifest row that recorded a rejected repo is not a repo, so it never vanishes.
         if complete:
-            vanished = [entry for identity, entry in sorted(manifest.items()) if identity not in current]
+            vanished = [
+                entry for identity, entry in sorted(manifest.items())
+                if identity not in current and entry.status != "git_error"
+            ]
     ambiguous = [entry for _, entry in sorted(current.items()) if entry.status == "ambiguous"]
     report = DiscoveryReport(
         baseline=baseline, complete=complete, observed_repos=len(current), new=tuple(new), vanished=tuple(vanished),
         ownership_changed=tuple(changed), ambiguous=tuple(ambiguous),
-        scan_root_errors=tuple(sorted(run.scan_root_errors.items())), identity_error=None, error=None,
+        scan_root_errors=tuple(sorted(run.scan_root_errors.items())), git_errors=tuple(git_errors),
+        identity_error=None, error=None,
     )
     return report, {plan.source_root_id: plan.kind for plan in run.sources}
 
 
 def _discovery_failure(baseline: Baseline, *, identity_error: str | None = None, error: str | None = None) -> DiscoveryReport:
-    return DiscoveryReport(baseline, None, 0, (), (), (), (), (), identity_error, error)
+    return DiscoveryReport(baseline, None, 0, (), (), (), (), (), (), identity_error, error)
 
 
 # --- suggestions ----------------------------------------------------------------------------------
@@ -575,6 +587,12 @@ def _suggestions(report: DoctorReport) -> list[str]:
     discovery = report.discovery
     if discovery.new or discovery.vanished or discovery.ownership_changed:
         out.append("Discovery found changes: `agent-context reconcile` applies them.")
+    if discovery.git_errors:
+        out.append(
+            "Git rejected a repo (see the git errors above): fix the repository. `agent-context reconcile` reports "
+            "it as a failed source and keeps the data already indexed; nothing is removed until Git accepts it "
+            "and discovery completes without errors."
+        )
     if discovery.ambiguous:
         out.append(
             "Ambiguous repos have no unique main checkout (only worktrees were seen, or several main "
@@ -690,9 +708,12 @@ def _discovery_lines(discovery: DiscoveryReport) -> list[str]:
         ("ambiguous", discovery.ambiguous),
     ):
         lines.extend(f"  {label}: {_entry_text(entry)}" for entry in entries)
-    if not discovery.complete:
+    if discovery.scan_root_errors:
         lines.append("  vanished repos cannot be determined while a scan root is unreadable")
     lines.extend(f"  scan root {scan_root_id} unreadable: {message}" for scan_root_id, message in discovery.scan_root_errors)
+    if discovery.git_errors:
+        lines.append("  vanished repos cannot be determined while git rejects a repo")
+    lines.extend(f"  git error: {_entry_text(entry)}" for entry in discovery.git_errors)
     return lines
 
 

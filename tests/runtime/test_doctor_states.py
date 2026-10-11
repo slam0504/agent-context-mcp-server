@@ -72,7 +72,8 @@ def _expected(project, clock, **changes):
         }],
         "discovery": {
             "baseline": "present", "complete": True, "observed_repos": 0, "new": [], "vanished": [],
-            "ownership_changed": [], "ambiguous": [], "scan_root_errors": [], "identity_error": None, "error": None,
+            "ownership_changed": [], "ambiguous": [], "scan_root_errors": [], "git_errors": [], "identity_error": None,
+            "error": None,
         },
     }
     return _merge(base, changes)

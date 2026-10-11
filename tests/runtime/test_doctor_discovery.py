@@ -212,6 +212,89 @@ def test_a_repo_whose_main_checkout_is_no_longer_seen_turns_ambiguous_and_is_not
     assert (discovery.new, discovery.vanished, discovery.ownership_changed) == ((), (), ())
 
 
+# --- a repo git rejects (spec 3.3: never a reason to delete or to announce changes) -----------------------
+
+GIT_REJECTS = "garbage\n"
+VANISHED_UNKNOWN = "vanished repos cannot be determined while git rejects a repo"
+
+
+def _reject(tmp_path, name):
+    """Invalid .git/HEAD: git then rejects the repo and discovery gives it a git-error identity."""
+    head = tmp_path / "scan" / name / ".git" / "HEAD"
+    original = head.read_text(encoding="utf-8")
+    head.write_text(GIT_REJECTS, encoding="utf-8")
+    return original
+
+
+def test_a_repo_git_starts_rejecting_is_a_git_error_not_a_new_or_a_vanished_repo(world, tmp_path, clock):
+    _reject(tmp_path, "repo-a")
+
+    report = collect(world, clock=clock)
+
+    discovery = report.discovery
+    assert (discovery.new, discovery.vanished, discovery.ownership_changed, discovery.ambiguous) == ((), (), (), ())
+    assert discovery.complete is False and discovery.scan_root_errors == () and discovery.baseline == "present"
+    [entry] = discovery.git_errors
+    assert entry.repo_identity.startswith("git-error:") and entry.status == "git_error"
+    assert entry.common_dir.endswith("repo-a") and entry.scan_root_id == "scan"
+    assert discovery.observed_repos == 1
+    assert not any("Discovery found changes" in suggestion for suggestion in report.suggestions)
+    assert exit_code(report) == 0
+    as_json = json.loads(render_json(report))["discovery"]
+    assert (as_json["new"], as_json["vanished"], as_json["ownership_changed"], as_json["ambiguous"]) == ([], [], [], [])
+    assert as_json["complete"] is False and [item["repo_identity"] for item in as_json["git_errors"]] == [entry.repo_identity]
+    lines = render_text(report).splitlines()
+    assert "discovery: 1 repos observed (INCOMPLETE)" in lines
+    assert f"  git error: {doctor._entry_text(entry)}" in lines
+    assert f"  {VANISHED_UNKNOWN}" in lines
+    assert not any(line.startswith(("  new:", "  vanished:", "  ownership changed:", "  ambiguous:")) for line in lines)
+
+
+def test_the_advice_for_a_git_error_says_nothing_is_removed(world, tmp_path, clock):
+    _reject(tmp_path, "repo-a")
+
+    [advice] = collect(world, clock=clock).suggestions
+
+    assert "Git rejected" in advice and "failed source" in advice and "nothing is removed" in advice
+
+
+def test_a_git_error_without_a_baseline_is_not_new_either(project, gitutil, tmp_path, clock, make_db):
+    config = _scan_config(project, tmp_path, _scan(tmp_path))
+    _repo(gitutil, tmp_path, "repo-a")
+    _reject(tmp_path, "repo-a")
+    make_db(project.db_path, last_clean_generation=None)
+
+    discovery = collect(config, clock=clock).discovery
+
+    assert discovery.baseline == "none" and discovery.new == () and len(discovery.git_errors) == 1
+
+
+def test_a_git_error_does_not_hide_an_unrelated_new_repo(world, gitutil, tmp_path, clock):
+    _reject(tmp_path, "repo-a")
+    _repo(gitutil, tmp_path, "repo-b")
+
+    report = collect(world, clock=clock)
+
+    assert _ids(report.discovery.new) == ["repo-b"] and report.discovery.vanished == ()
+    assert len(report.discovery.git_errors) == 1 and report.discovery.complete is False
+    assert any("Discovery found changes" in suggestion for suggestion in report.suggestions)
+
+
+def test_a_git_error_the_index_recorded_is_not_a_vanished_repo_once_git_accepts_it_again(world, tmp_path, clock):
+    original = _reject(tmp_path, "repo-a")
+    assert sync.reconcile(world).outcome == "partial"
+    conn = sqlite3.connect(world.local.db_path)
+    recorded = conn.execute("SELECT status FROM repos ORDER BY repo_identity").fetchall()
+    conn.close()
+    assert recorded == [("git_error",), ("ok",)], "reconcile records the rejected repo and keeps the old row"
+    (tmp_path / "scan" / "repo-a" / ".git" / "HEAD").write_text(original, encoding="utf-8")
+
+    discovery = _discovery(world, clock)
+
+    assert discovery.complete is True and discovery.git_errors == ()
+    assert (discovery.new, discovery.vanished, discovery.ownership_changed) == ((), (), ())
+
+
 # --- ownership changed -------------------------------------------------------------------------------------
 
 def test_a_repo_now_observed_through_another_scan_root_is_ownership_changed_with_its_previous_owner(
