@@ -600,6 +600,19 @@ def _rebuild_advice(report: DoctorReport, usual: str, *, plan_unclean: bool) -> 
     return advice
 
 
+def _failed_track_advice(outlook: _Outlook) -> str:
+    start = (
+        "Review the failed track and discovery details above, fix the problem, then run `agent-context reconcile "
+        "--ignore-backoff` to retry now"
+    )
+    if outlook == "cannot_start":
+        return (
+            f"{start}; automatic detached workers cannot start because of the problem reported above, so no "
+            "automatic retry will run."
+        )
+    return f"{start}; otherwise the retry waits for next_retry_after and the next hook."
+
+
 def _suggestions(report: DoctorReport, *, plan_unclean: bool) -> list[str]:
     state, reason = report.state, report.reason
     outlook = _outlook(report)
@@ -630,11 +643,7 @@ def _suggestions(report: DoctorReport, *, plan_unclean: bool) -> list[str]:
             )
     elif state == "failed":
         if reason in ("full_sync_failed", "incremental_failed"):
-            out.append(
-                "Review the failed track and discovery details above, fix the problem, then run `agent-context "
-                "reconcile --ignore-backoff` to retry now; otherwise the retry waits for next_retry_after and the "
-                "next hook."
-            )
+            out.append(_failed_track_advice(outlook))
         elif reason == "stale_worker":
             out.append(
                 f"A writer stopped without finishing (no heartbeat for over {HEARTBEAT_STALE_SECONDS}s). The next "

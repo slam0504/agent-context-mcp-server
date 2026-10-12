@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import subprocess
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from agent_context.runtime.doctor import (
 )
 from agent_context.runtime.pending import pending_summary
 from agent_context.runtime.statefiles import format_utc
+from agent_context.runtime.status import StatusFile, TrackState, write_status
 from agent_context.runtime.wake import read_token, try_launch
 from agent_context.runtime.worker import spawn_detached, worker_main
 from agent_context.runtime.worklog import LOG_NAME
@@ -701,3 +703,39 @@ def test_an_automatic_start_error_outranks_a_live_cooldown(
 
     assert report.wake.state == "cooldown" and report.worker_log_error == PROBLEM
     assert report.suggestions[0] == REQUESTED_ADVICE["blocked"] and "cooldown expires" not in report.suggestions[0]
+
+
+# --- the failed-track advice does not promise an automatic retry either (controller ruling after the re-review) ---
+
+FAILED_TRACK_USUAL = (
+    "Review the failed track and discovery details above, fix the problem, then run `agent-context reconcile "
+    "--ignore-backoff` to retry now; otherwise the retry waits for next_retry_after and the next hook."
+)
+FAILED_TRACK_CANNOT_START = (
+    "Review the failed track and discovery details above, fix the problem, then run `agent-context reconcile "
+    "--ignore-backoff` to retry now; automatic detached workers cannot start because of the problem reported above, "
+    "so no automatic retry will run."
+)
+
+
+@pytest.mark.parametrize("track", ["full_sync", "incremental"])
+@pytest.mark.parametrize(
+    ("problem", "cannot_start"),
+    [
+        ("none", False), ("expired_cooldown", False), ("cooldown", False),
+        ("worker_log_error", True), ("wake_token_error", True), ("cooldown_and_worker_log_error", True),
+    ],
+)
+def test_the_failed_track_advice_drops_the_automatic_retry_when_no_worker_can_start(
+    project, clock, tmp_path, make_db, track, problem, cannot_start,
+):
+    make_db(project.db_path, last_clean_generation=1)
+    project.layout.ensure_dirs()
+    failed = TrackState("partial", 1, clock.now() + timedelta(seconds=30), None, None, ())
+    write_status(project.layout, replace(StatusFile.initial(), **{track: failed}))
+    _no_worker_problem(project, clock, tmp_path, problem)
+
+    report = collect(project.load(), clock=clock)
+
+    assert (report.state, report.reason, exit_code(report)) == ("failed", f"{track}_failed", 1)
+    assert report.suggestions[0] == (FAILED_TRACK_CANNOT_START if cannot_start else FAILED_TRACK_USUAL)
