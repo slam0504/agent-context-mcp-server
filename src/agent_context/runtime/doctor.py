@@ -96,6 +96,11 @@ STATUS_UNREADABLE_FIRST_ADVICE = (
     "writer can run, including a rebuild. Fix status.json first: check the permissions and the filesystem of "
     "{state_dir}, and that the path is a regular file. The advice for the index follows once status.json can be read."
 )
+RECONCILE_BACKOFF_ADVICE = (
+    "Full sync is still in backoff; use `agent-context reconcile --ignore-backoff` to run before next_retry_after."
+)
+INDEX_AFTER_STATE_DIRECTORY = "db_state is {db_state}: the advice for the index follows once the state directory can be read."
+CHANGES_BLOCKED = "Discovery found changes (listed above); they can be applied once the problem above is fixed."
 REBUILD_BACKOFF_ADVICE = (
     "Full sync is still in backoff; use `agent-context rebuild --ignore-backoff` to retry before next_retry_after."
 )
@@ -250,10 +255,15 @@ def collect(config: AppConfig, *, clock: Clock) -> DoctorReport:
     discovery, planned_ids, plan = _discover(config, index, now)
     roots = _source_roots(index, planned_ids, now)
 
+    # A state directory that cannot be listed is the observed state whatever observe() saw first (spec 6.1): every
+    # writer command fails on it, so no suggestion may send the operator to the database or to a reconcile.
+    pending_error = pending_error or unreadable_detail
+    state, reason = (observation.state, observation.reason) if pending_error is None else ("failed", STATE_UNREADABLE)
+
     report = DoctorReport(
         generated_at=now,
-        state=observation.state,
-        reason=observation.reason,
+        state=state,
+        reason=reason,
         status_generation=observation.status_generation,
         state_dir=str(layout.root),
         db_path=str(db_path),
@@ -263,7 +273,7 @@ def collect(config: AppConfig, *, clock: Clock) -> DoctorReport:
         full_sync=_track_report(status.full_sync) if status is not None else None,
         incremental=_track_report(status.incremental) if status is not None else None,
         pending=pending,
-        pending_error=pending_error or unreadable_detail,
+        pending_error=pending_error,
         wake=wake,
         wake_token_error=_wake_token_error(layout),
         log_events=_log_events(layout),
@@ -606,18 +616,54 @@ def _in_backoff(track: TrackReport | None, now: datetime) -> bool:
     return not is_due(replace(TrackState.initial(), next_retry_after=track.next_retry_after), now)
 
 
-def _rebuild_advice(report: DoctorReport, usual: str, *, plan: _PlanFacts) -> str:
+def _state_unreadable_advice(report: DoctorReport) -> str:
+    return (
+        f"The state directory cannot be read ({report.pending_error}). Check the permissions and the filesystem "
+        f"of {report.state_dir}."
+    )
+
+
+def _writers_blocked(report: DoctorReport) -> str | None:
+    """The first two preconditions of every suggestion that recommends a writer command (rebuild, reconcile, or
+    removing the database by hand and rebuilding): the state directory can be listed, and status.json can be read.
+    Every writer fails with state_io_failed on either, so the advice for the first one that fails replaces the
+    command. A third precondition, a source plan that is not known to be incomplete, only applies to a rebuild
+    (see _rebuild_blocked); the fourth, backoff, never replaces anything (see _backoff_note)."""
+    if report.pending_error is not None:
+        return _state_unreadable_advice(report)
     if report.status.file == "unreadable":
         return STATUS_UNREADABLE_FIRST_ADVICE.format(state_dir=report.state_dir)
+    return None
+
+
+def _backoff_note(report: DoctorReport, sentence: str) -> str:
+    """Appended, never replacing: a manual rebuild or reconcile is deferred while full_sync is in backoff, by the rule
+    the coordinator applies (is_due), unless it carries --ignore-backoff."""
+    return f" {sentence}" if _in_backoff(report.full_sync, report.generated_at) else ""
+
+
+def _rebuild_advice(report: DoctorReport, usual: str, *, plan: _PlanFacts) -> str:
+    blocked = _writers_blocked(report)
+    if blocked is not None:
+        return blocked
     if plan.unclean:
         advice = PLAN_INCOMPLETE_ADVICE
     elif report.full_sync is not None and report.full_sync.reason == "incomplete_run":
         advice = LAST_REBUILD_REFUSED_ADVICE
     else:
         advice = usual
-    if _in_backoff(report.full_sync, report.generated_at):
-        advice = f"{advice} {REBUILD_BACKOFF_ADVICE}"
-    return advice
+    return advice + _backoff_note(report, REBUILD_BACKOFF_ADVICE)
+
+
+def _remove_then_rebuild_advice(report: DoctorReport, plan: _PlanFacts, *, head: str, open_tail: str) -> str:
+    """For a database that is never touched automatically: the non-destructive way out comes first, and removing the
+    file by hand is advised only when the rebuild that follows can work."""
+    blocked = _writers_blocked(report)
+    if blocked is not None:
+        return f"{head}. {blocked}"
+    if plan.unclean:
+        return f"{head}. {PLAN_INCOMPLETE_ADVICE}{_backoff_note(report, REBUILD_BACKOFF_ADVICE)}"
+    return f"{head}{open_tail}{_backoff_note(report, REBUILD_BACKOFF_ADVICE)}"
 
 
 def _failed_track_advice(outlook: _Outlook) -> str:
@@ -644,9 +690,11 @@ def _suggestions(report: DoctorReport, *, plan: _PlanFacts) -> list[str]:
             )
         elif reason == "schema_newer":
             out.append(
-                f"{report.db_path} was written by a newer agent-context and is never downgraded: use the newer "
-                "version, or once you have confirmed the file can go, remove it by hand and run "
-                "`agent-context rebuild`."
+                _remove_then_rebuild_advice(
+                    report, plan,
+                    head=f"{report.db_path} was written by a newer agent-context and is never downgraded: use the newer version",
+                    open_tail=", or once you have confirmed the file can go, remove it by hand and run `agent-context rebuild`.",
+                )
             )
         elif report.db_state == "older":
             out.append(
@@ -657,9 +705,14 @@ def _suggestions(report: DoctorReport, *, plan: _PlanFacts) -> list[str]:
             )
         else:
             out.append(
-                f"Cannot confirm that {report.db_path} is an index created by this tool (its schema version "
-                "cannot be read, or it is not in WAL journal mode). Nothing is deleted automatically: once you "
-                "have confirmed the file can go, remove it by hand and run `agent-context rebuild`."
+                _remove_then_rebuild_advice(
+                    report, plan,
+                    head=(
+                        f"Cannot confirm that {report.db_path} is an index created by this tool (its schema version "
+                        "cannot be read, or it is not in WAL journal mode). Nothing is deleted automatically"
+                    ),
+                    open_tail=": once you have confirmed the file can go, remove it by hand and run `agent-context rebuild`.",
+                )
             )
     elif state == "failed":
         if reason in ("full_sync_failed", "incremental_failed"):
@@ -668,7 +721,7 @@ def _suggestions(report: DoctorReport, *, plan: _PlanFacts) -> list[str]:
             out.append(
                 f"A writer stopped without finishing (no heartbeat for over {HEARTBEAT_STALE_SECONDS}s). The next "
                 "writer recovers its leftover work and rewrites status.json; run `agent-context reconcile` to "
-                "recover now."
+                "recover now." + _backoff_note(report, RECONCILE_BACKOFF_ADVICE)
             )
         elif reason == "status_corrupt" and report.status.file == "unreadable":
             out.append(
@@ -679,15 +732,17 @@ def _suggestions(report: DoctorReport, *, plan: _PlanFacts) -> list[str]:
         elif reason == "status_corrupt":
             out.append(_corrupt_status_advice(outlook))
         elif reason == STATE_UNREADABLE:
-            out.append(
-                f"The state directory cannot be read ({report.pending_error}). Check the permissions and the "
-                f"filesystem of {report.state_dir}."
-            )
+            out.append(_state_unreadable_advice(report))
+            if report.db_state != "ok":
+                out.append(INDEX_AFTER_STATE_DIRECTORY.format(db_state=report.db_state))
     elif state == "requested":
         if reason == "never_reconciled":
-            out.append("No reconcile has completed yet: run `agent-context reconcile`.")
+            out.append(
+                "No reconcile has completed yet: run `agent-context reconcile`."
+                + _backoff_note(report, RECONCILE_BACKOFF_ADVICE)
+            )
         else:
-            out.append(_requested_advice(outlook))
+            out.append(_requested_advice(outlook) + _backoff_note(report, RECONCILE_BACKOFF_ADVICE))
     elif state == "running":
         out.append(
             f"A writer is running; no action is needed. If its heartbeat stops for more than "
@@ -697,7 +752,12 @@ def _suggestions(report: DoctorReport, *, plan: _PlanFacts) -> list[str]:
         out.append(COOLDOWN_ADVICE.format(state_dir=report.state_dir))
     discovery = report.discovery
     if discovery.new or discovery.vanished or discovery.ownership_changed:
-        out.append("Discovery found changes: `agent-context reconcile` applies them.")
+        blocked = _writers_blocked(report)
+        out.append(
+            CHANGES_BLOCKED if blocked is not None else
+            "Discovery found changes: `agent-context reconcile` applies them."
+            + _backoff_note(report, RECONCILE_BACKOFF_ADVICE)
+        )
     if discovery.git_errors:
         out.append(
             "Git rejected a repo (see the git errors above): fix the repository. Any source indexed from it fails to "

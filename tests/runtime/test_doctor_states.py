@@ -349,7 +349,7 @@ def test_a_state_dir_that_is_a_file_is_reported_without_raising(project, clock, 
 
     report = collect(config, clock=clock)
 
-    assert (report.state, report.reason, exit_code(report)) == ("failed", "status_corrupt", 1)
+    assert (report.state, report.reason, exit_code(report)) == ("failed", "state_unreadable", 1)
     assert report.status.file == "unreadable" and report.full_sync is None and report.incremental is None
     assert report.pending is None and "Not a directory" in report.pending_error
     assert report.wake.state == "none" and report.log_events == ()
