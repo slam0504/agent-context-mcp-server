@@ -90,6 +90,12 @@ LAST_REBUILD_REFUSED_ADVICE = (
     "The last rebuild was refused because discovery or ownership was incomplete, or a source failed to enumerate. "
     "Fix that problem, then run `agent-context rebuild`."
 )
+# Every writer, a rebuild included, reads status.json first and ends with state_io_failed when it cannot.
+STATUS_UNREADABLE_FIRST_ADVICE = (
+    "status.json cannot be read because of an I/O or permission error, or because it is not a regular file, so no "
+    "writer can run, including a rebuild. Fix status.json first: check the permissions and the filesystem of "
+    "{state_dir}, and that the path is a regular file. The advice for the index follows once status.json can be read."
+)
 REBUILD_BACKOFF_ADVICE = (
     "Full sync is still in backoff; use `agent-context rebuild --ignore-backoff` to retry before next_retry_after."
 )
@@ -589,6 +595,8 @@ def _in_backoff(track: TrackReport | None, now: datetime) -> bool:
 
 
 def _rebuild_advice(report: DoctorReport, usual: str, *, plan_unclean: bool) -> str:
+    if report.status.file == "unreadable":
+        return STATUS_UNREADABLE_FIRST_ADVICE.format(state_dir=report.state_dir)
     if plan_unclean:
         advice = PLAN_INCOMPLETE_ADVICE
     elif report.full_sync is not None and report.full_sync.reason == "incomplete_run":

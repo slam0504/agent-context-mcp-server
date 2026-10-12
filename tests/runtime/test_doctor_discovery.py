@@ -702,3 +702,43 @@ def test_no_status_to_read_means_no_backoff_sentence(project, clock):
     report = collect(project.load(), clock=clock)
 
     assert report.full_sync is None and report.suggestions[0] == NO_INDEX_ADVICE
+
+
+# --- no rebuild advice while status.json is unreadable (it fails with state_io_failed; controller ruling, Minor 2) ---
+
+STATUS_FIRST = (
+    "status.json cannot be read because of an I/O or permission error, or because it is not a regular file, so no "
+    "writer can run, including a rebuild. Fix status.json first: check the permissions and the filesystem of "
+    "{state_dir}, and that the path is a regular file. The advice for the index follows once status.json can be read."
+)
+
+
+@pytest.mark.parametrize("db", ["missing", "older"])
+def test_an_unreadable_status_comes_before_any_rebuild_advice_and_a_real_rebuild_does_fail(
+    project, clock, spawner, make_db, db,
+):
+    if db == "older":
+        make_db(project.db_path, schema_version=schema.SCHEMA_VERSION - 1)
+    project.layout.ensure_dirs()
+    project.layout.status.mkdir()
+    config = project.load()
+
+    advice = _advice(config, clock)
+
+    assert advice == STATUS_FIRST.format(state_dir=project.state_dir) and "agent-context rebuild" not in advice
+    refused = run_writer(config, RunRequest("manual_rebuild"), spawner=spawner, clock=clock)
+    assert (refused.outcome, refused.reason_code) == ("failed", "state_io_failed")
+    assert config.local.db_path.exists() == (db == "older")
+
+    project.layout.status.rmdir()
+    assert _advice(config, clock) == (NO_INDEX_ADVICE if db == "missing" else OLDER_ADVICE)
+
+
+def test_an_unreadable_status_also_outranks_a_plan_that_is_known_to_be_incomplete(project, gitutil, tmp_path, clock):
+    _repo(gitutil, tmp_path, "repo-a")
+    _reject(tmp_path, "repo-a")
+    config = _scan_config(project, tmp_path, _scan(tmp_path), discovered=())
+    project.layout.ensure_dirs()
+    project.layout.status.mkdir()
+
+    assert _advice(config, clock) == STATUS_FIRST.format(state_dir=project.state_dir)
