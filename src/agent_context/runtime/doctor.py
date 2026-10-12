@@ -37,6 +37,7 @@ from agent_context.runtime.status import (
     StatusFile,
     StatusUnreadableError,
     TrackState,
+    is_due,
     read_status,
 )
 from agent_context.runtime.wake import WakeToken, _is_live, read_token
@@ -75,6 +76,22 @@ COOLDOWN_ADVICE = (
     "No worker is handling the pending work right now: the wake cooldown is holding launchers back "
     "because the state directory could not record the last run. Check the permissions, the filesystem "
     "and the I/O health of {state_dir}, then retry after the cooldown expires."
+)
+
+# rebuild refuses a run that is not clean (discovery or ownership incomplete, or a planned source that fails to
+# enumerate), and a first build or an upgrade of an older index is a rebuild. The first text is for a plan doctor
+# can already see is unclean; the second for a past refusal it can no longer see the cause of.
+PLAN_INCOMPLETE_ADVICE = (
+    "The index cannot be built or upgraded while the current source plan is incomplete. Fix the repository, "
+    "scan-root, ownership, or configured-source problem; use `agent-context inventory` when the discovery section "
+    "does not identify it, then run `agent-context rebuild`."
+)
+LAST_REBUILD_REFUSED_ADVICE = (
+    "The last rebuild was refused because discovery or ownership was incomplete, or a source failed to enumerate. "
+    "Fix that problem, then run `agent-context rebuild`."
+)
+REBUILD_BACKOFF_ADVICE = (
+    "Full sync is still in backoff; use `agent-context rebuild --ignore-backoff` to retry before next_retry_after."
 )
 
 
@@ -214,7 +231,7 @@ def collect(config: AppConfig, *, clock: Clock) -> DoctorReport:
     index, index_error = _read_index(db_path, now) if db_state == "ok" else (None, None)
     pending, pending_error = _read_pending(layout)
     wake = _wake_report(layout, config.local.wake.stale_seconds, now)
-    discovery, planned_ids = _discover(config, index, now)
+    discovery, planned_ids, plan_unclean = _discover(config, index, now)
     roots = _source_roots(index, planned_ids, now)
 
     report = DoctorReport(
@@ -239,7 +256,7 @@ def collect(config: AppConfig, *, clock: Clock) -> DoctorReport:
         discovery=discovery,
         suggestions=(),
     )
-    return replace(report, suggestions=tuple(_suggestions(report)))
+    return replace(report, suggestions=tuple(_suggestions(report, plan_unclean=plan_unclean)))
 
 
 # --- status.json, pending work, wake token --------------------------------------------------------
@@ -461,16 +478,19 @@ def _entry(repo: RepoRecord) -> RepoEntry:
     return RepoEntry(repo.repo_identity, str(repo.common_dir), repo.scan_root_id, repo.main_checkout_relative, repo.status)
 
 
-def _discover(config: AppConfig, index: _Index | None, now: datetime) -> tuple[DiscoveryReport, dict[str, str]]:
+def _discover(config: AppConfig, index: _Index | None, now: datetime) -> tuple[DiscoveryReport, dict[str, str], bool]:
     """What reconcile would see right now, compared with the manifest the index recorded.
-    Returns the report and {source_root_id: kind} of the planned sources."""
+    Returns the report, {source_root_id: kind} of the planned sources, and whether a rebuild is currently
+    known to be unclean: the plan itself failed, or discovery or ownership is incomplete, or a source the
+    plan has already carries an enumeration error (an ambiguous repo that no source uses does not count).
+    The last flag only feeds the suggestions; it is not part of the report."""
     baseline: Baseline = "unavailable" if index is None else ("present" if index.has_baseline else "none")
     try:
         run: PlannedRun = plan_run(config)
     except (DuplicateSourceRootIdError, RepoIdentityCollisionError) as exc:
-        return _discovery_failure(baseline, identity_error=str(exc)), {}
+        return _discovery_failure(baseline, identity_error=str(exc)), {}, True
     except OSError as exc:
-        return _discovery_failure(baseline, error=str(exc)), {}
+        return _discovery_failure(baseline, error=str(exc)), {}, True
 
     # Git rejecting a repo gives it a synthetic git-error identity, so the repo it replaces looks gone
     # while nothing about it is known. plan_run already counts that as an incomplete discovery (spec 3.3),
@@ -512,7 +532,10 @@ def _discover(config: AppConfig, index: _Index | None, now: datetime) -> tuple[D
         scan_root_errors=tuple(sorted(run.scan_root_errors.items())), git_errors=tuple(git_errors),
         identity_error=None, error=None,
     )
-    return report, {plan.source_root_id: plan.kind for plan in run.sources}
+    plan_unclean = (
+        not run.discovery_complete or not run.ownership_complete or any(plan.planned_error is not None for plan in run.sources)
+    )
+    return report, {plan.source_root_id: plan.kind for plan in run.sources}, plan_unclean
 
 
 def _discovery_failure(baseline: Baseline, *, identity_error: str | None = None, error: str | None = None) -> DiscoveryReport:
@@ -558,13 +581,34 @@ def _corrupt_status_advice(outlook: _Outlook) -> str:
     return f"status.json cannot be parsed. A writer repairs it: {when}, and `agent-context reconcile` repairs it now. {lost}"
 
 
-def _suggestions(report: DoctorReport) -> list[str]:
+def _in_backoff(track: TrackReport | None, now: datetime) -> bool:
+    """The rule the coordinator applies to a full sync, including its treatment of a far-future deadline."""
+    if track is None:
+        return False
+    return not is_due(replace(TrackState.initial(), next_retry_after=track.next_retry_after), now)
+
+
+def _rebuild_advice(report: DoctorReport, usual: str, *, plan_unclean: bool) -> str:
+    if plan_unclean:
+        advice = PLAN_INCOMPLETE_ADVICE
+    elif report.full_sync is not None and report.full_sync.reason == "incomplete_run":
+        advice = LAST_REBUILD_REFUSED_ADVICE
+    else:
+        advice = usual
+    if _in_backoff(report.full_sync, report.generated_at):
+        advice = f"{advice} {REBUILD_BACKOFF_ADVICE}"
+    return advice
+
+
+def _suggestions(report: DoctorReport, *, plan_unclean: bool) -> list[str]:
     state, reason = report.state, report.reason
     outlook = _outlook(report)
     out: list[str] = []
     if state == "unavailable":
         if reason == "no_index":
-            out.append("There is no index yet: build it with `agent-context rebuild`.")
+            out.append(
+                _rebuild_advice(report, "There is no index yet: build it with `agent-context rebuild`.", plan_unclean=plan_unclean)
+            )
         elif reason == "schema_newer":
             out.append(
                 f"{report.db_path} was written by a newer agent-context and is never downgraded: use the newer "
@@ -572,7 +616,12 @@ def _suggestions(report: DoctorReport) -> list[str]:
                 "`agent-context rebuild`."
             )
         elif report.db_state == "older":
-            out.append("The index was written by an older schema: `agent-context rebuild` recreates it.")
+            out.append(
+                _rebuild_advice(
+                    report, "The index was written by an older schema: `agent-context rebuild` recreates it.",
+                    plan_unclean=plan_unclean,
+                )
+            )
         else:
             out.append(
                 f"Cannot confirm that {report.db_path} is an index created by this tool (its schema version "

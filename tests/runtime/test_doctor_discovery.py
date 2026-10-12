@@ -5,6 +5,7 @@ import shutil
 import sqlite3
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
@@ -14,8 +15,10 @@ from agent_context.ownership.identity import RepoIdentityCollisionError
 from agent_context.pipeline import DuplicateSourceRootIdError
 from agent_context.runtime import doctor
 from agent_context.runtime.doctor import collect, exit_code, render_json, render_text
+from agent_context.runtime.coordinator import RunRequest, run_writer
 from agent_context.runtime.statefiles import format_utc
-from agent_context.store import sync
+from agent_context.runtime.status import MAX_DELAY_SECONDS, StatusFile, TrackState, write_status
+from agent_context.store import schema, sync
 
 SUPERPOWERS = SourceKindPolicy(
     source_kind="superpowers_docs", authority_ceiling=Authority.ARTIFACT, default_authority=Authority.ARTIFACT,
@@ -512,3 +515,190 @@ def test_a_timestamp_in_the_future_is_shown_as_such_not_as_zero(world, clock):
     assert all(root.age_seconds == -30.0 for root in report.source_roots)
     assert "  approved-memory: 30s in the future (ok)" in render_text(report).splitlines()
     assert "in the future ago" not in render_text(report)
+
+
+# --- the rebuild advice follows what a real rebuild would do (codex msg 1293, I1) ------------------------------
+
+NO_INDEX_ADVICE = "There is no index yet: build it with `agent-context rebuild`."
+OLDER_ADVICE = "The index was written by an older schema: `agent-context rebuild` recreates it."
+PLAN_INCOMPLETE = (
+    "The index cannot be built or upgraded while the current source plan is incomplete. Fix the repository, "
+    "scan-root, ownership, or configured-source problem; use `agent-context inventory` when the discovery section "
+    "does not identify it, then run `agent-context rebuild`."
+)
+LAST_REBUILD_REFUSED = (
+    "The last rebuild was refused because discovery or ownership was incomplete, or a source failed to enumerate. "
+    "Fix that problem, then run `agent-context rebuild`."
+)
+IN_BACKOFF = "Full sync is still in backoff; use `agent-context rebuild --ignore-backoff` to retry before next_retry_after."
+
+
+def _ambiguous_scan(project, gitutil, tmp_path, *, referenced):
+    """A worktree under the scan root whose main checkout is outside it, so the repo is ambiguous."""
+    outside = tmp_path / "outside" / "main-repo"
+    gitutil.init_repo(outside)
+    gitutil.add_worktree(outside, tmp_path / "scan" / "wt", "wt-branch")
+    return _scan_config(project, tmp_path, _scan(tmp_path), discovered=("scan",) if referenced else ())
+
+
+def _advice(config, clock):
+    report = collect(config, clock=clock)
+    assert report.state == "unavailable"
+    return report.suggestions[0]
+
+
+def test_an_ambiguous_repo_no_source_uses_keeps_the_normal_advice_and_a_real_rebuild_succeeds(
+    project, gitutil, tmp_path, clock,
+):
+    config = _ambiguous_scan(project, gitutil, tmp_path, referenced=False)
+    project.write_doc("a.md")
+
+    report = collect(config, clock=clock)
+
+    assert len(report.discovery.ambiguous) == 1 and report.discovery.complete is True
+    assert report.suggestions[0] == NO_INDEX_ADVICE
+    assert sync.rebuild(config).outcome == "succeeded" and config.local.db_path.exists()
+
+
+def test_an_ambiguous_repo_a_source_uses_replaces_the_advice_and_a_real_rebuild_refuses(
+    project, gitutil, tmp_path, clock,
+):
+    config = _ambiguous_scan(project, gitutil, tmp_path, referenced=True)
+    project.write_doc("a.md")
+
+    report = collect(config, clock=clock)
+
+    assert len(report.discovery.ambiguous) == 1 and report.discovery.complete is True
+    assert report.suggestions[0] == PLAN_INCOMPLETE
+    refused = sync.rebuild(config)
+    assert (refused.outcome, refused.reason_code) == ("failed", "incomplete_run") and not config.local.db_path.exists()
+
+
+@pytest.mark.parametrize("discovered", [(), ("scan",)], ids=["unreferenced", "referenced"])
+def test_a_repo_git_rejects_replaces_the_advice_whether_or_not_a_source_uses_its_scan_root(
+    project, gitutil, tmp_path, clock, discovered,
+):
+    project.write_doc("a.md")
+    _repo(gitutil, tmp_path, "repo-a")
+    _reject(tmp_path, "repo-a")
+    config = _scan_config(project, tmp_path, _scan(tmp_path), discovered=discovered)
+
+    assert len(collect(config, clock=clock).discovery.git_errors) == 1
+    assert _advice(config, clock) == PLAN_INCOMPLETE
+    assert sync.rebuild(config).reason_code == "incomplete_run" and not config.local.db_path.exists()
+
+
+def test_a_scan_root_that_cannot_be_read_replaces_the_advice_and_a_real_rebuild_refuses(project, tmp_path, clock):
+    config = _scan_config(project, tmp_path, _scan(tmp_path), discovered=())
+    project.write_doc("a.md")
+
+    report = collect(config, clock=clock)
+
+    assert report.discovery.complete is False and len(report.discovery.scan_root_errors) == 1
+    assert report.suggestions[0] == PLAN_INCOMPLETE
+    assert sync.rebuild(config).reason_code == "incomplete_run" and not config.local.db_path.exists()
+
+
+def test_an_incomplete_ownership_replaces_the_advice_and_a_real_rebuild_refuses(
+    project, gitutil, tmp_path, clock, monkeypatch,
+):
+    # build_slug_index walks into a repo's working tree while repo discovery stops at .git, so a directory inside the
+    # repo that cannot be listed breaks ownership without breaking discovery.
+    repo = _repo(gitutil, tmp_path, "repo-a")
+    blocked = repo / "blocked"
+    blocked.mkdir()
+    real_iterdir = Path.iterdir
+
+    def flaky(self):
+        if self == blocked:
+            raise PermissionError("simulated permission error")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", flaky)
+    config = _scan_config(project, tmp_path, _scan(tmp_path), discovered=())
+    project.write_doc("a.md")
+
+    report = collect(config, clock=clock)
+
+    assert report.discovery.complete is True and report.discovery.git_errors == () and report.discovery.ambiguous == ()
+    assert report.suggestions[0] == PLAN_INCOMPLETE
+    assert sync.rebuild(config).reason_code == "incomplete_run" and not config.local.db_path.exists()
+
+
+@pytest.mark.parametrize(
+    "error", [RepoIdentityCollisionError("repo-local:abc", [Path("/x"), Path("/y")]), DuplicateSourceRootIdError(["a"]), PermissionError("denied")],
+    ids=["identity", "duplicate_source_root_id", "os_error"],
+)
+def test_a_discovery_that_cannot_even_plan_replaces_the_advice(project, clock, monkeypatch, error):
+    def broken(config):
+        raise error
+
+    monkeypatch.setattr(doctor, "plan_run", broken)
+
+    assert _advice(project.load(), clock) == PLAN_INCOMPLETE
+
+
+def test_an_older_index_gets_the_same_advice_for_the_same_reasons(project, gitutil, tmp_path, clock, make_db):
+    make_db(project.db_path, schema_version=schema.SCHEMA_VERSION - 1)
+    clean = _scan_config(project, tmp_path, _scan(tmp_path), discovered=())
+    (tmp_path / "scan").mkdir()
+    assert _advice(clean, clock) == OLDER_ADVICE
+
+    _repo(gitutil, tmp_path, "repo-a")
+    _reject(tmp_path, "repo-a")
+
+    assert _advice(clean, clock) == PLAN_INCOMPLETE
+    assert sync.rebuild(clean).reason_code == "incomplete_run"
+
+
+def test_the_advice_after_a_refused_rebuild_names_the_last_rebuild_until_the_plan_is_known_to_be_clean(
+    project, gitutil, tmp_path, clock, spawner,
+):
+    project.write_doc("a.md")
+    config = _scan_config(project, tmp_path, _scan(tmp_path), discovered=())
+    _repo(gitutil, tmp_path, "repo-a")
+    original = _reject(tmp_path, "repo-a")
+
+    refused = run_writer(config, RunRequest("manual_rebuild"), spawner=spawner, clock=clock)
+
+    assert (refused.outcome, refused.reason_code) == ("failed", "incomplete_run") and not config.local.db_path.exists()
+    assert _advice(config, clock) == f"{PLAN_INCOMPLETE} {IN_BACKOFF}"
+
+    (tmp_path / "scan" / "repo-a" / ".git" / "HEAD").write_text(original, encoding="utf-8")
+    report = collect(config, clock=clock)
+    assert report.full_sync.reason == "incomplete_run" and report.discovery.complete is True
+    assert report.suggestions[0] == f"{LAST_REBUILD_REFUSED} {IN_BACKOFF}"
+
+    clock.advance(31)
+    assert _advice(config, clock) == LAST_REBUILD_REFUSED
+
+
+def _track_due_in(clock, seconds, *, reason="transaction_failed"):
+    return TrackState("failed", 1, clock.now() + timedelta(seconds=seconds), reason, None, ())
+
+
+@pytest.mark.parametrize("db", ["missing", "older"])
+@pytest.mark.parametrize(
+    ("seconds", "waiting"),
+    [(30, True), (1, True), (MAX_DELAY_SECONDS, True), (0, False), (-30, False), (MAX_DELAY_SECONDS + 1, False)],
+    ids=["30s", "1s", "max_delay", "due_now", "overdue", "further_than_any_backoff"],
+)
+def test_the_ignore_backoff_sentence_appears_only_while_the_existing_due_rule_says_to_wait(
+    project, clock, make_db, db, seconds, waiting,
+):
+    if db == "older":
+        make_db(project.db_path, schema_version=schema.SCHEMA_VERSION - 1)
+    project.layout.ensure_dirs()
+    write_status(project.layout, replace(StatusFile.initial(), full_sync=_track_due_in(clock, seconds)))
+    expected = (NO_INDEX_ADVICE if db == "missing" else OLDER_ADVICE) + (f" {IN_BACKOFF}" if waiting else "")
+
+    assert _advice(project.load(), clock) == expected
+
+
+def test_no_status_to_read_means_no_backoff_sentence(project, clock):
+    project.layout.ensure_dirs()
+    project.layout.status.write_text("{broken", encoding="utf-8")
+
+    report = collect(project.load(), clock=clock)
+
+    assert report.full_sync is None and report.suggestions[0] == NO_INDEX_ADVICE
