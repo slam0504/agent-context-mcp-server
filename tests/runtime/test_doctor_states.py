@@ -388,6 +388,19 @@ def test_an_older_index_asks_for_a_rebuild(project, clock, make_db):
     assert suggestions == ["The index was written by an older schema: `agent-context rebuild` recreates it."]
 
 
+@pytest.mark.parametrize("damage", ["corrupt", "unreadable"])
+def test_a_damaged_status_is_only_failed_when_the_index_works_otherwise_the_state_stays_unavailable(project, clock, damage):
+    project.layout.ensure_dirs()
+    if damage == "corrupt":
+        project.layout.status.write_text("{broken", encoding="utf-8")
+    else:
+        project.layout.status.mkdir()
+
+    report = collect(project.load(), clock=clock)
+
+    assert (report.state, report.reason, report.status.file, exit_code(report)) == ("unavailable", "no_index", damage, 1)
+
+
 def test_a_newer_index_is_never_downgraded(project, clock, make_db):
     make_db(project.db_path, schema_version=schema.SCHEMA_VERSION + 1)
 
