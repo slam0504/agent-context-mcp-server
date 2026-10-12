@@ -445,7 +445,9 @@ def test_the_log_problem_changes_neither_the_observed_state_nor_the_exit_code(pr
 
     assert (after.state, after.reason, exit_code(after)) == ("requested", "dirty_markers", 0)
     assert before.worker_log_error is None and after.worker_log_error == PROBLEM
-    assert {**to_dict(after), "worker_log_error": None} == to_dict(before)
+    # Only the advice changes with it (it no longer promises a worker the report says cannot come).
+    assert {**to_dict(after), "worker_log_error": None, "suggestions": None} == {**to_dict(before), "suggestions": None}
+    assert before.suggestions != after.suggestions
 
 
 # --- the real launcher and the real spawner agree with the report ------------------------------------------
@@ -601,3 +603,101 @@ def test_the_wake_line_claims_a_replacement_only_when_the_launcher_can_replace_t
     assert (json.loads(render_json(report))["wake"]["state"], exit_code(report)) == ("unusable", 0)
     if kind == "directory":
         assert not any("replaces it" in entry for entry in text)
+
+
+# --- the advice never promises a worker the report says cannot come (codex msg 1293, I2) -------------------
+
+REQUESTED_ADVICE = {
+    "normal": "Pending work is waiting. The next hook wakes a worker for it; run `agent-context reconcile` to process it now.",
+    "cooldown": (
+        "Pending work is waiting. After the wake cooldown expires, the next hook can wake a worker for it; "
+        "run `agent-context reconcile` to process it now."
+    ),
+    "blocked": "Automatic detached workers cannot start because of the problem reported above; "
+    "run `agent-context reconcile` to process it now.",
+}
+CORRUPT_ADVICE = {
+    "normal": (
+        "status.json cannot be parsed. A writer repairs it: the next hook wakes a repair worker automatically, "
+        "and `agent-context reconcile` repairs it now. The backoff information it held cannot be recovered."
+    ),
+    "cooldown": (
+        "status.json cannot be parsed. A writer repairs it: after the wake cooldown expires, the next hook can wake "
+        "a repair worker, and `agent-context reconcile` repairs it now. The backoff information it held cannot be recovered."
+    ),
+    "blocked": (
+        "status.json cannot be parsed. Automatic detached workers cannot start because of the problem reported above; "
+        "run `agent-context reconcile` to repair it now. The backoff information it held cannot be recovered."
+    ),
+}
+
+
+def _no_worker_problem(project, clock, tmp_path, problem):
+    """A wake.token that is a directory cannot also be a cooldown token, so that problem has no combined case."""
+    if problem == "expired_cooldown":
+        _write_token(project, clock, age=75, cooldown=True)
+    if problem in ("cooldown", "cooldown_and_worker_log_error"):
+        _write_token(project, clock, age=10, cooldown=True)
+    if problem in ("worker_log_error", "cooldown_and_worker_log_error"):
+        _put_log(project, tmp_path, "directory")
+    if problem == "wake_token_error":
+        _put_token_path(project, tmp_path, "directory")
+
+
+CASES = [
+    ("none", "normal"), ("expired_cooldown", "normal"), ("cooldown", "cooldown"),
+    ("worker_log_error", "blocked"), ("wake_token_error", "blocked"),
+    ("cooldown_and_worker_log_error", "blocked"),
+]
+
+
+@pytest.mark.parametrize(("problem", "kind"), CASES)
+def test_the_requested_advice_follows_whether_a_worker_can_come(
+    project, clock, tmp_path, put_marker, make_db, problem, kind,
+):
+    make_db(project.db_path, last_clean_generation=1)
+    project.layout.ensure_dirs()
+    project.write_doc("a.md")
+    put_marker(project.layout, project.canonical("a.md"))
+    _no_worker_problem(project, clock, tmp_path, problem)
+
+    report = collect(project.load(), clock=clock)
+
+    assert (report.state, report.reason, exit_code(report)) == ("requested", "dirty_markers", 0)
+    assert report.suggestions[0] == REQUESTED_ADVICE[kind]
+    assert (COOLDOWN_ADVICE.format(state_dir=project.state_dir) in report.suggestions) == (problem.startswith("cooldown"))
+    if kind != "normal":
+        assert not any("wakes a worker" in advice for advice in report.suggestions)
+    assert json.loads(render_json(report))["suggestions"][0] == REQUESTED_ADVICE[kind]
+
+
+@pytest.mark.parametrize(("problem", "kind"), CASES)
+def test_the_status_corrupt_advice_follows_whether_a_worker_can_come(project, clock, tmp_path, make_db, problem, kind):
+    make_db(project.db_path, last_clean_generation=1)
+    project.layout.ensure_dirs()
+    project.layout.status.write_text("{broken", encoding="utf-8")
+    _no_worker_problem(project, clock, tmp_path, problem)
+
+    report = collect(project.load(), clock=clock)
+
+    assert (report.state, report.reason, report.status.file, exit_code(report)) == ("failed", "status_corrupt", "corrupt", 1)
+    assert report.suggestions[0] == CORRUPT_ADVICE[kind]
+    assert (COOLDOWN_ADVICE.format(state_dir=project.state_dir) in report.suggestions) == (problem.startswith("cooldown"))
+    if kind != "normal":
+        assert not any("wakes a repair worker" in advice or "wakes a worker" in advice for advice in report.suggestions)
+
+
+def test_an_automatic_start_error_outranks_a_live_cooldown(
+    project, clock, tmp_path, put_marker, make_db,
+):
+    make_db(project.db_path, last_clean_generation=1)
+    project.layout.ensure_dirs()
+    project.write_doc("a.md")
+    put_marker(project.layout, project.canonical("a.md"))
+    _write_token(project, clock, age=10, cooldown=True)
+    _put_log(project, tmp_path, "directory")
+
+    report = collect(project.load(), clock=clock)
+
+    assert report.wake.state == "cooldown" and report.worker_log_error == PROBLEM
+    assert report.suggestions[0] == REQUESTED_ADVICE["blocked"] and "cooldown expires" not in report.suggestions[0]

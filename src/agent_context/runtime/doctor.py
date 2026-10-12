@@ -521,8 +521,46 @@ def _discovery_failure(baseline: Baseline, *, identity_error: str | None = None,
 
 # --- suggestions ----------------------------------------------------------------------------------
 
+_Outlook = Literal["workers_start", "cooldown", "cannot_start"]
+
+
+def _outlook(report: DoctorReport) -> _Outlook:
+    """Whether a hook can wake a worker for pending work. An error that stops every automatic launch outranks a
+    live cooldown, which outranks the normal case; manual reconcile is unaffected by all of them."""
+    if report.worker_log_error is not None or report.wake_token_error is not None:
+        return "cannot_start"
+    return "cooldown" if report.wake.state == "cooldown" else "workers_start"
+
+
+def _requested_advice(outlook: _Outlook) -> str:
+    if outlook == "cannot_start":
+        return (
+            "Automatic detached workers cannot start because of the problem reported above; run "
+            "`agent-context reconcile` to process it now."
+        )
+    when = "After the wake cooldown expires, the next hook can wake a worker for it" if outlook == "cooldown" else (
+        "The next hook wakes a worker for it"
+    )
+    return f"Pending work is waiting. {when}; run `agent-context reconcile` to process it now."
+
+
+def _corrupt_status_advice(outlook: _Outlook) -> str:
+    lost = "The backoff information it held cannot be recovered."
+    if outlook == "cannot_start":
+        return (
+            "status.json cannot be parsed. Automatic detached workers cannot start because of the problem reported "
+            f"above; run `agent-context reconcile` to repair it now. {lost}"
+        )
+    when = (
+        "after the wake cooldown expires, the next hook can wake a repair worker"
+        if outlook == "cooldown" else "the next hook wakes a repair worker automatically"
+    )
+    return f"status.json cannot be parsed. A writer repairs it: {when}, and `agent-context reconcile` repairs it now. {lost}"
+
+
 def _suggestions(report: DoctorReport) -> list[str]:
     state, reason = report.state, report.reason
+    outlook = _outlook(report)
     out: list[str] = []
     if state == "unavailable":
         if reason == "no_index":
@@ -559,11 +597,7 @@ def _suggestions(report: DoctorReport) -> list[str]:
                 f"permissions and the filesystem of {report.state_dir}."
             )
         elif reason == "status_corrupt":
-            out.append(
-                "status.json cannot be parsed. A writer repairs it: the next hook wakes a repair worker "
-                "automatically, and `agent-context reconcile` repairs it now. The backoff information it held "
-                "cannot be recovered."
-            )
+            out.append(_corrupt_status_advice(outlook))
         elif reason == STATE_UNREADABLE:
             out.append(
                 f"The state directory cannot be read ({report.pending_error}). Check the permissions and the "
@@ -573,10 +607,7 @@ def _suggestions(report: DoctorReport) -> list[str]:
         if reason == "never_reconciled":
             out.append("No reconcile has completed yet: run `agent-context reconcile`.")
         else:
-            out.append(
-                "Pending work is waiting. The next hook wakes a worker for it; run `agent-context reconcile` "
-                "to process it now."
-            )
+            out.append(_requested_advice(outlook))
     elif state == "running":
         out.append(
             f"A writer is running; no action is needed. If its heartbeat stops for more than "
