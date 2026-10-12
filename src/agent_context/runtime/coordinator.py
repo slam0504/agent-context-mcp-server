@@ -456,7 +456,8 @@ def _load_status(layout: StateLayout) -> StatusFile | StatusCorruptError:
 
 
 def _branch_a(config: AppConfig, layout: StateLayout, db_state: DbState, clock: Clock, log: Log) -> _Locked:
-    """C20: manual index on an index that is not ok. Never a full sync, never a status write."""
+    """C20: manual index on an index that is not ok. It runs no full sync and writes no status of its own;
+    `_run_locked` may already have repaired a corrupt status.json before this is called (spec 6.7)."""
     reason = unavailable_reason(db_state)
     try:
         ensure_full_sync_request(layout, db_state, clock)
