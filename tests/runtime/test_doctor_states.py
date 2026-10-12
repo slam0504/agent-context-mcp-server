@@ -19,6 +19,15 @@ from agent_context.runtime.status import StatusFile, TrackState, write_status
 from agent_context.store import schema, sync
 
 ENUM_AGE = 90
+FAILED_TRACK_ADVICE = (
+    "Review the failed track and discovery details above, fix the problem, then run `agent-context reconcile "
+    "--ignore-backoff` to retry now; otherwise the retry waits for next_retry_after and the next hook."
+)
+UNREADABLE_STATUS_ADVICE = (
+    "status.json cannot be read because of an I/O or permission error, or because it is not a regular file, so no "
+    "writer will overwrite it. Check the permissions and the filesystem of {state_dir}, and that the path is a "
+    "regular file."
+)
 NO_TRACK = {
     "last_result": None, "consecutive_failures": 0, "next_retry_after": None, "reason": None, "message": None,
     "failed_sources": [],
@@ -211,7 +220,19 @@ def test_a_failed_full_sync_is_failed_with_its_backoff_and_sources(project, cloc
         project, clock, state="failed", reason="full_sync_failed", exit_code=1, status_generation=4,
         status=_status_json(), full_sync=_track_json(clock),
     )
-    assert code == 1 and any("reconcile --ignore-backoff" in text for text in suggestions)
+    assert code == 1 and suggestions == [FAILED_TRACK_ADVICE]
+
+
+def test_the_failed_track_advice_does_not_depend_on_a_reason_or_failed_sources_being_recorded(project, clock):
+    # A partial run caused only by an incomplete discovery has none of them (codex msg 1293, M1).
+    _build(project, clock)
+    bare = TrackState("partial", 1, clock.now() + timedelta(seconds=30), None, None, ())
+    write_status(project.layout, _idle(status_generation=4, full_sync=bare))
+
+    data, suggestions, code = _snapshot(project, clock)
+
+    assert (data["state"], data["reason"], code) == ("failed", "full_sync_failed", 1)
+    assert suggestions == [FAILED_TRACK_ADVICE]
 
 
 @pytest.mark.parametrize("result", ["failed", "partial"])
@@ -225,7 +246,7 @@ def test_a_failed_or_partial_incremental_track_is_incremental_failed(project, cl
         project, clock, state="failed", reason="incremental_failed", exit_code=1, status_generation=5,
         status=_status_json(), incremental=_track_json(clock, result=result, failures=1),
     )
-    assert code == 1 and any("reconcile --ignore-backoff" in text for text in suggestions)
+    assert code == 1 and suggestions == [FAILED_TRACK_ADVICE]
 
 
 def test_a_heartbeat_stamped_in_the_future_is_shown_as_such_without_ago(project, clock):
@@ -288,8 +309,21 @@ def test_a_status_that_cannot_be_read_is_not_repaired_and_the_advice_says_so(pro
     )
     assert code == 1
     assert len(suggestions) == 1
-    assert "cannot be read" in suggestions[0] and "no writer will overwrite it" in suggestions[0]
-    assert str(project.state_dir) in suggestions[0]
+    assert suggestions == [UNREADABLE_STATUS_ADVICE.format(state_dir=project.state_dir)]
+
+
+def test_a_status_path_that_is_not_a_regular_file_is_unreadable_and_the_advice_says_so(project, clock):
+    _build(project, clock)
+    project.layout.status.mkdir()
+
+    data, suggestions, code = _snapshot(project, clock)
+
+    assert data == _expected(
+        project, clock, state="failed", reason="status_corrupt", exit_code=1,
+        status={"file": "unreadable"}, full_sync=None, incremental=None,
+    )
+    assert code == 1 and suggestions == [UNREADABLE_STATUS_ADVICE.format(state_dir=project.state_dir)]
+    assert project.layout.status.is_dir()
 
 
 def test_a_state_directory_that_cannot_be_listed_is_reported_instead_of_raised(project, clock):

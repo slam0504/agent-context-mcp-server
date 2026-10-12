@@ -631,8 +631,9 @@ def _suggestions(report: DoctorReport, *, plan_unclean: bool) -> list[str]:
     elif state == "failed":
         if reason in ("full_sync_failed", "incremental_failed"):
             out.append(
-                "Check the reason and the failed sources above, then run `agent-context reconcile "
-                "--ignore-backoff` to retry now; otherwise the retry waits for next_retry_after and the next hook."
+                "Review the failed track and discovery details above, fix the problem, then run `agent-context "
+                "reconcile --ignore-backoff` to retry now; otherwise the retry waits for next_retry_after and the "
+                "next hook."
             )
         elif reason == "stale_worker":
             out.append(
@@ -642,8 +643,9 @@ def _suggestions(report: DoctorReport, *, plan_unclean: bool) -> list[str]:
             )
         elif reason == "status_corrupt" and report.status.file == "unreadable":
             out.append(
-                f"status.json cannot be read (I/O error or permission), so no writer will overwrite it. Check the "
-                f"permissions and the filesystem of {report.state_dir}."
+                "status.json cannot be read because of an I/O or permission error, or because it is not a regular "
+                f"file, so no writer will overwrite it. Check the permissions and the filesystem of {report.state_dir}, "
+                "and that the path is a regular file."
             )
         elif reason == "status_corrupt":
             out.append(_corrupt_status_advice(outlook))
