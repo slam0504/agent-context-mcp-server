@@ -14040,10 +14040,10 @@ Part C 的順序是 Task 11 → Task 12 → Task 10。Task 12（狀態檔特殊�
 | Task 12：特殊檔案防護 | 32 | `test_special_files` 32；改動 3 個既有測試檔的 status 讀取注入點（斷言不變） | 1664 |
 | Task 10 Step 0：共用修正（Git 拒絕的 repo 使 discovery 不完整） | 4 | `test_pipeline` 2、`test_sync_git_error` 2；改動 `pipeline.py`（Part B 的同步行為） | 1668 |
 | Task 10 Step 0b／0c：partial 的說明與 `_branch_a` docstring（final review 修正輪，msg 1293） | 11 | `test_sync_git_error` 10、`test_coordinator_discovery` 1；改動 `store/sync.py` 的 `message`，`coordinator.py` 只改 docstring | 1679 |
-| Task 10 階段 1：報告內容與唯讀 | 222 | `test_doctor_states` 35、`test_doctor_wake_and_log` 104、`test_doctor_discovery` 66、`test_doctor_readonly` 17 | 1901 |
-| Task 10 階段 2：CLI 與特殊檔案 | 22 | `test_doctor_cli` 12、`test_doctor_special_files` 10 | 1923 |
+| Task 10 階段 1：報告內容與唯讀 | 248 | `test_doctor_states` 35、`test_doctor_wake_and_log` 104、`test_doctor_discovery` 66、`test_doctor_readonly` 17、`test_doctor_preconditions` 26 | 1927 |
+| Task 10 階段 2：CLI 與特殊檔案 | 22 | `test_doctor_cli` 12、`test_doctor_special_files` 10 | 1949 |
 
-另以變異檢查確認關鍵斷言有效：對 `doctor.py` 的 43 處核心邏輯各植入一個錯誤，全部被測試抓到。涵蓋：exit code（失敗、`unavailable` 各一、identity invariant 不回 3、JSON 的 `exit_code` 寫死）；wake token（worker 與 cooldown 對調、存活的等號邊界、剩餘時間不用距離、過期後剩餘時間不為 0、`stat` 失敗與路徑不在目錄內的分類）；discovery（baseline 永遠成立或只看 manifest、無 baseline 仍報新增、scan root 讀不到仍判定消失、不報消失、歸屬改變忽略相對路徑或忽略 scan root 或把 `ambiguous` 算進去、`ambiguous` 受 baseline 限制）；log（尾端窗口不丟被截斷的第一行、不限筆數、取最舊的、新到舊、不截長行、整檔讀取、缺檔就拋、`repair` 或 `spawn` 分類遺失）；status（讀不到當成損壞、不存在當成有檔案、舊的 `status_corrupt` 建議、`stale_worker` 建議缺字）；pending 的 `OSError` 不攔截、設定有但 index 沒有的 root 被漏掉、時間差正負相反或未來時間被夾成 0；cooldown 建議漏掉或套到一般 token；唯讀（取得 writer lock、建立 `logs/`、建立 `state_dir`、對非 `ok` 的 DB 再開 reader）。第一輪有 3 個存活（只差 `scan_root_id` 的歸屬改變、未來時間戳、`wake.token` 的 `stat` 失敗），補了對應測試後全部被抓到。codex-reviewer 的審查之後另對新增的部分做 9 處：log 窗口一律丟第一行或從不丟、`read_regular_file` 以阻塞方式開檔或不檢查 `fstat`、`open_capped_log` 阻塞開檔或不檢查 `fstat`（含已有讀端的 FIFO）、DB 路徑是 FIFO 仍當成檔案、`read_token`／`read_status` 改回直接讀取，全部被抓到。裁決 A2 之後另對 `worker_log_error` 做 15 處：永遠 `null`、永遠有值、檔案不存在時有值、`stat` 失敗時有值、訊息少了「automatic」或分號變逗號、不解析符號連結、只認 FIFO、不認目錄、文字輸出少了那一行或加了字首、報告不帶這個欄位、欄位會改變 exit code、會改變 observed state、會讓 `log_events` 變成非空，全部被抓到。實作之後的程式碼審查（Opus，b1b1286..e632bee）與 codex-reviewer 裁決（msg 1253）的修正輪另做 20 處：`no_worker` 只呼叫 spawner 工廠或連 spawner 一起呼叫各一（原本的 fixture 對前者不會失敗）、事件上限先於分類套用、不列出 index 記得但設定不再列舉的 root、discovery 建議只看 `new` 或漏掉 `vanished` 或漏掉 `ownership_changed`、文字輸出少了 `failed_sources` 那一行、log 解碼 `errors="replace"` 改成 `"ignore"`、文字或 JSON 其中一種輸出少了 surrogate 替換、`wake_token_error` 改用 `os.stat` 或改成「不是一般檔案」或文字輸出少了那一行、型別檢查接受任何型別或漏掉 `last_enum_at` 或 `common_dir` 的檢查、heartbeat 或列舉時間仍加 `ago` 或 `_since` 一律加 `ago`，全部被抓到。codex-reviewer 的程式碼審查（msg 1264）之後對 discovery 的 Git 拒絕處理另做 9 處：`git_error` 重新進入 `new`、`vanished` 改用舊的 `discovery_complete`、`git_errors` 永遠為空、`complete` 忽略 `git_errors`、manifest 的 `git_error` 列算 vanished、只有 `git_errors` 也建議 reconcile、文字輸出少了 `git error:` 的列或少了 vanished 無法判定的那一句、少了 Git 拒絕的建議，全部被抓到；re-review 2 之後再加 2 處：scan root 的註記改回依 `complete` 判斷、`git_errors` 的篩選改成「不是 `ok`」，各被新增的斷言抓到。codex 重審（msg 1279）之後的共用修正另做 2 處：還原 `pipeline.py` 的修改、只檢查有 source 使用的 `git_error`，各被 `test_pipeline` 與 `test_sync_git_error` 抓到。final review 修正輪（msg 1293）另對新增的邏輯做 18 處：`doctor.py` 12 處（ambiguous 一律算不乾淨、漏掉 `planned_error`、漏掉 `ownership_complete`、退避改成直接比較時間戳、漏掉「上一輪 `incomplete_run`」分支、cooldown 排在無法啟動之前、只認 `worker_log_error` 或只認 `wake_token_error`、過期的 cooldown 也算 cooldown、退避句永遠出現、identity 錯誤或 `OSError` 不算不乾淨），`sync.py` 6 處（有失敗的 source 仍設訊息、有 unresolved 的來源 id 仍設訊息、少了 scan root 的數量或少了 Git 拒絕的數量、分隔符號改成逗號、乾淨的執行也設訊息），全部被抓到；`sync.py` 第一輪有 1 個存活（unresolved 的來源 id 存在時仍設訊息），補了 `test_an_unresolved_requested_source_is_the_stated_cause_so_the_message_stays_empty` 後被抓到。再審查的三項修正另對 `doctor.py` 做 8 處：`ambiguous_used` 永遠為真或永遠為假、任何有 repo 的 source 都算使用 ambiguous、讀不到的 status 檢查被忽略或改成檢查 `corrupt`、失敗 track 的無法啟動句被忽略、cooldown 也套用無法啟動句，全部被抓到；其中「任何有 repo 的 source 都算使用 ambiguous」第一輪存活，補了 `test_a_healthy_repo_a_source_uses_does_not_make_an_ambiguous_repo_in_another_scan_root_used` 後被抓到。
+另以變異檢查確認關鍵斷言有效：對 `doctor.py` 的 43 處核心邏輯各植入一個錯誤，全部被測試抓到。涵蓋：exit code（失敗、`unavailable` 各一、identity invariant 不回 3、JSON 的 `exit_code` 寫死）；wake token（worker 與 cooldown 對調、存活的等號邊界、剩餘時間不用距離、過期後剩餘時間不為 0、`stat` 失敗與路徑不在目錄內的分類）；discovery（baseline 永遠成立或只看 manifest、無 baseline 仍報新增、scan root 讀不到仍判定消失、不報消失、歸屬改變忽略相對路徑或忽略 scan root 或把 `ambiguous` 算進去、`ambiguous` 受 baseline 限制）；log（尾端窗口不丟被截斷的第一行、不限筆數、取最舊的、新到舊、不截長行、整檔讀取、缺檔就拋、`repair` 或 `spawn` 分類遺失）；status（讀不到當成損壞、不存在當成有檔案、舊的 `status_corrupt` 建議、`stale_worker` 建議缺字）；pending 的 `OSError` 不攔截、設定有但 index 沒有的 root 被漏掉、時間差正負相反或未來時間被夾成 0；cooldown 建議漏掉或套到一般 token；唯讀（取得 writer lock、建立 `logs/`、建立 `state_dir`、對非 `ok` 的 DB 再開 reader）。第一輪有 3 個存活（只差 `scan_root_id` 的歸屬改變、未來時間戳、`wake.token` 的 `stat` 失敗），補了對應測試後全部被抓到。codex-reviewer 的審查之後另對新增的部分做 9 處：log 窗口一律丟第一行或從不丟、`read_regular_file` 以阻塞方式開檔或不檢查 `fstat`、`open_capped_log` 阻塞開檔或不檢查 `fstat`（含已有讀端的 FIFO）、DB 路徑是 FIFO 仍當成檔案、`read_token`／`read_status` 改回直接讀取，全部被抓到。裁決 A2 之後另對 `worker_log_error` 做 15 處：永遠 `null`、永遠有值、檔案不存在時有值、`stat` 失敗時有值、訊息少了「automatic」或分號變逗號、不解析符號連結、只認 FIFO、不認目錄、文字輸出少了那一行或加了字首、報告不帶這個欄位、欄位會改變 exit code、會改變 observed state、會讓 `log_events` 變成非空，全部被抓到。實作之後的程式碼審查（Opus，b1b1286..e632bee）與 codex-reviewer 裁決（msg 1253）的修正輪另做 20 處：`no_worker` 只呼叫 spawner 工廠或連 spawner 一起呼叫各一（原本的 fixture 對前者不會失敗）、事件上限先於分類套用、不列出 index 記得但設定不再列舉的 root、discovery 建議只看 `new` 或漏掉 `vanished` 或漏掉 `ownership_changed`、文字輸出少了 `failed_sources` 那一行、log 解碼 `errors="replace"` 改成 `"ignore"`、文字或 JSON 其中一種輸出少了 surrogate 替換、`wake_token_error` 改用 `os.stat` 或改成「不是一般檔案」或文字輸出少了那一行、型別檢查接受任何型別或漏掉 `last_enum_at` 或 `common_dir` 的檢查、heartbeat 或列舉時間仍加 `ago` 或 `_since` 一律加 `ago`，全部被抓到。codex-reviewer 的程式碼審查（msg 1264）之後對 discovery 的 Git 拒絕處理另做 9 處：`git_error` 重新進入 `new`、`vanished` 改用舊的 `discovery_complete`、`git_errors` 永遠為空、`complete` 忽略 `git_errors`、manifest 的 `git_error` 列算 vanished、只有 `git_errors` 也建議 reconcile、文字輸出少了 `git error:` 的列或少了 vanished 無法判定的那一句、少了 Git 拒絕的建議，全部被抓到；re-review 2 之後再加 2 處：scan root 的註記改回依 `complete` 判斷、`git_errors` 的篩選改成「不是 `ok`」，各被新增的斷言抓到。codex 重審（msg 1279）之後的共用修正另做 2 處：還原 `pipeline.py` 的修改、只檢查有 source 使用的 `git_error`，各被 `test_pipeline` 與 `test_sync_git_error` 抓到。final review 修正輪（msg 1293）另對新增的邏輯做 18 處：`doctor.py` 12 處（ambiguous 一律算不乾淨、漏掉 `planned_error`、漏掉 `ownership_complete`、退避改成直接比較時間戳、漏掉「上一輪 `incomplete_run`」分支、cooldown 排在無法啟動之前、只認 `worker_log_error` 或只認 `wake_token_error`、過期的 cooldown 也算 cooldown、退避句永遠出現、identity 錯誤或 `OSError` 不算不乾淨），`sync.py` 6 處（有失敗的 source 仍設訊息、有 unresolved 的來源 id 仍設訊息、少了 scan root 的數量或少了 Git 拒絕的數量、分隔符號改成逗號、乾淨的執行也設訊息），全部被抓到；`sync.py` 第一輪有 1 個存活（unresolved 的來源 id 存在時仍設訊息），補了 `test_an_unresolved_requested_source_is_the_stated_cause_so_the_message_stays_empty` 後被抓到。再審查的三項修正另對 `doctor.py` 做 8 處：`ambiguous_used` 永遠為真或永遠為假、任何有 repo 的 source 都算使用 ambiguous、讀不到的 status 檢查被忽略或改成檢查 `corrupt`、失敗 track 的無法啟動句被忽略、cooldown 也套用無法啟動句，全部被抓到；其中「任何有 repo 的 source 都算使用 ambiguous」第一輪存活，補了 `test_a_healthy_repo_a_source_uses_does_not_make_an_ambiguous_repo_in_another_scan_root_used` 後被抓到。msg 1314 的前提鏈另對 `doctor.py` 做 17 處：拿掉狀態目錄、`status.json`、plan 不完整（rebuild 與人工移除各一）三個前提，plan 排在前兩者之前（兩處），拿掉 `state_unreadable` 的覆寫，拿掉「指向之後 DB 建議」那一句，discovery 變更那一句不經前提鏈，退避句在 rebuild 的三處與 reconcile 的四處各拿掉一次，其中 16 處被抓到；存活的 1 處是把「狀態目錄」與「`status.json`」兩個前提對調：這兩個前提在建議文字上無法區分（`unavailable` 的分支在狀態目錄無法列舉時不會走到，discovery 變更那一句兩者共用同一句 `CHANGES_BLOCKED`），是等價變異，兩者的先後由 `test_the_state_directory_outranks_an_unreadable_status_when_both_are_broken` 在狀態層級固定。
 
 **相對骨架補上的細節（不改變任何契約）**
 - Task 10 新增 `runtime/doctor.py`、修改 `cli.py`；Task 12 修改共用讀取點（`statefiles.read_regular_file`、`status.py`、`wake.py`、`worklog.py`、`observe.py`，見下方偏離第 9 點）。兩者都沒有 sidecar 檔、沒有新設定。`doctor.py` 在頂層 import `pipeline`（為了 discovery），所以不在 `test_runtime_import_layering.py` 的清單內；`cli.py` 只在 `_run_doctor_command` 內 import 它，`test_importing_the_cli_does_not_load_doctor_or_the_sync_core` 固定這一點。
@@ -14085,6 +14085,10 @@ Part C 的順序是 Task 11 → Task 12 → Task 10。Task 12（狀態檔特殊�
 22. **再審查 Minor 2：`status.json` 讀不到時不建議 rebuild**（controller 裁決）。沿用 I1 的原則：不建議報告已經顯示會失敗的指令。真實的 `manual_rebuild` 在這個狀態回 `failed`／`state_io_failed`；`no_index`／`older` 改建議先處理 `status.json`。`schema_newer` 與外來 DB 的建議（「人工移除後再 rebuild」）這一輪沒有改。
 23. **再審查 Minor 3：ambiguous 的建議在沒有 source 使用該 repo 時也要成立**（controller 裁決）。有使用時說 reconcile 會持續把使用它的 source 列為失敗，沒有使用時說明目前不會失敗。再審查的 Minor 4（兩個階段都 partial 時，CLI 的單一 `message` 取 full 階段的）是資訊性的，不改。
 
+24. **codex msg 1314 I1、I2：建議前提鏈與 `state_unreadable` 的覆寫**（裁決有約束力）。第三輪出現「建議了報告已經顯示會失敗的指令」，所以修的是這一類：所有會寫入的建議共用同一個有順序的前提檢查（見設計要點「建議前提鏈」），`schema_newer`／`unrecognized` 不再直接建議「人工移除後 rebuild」，它們以前被列為殘餘風險，codex 否決了那個處理，那一條已從殘餘風險移除。`stale_worker`、`requested`、`never_reconciled` 與 discovery 變更那一句，在探測核心之後也發現會被退避延後，一併納入。
+25. **擴大 `state_unreadable` 的適用範圍**（msg 1314 I2 要求 DB 不可用時覆寫；實作取 spec 6.1 的字面）：只要 pending census 失敗，不論 `observe` 回報什麼（`unavailable`、`status_corrupt`、`running`、`stale_worker`、track 失敗），一律是 `failed`／`state_unreadable`。理由：spec 6.1 沒有限定 DB 狀態，而且 `status_corrupt`（可解析）或 `stale_worker` 的建議也是 `reconcile`，同樣會以 `state_io_failed` 失敗。對既有測試的影響只有一個：`state_dir` 本身是檔案時，原本斷言 `status_corrupt`，現在是 `state_unreadable`（`status.file` 仍是 `unreadable`）。待 codex 確認這個範圍。
+26. **等價變異**：把前提鏈裡「狀態目錄」與「`status.json`」對調，在文字上無法區分（見變異檢查段落）；沒有為它造一個人工的測試。
+
 **未驗證項目與剩餘風險（明列）**
 - **DB 路徑的 `stat` 與 sqlite 開檔之間的替換窗口**：`classify_db` 確認是 regular file 之後，`schema.open_reader` 才以路徑開檔；兩步之間被換成 FIFO 仍會卡住（codex-reviewer 以替換探針重現）。這一輪不加有時間上限的 sqlite 開檔，Task 12 的保證與所有相關文字都限定為「路徑類型穩定時」。
 - `doctor` 在真實來源上的耗時沒有量測（discovery 與 reconcile 的 planning 同量級；一次真實 reconcile 的 planning 曾量到數十秒）；測試只用 `tmp_path` 內的小型 git repo。
@@ -14097,7 +14101,7 @@ Part C 的順序是 Task 11 → Task 12 → Task 10。Task 12（狀態檔特殊�
 - `RepoEntry` 的 `previous_*` 欄位在 `new`／`vanished`／`ambiguous` 的 JSON 裡是 `null`；只有 `ownership_changed` 會填。腳本不應依賴它們的存在與否區分類別。
 - **首次建置與舊版 DB 升級的可用性代價**（msg 1293，M2）：任何 git_error（不論有沒有 source 使用它所在的 scan root）都讓尚無 DB 時的首次建置拒絕發布、讓 `older` 的 DB 拒絕升級；修好 Git 並完成一次沒有錯誤的 discovery 之前，DB 維持 `missing`／`older`，observed state 維持 `unavailable`，worker 在退避下重試。沒有 source 使用的 git_error 以前不影響這兩者，Step 0 之後會。`doctor` 的 rebuild 建議在 plan 已知不完整時會點出這件事（I1）。
 - **scoped 執行也受全域 discovery 完整性影響**（msg 1293，M1）：`reconcile --source X` 的 X 本身健康，其他 scan root 有 git_error 時仍是 `partial`，經 coordinator 對 `full_sync` 記一次失敗並受退避限制；訊息說明原因（Step 0b），`failed_sources` 維持空。
-- `doctor` 的 rebuild 建議不預先重跑 enumeration：只在 source 列舉之後才知道的失敗（例如必要的 static root 不存在）無法在第一次就被「目前已知」的條件預告，要等 `full_sync.reason == "incomplete_run"` 之後才改用「last rebuild」那句；也沒有針對 `schema_newer` 與外來 DB 的建議做同樣處理（裁決只涵蓋 `no_index` 與 `older`；`status.json` 讀不到時它們的「人工移除後再 rebuild」同樣會以 `state_io_failed` 失敗，這一輪也沒有改）。
+- `doctor` 的 rebuild 建議不預先重跑 enumeration：只在 source 列舉之後才知道的失敗（例如必要的 static root 不存在）無法在第一次就被「目前已知」的條件預告，要等 `full_sync.reason == "incomplete_run"` 之後才改用「last rebuild」那句。
 - **Plan 4 接上 hook 之前的前提與 acceptance criterion**（msg 1293，範圍外的事項）：ambiguous 的首次建置維持 fail-closed（見偏離第 20 點）。因此 Plan 4 啟用 hook 之前，掃描設定必須能看到唯一的 main checkout，或明確排除該 worktree／source；在那之前 `doctor` 必須先給出 I1 的可執行建議（`PLAN_INCOMPLETE_ADVICE`），而不是讓使用者照著「用 `rebuild` 建立」的建議一再失敗並累積退避。**Part C 完成不代表 Plan 4 可以啟用。**
 
 ### Task 11：損壞 status 修復與 state I/O cooldown
@@ -16275,21 +16279,21 @@ git commit -m "Stop state-file readers from blocking on special files" -m "A FIF
 - Modify: `src/agent_context/cli.py`（`doctor [--json]`）
 - Modify（共用修正，Step 0）: `src/agent_context/pipeline.py`、`tests/test_pipeline.py`；Create: `tests/store/test_sync_git_error.py`
 - Modify（Step 0b、0c，final review 修正輪，codex msg 1293）：`src/agent_context/store/sync.py`（partial 的訊息）、`src/agent_context/runtime/coordinator.py`（`_branch_a` 的 docstring）、`tests/store/test_sync_git_error.py`、`tests/runtime/test_coordinator_discovery.py`
-- Create: `tests/runtime/test_doctor_states.py`、`tests/runtime/test_doctor_wake_and_log.py`、`tests/runtime/test_doctor_discovery.py`、`tests/runtime/test_doctor_readonly.py`、`tests/runtime/test_doctor_cli.py`、`tests/runtime/test_doctor_special_files.py`
+- Create: `tests/runtime/test_doctor_states.py`、`tests/runtime/test_doctor_wake_and_log.py`、`tests/runtime/test_doctor_discovery.py`、`tests/runtime/test_doctor_readonly.py`、`tests/runtime/test_doctor_preconditions.py`、`tests/runtime/test_doctor_cli.py`、`tests/runtime/test_doctor_special_files.py`
 - Modify: `docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.md`（6.1、6.10 與修訂紀錄）
 
 **Interfaces:**
 - Produces（`agent_context.runtime.doctor`）：
   - `DoctorReport`（`@dataclass(frozen=True)`，欄位都是凍結的資料型別或 tuple）：`generated_at`、`state`、`reason`、`status_generation`、`state_dir`、`db_path`、`db_state`（`missing`／`ok`／`older`／`newer`／`unrecognized`）、`index_error`（index 打不開，或 `source_roots`／`repos` 的欄位值不是 schema 規定的文字，例如被手動改成 BLOB；此時報告照常完整輸出，discovery 的 baseline 是 `unavailable`）、`status`（`file` 為 `ok`／`absent`／`corrupt`／`unreadable`，另有 `state`／`operation`／`run_id`／`heartbeat_age_seconds`）、`full_sync`／`incremental`（`last_result`／`consecutive_failures`／`next_retry_after`／`reason`／`message`／`failed_sources`；`status.json` 讀不到時為 `None`）、`pending`（`full_sync_work`／`incremental_work`／`corrupt`／`processing`／`requests`／`oldest_created_at`；目錄無法列舉時為 `None`，原因在 `pending_error`）、`wake`（`state` 為 `none`／`worker`／`cooldown`／`worker_expired`／`cooldown_expired`／`unusable`，另有 `created_at`／`owner_pid`／`age_seconds`／`stale_seconds`／`remaining_seconds`）、`wake_token_error`（`str | None`：`wake.token` 本身是目錄（以 `os.lstat` 判斷，不解析符號連結）時是 `WAKE_TOKEN_IS_DIRECTORY` 那一句，其餘為 `null`）、`log_events`（`category` 為 `spawn`／`cooldown`／`repair`，加上 `line`）、`worker_log_error`（`str | None`：`logs/worker.log` 存在但不是一般檔案時是 `WORKER_LOG_NOT_REGULAR` 那一句，其餘為 `null`）、`source_roots`（`source_root_id`／`kind`／`last_enum_status`／`last_enum_at`／`age_seconds`）、`discovery`（`baseline` 為 `present`／`none`／`unavailable`，`complete`、`observed_repos`、`new`／`vanished`／`ownership_changed`／`ambiguous`、`scan_root_errors`、`git_errors`（被 Git 拒絕的 repo，形狀同 `new` 的 entry，依 `repo_identity` 排序；非空時 `complete` 為 `false`）、`identity_error`、`error`）、`suggestions`（句子，指令放在反引號內）。
   - `collect(config, *, clock) -> DoctorReport`；`exit_code(report) -> int`（C14）；`to_dict(report)`（欄位原樣加上 `exit_code`）；`render_json(report) -> str`（排序鍵、縮排、UTF-8、時間戳為 UTC ISO）；`render_text(report) -> str`；兩者都在輸出邊界把 lone surrogate code point 換成 U+FFFD，其他 Unicode 原樣保留。
-  - 常數 `LOG_TAIL_BYTES`（256 KiB）、`LOG_EVENT_LIMIT`（10）、`COOLDOWN_ADVICE`（cooldown 的固定建議文字）、`STATE_UNREADABLE`、`WORKER_LOG_NOT_REGULAR`（`"worker.log is not a regular file; automatic detached workers cannot start"`）、`WAKE_TOKEN_IS_DIRECTORY`（`"wake.token is a directory; launchers cannot install a token, so automatic detached workers cannot start"`）、`PLAN_INCOMPLETE_ADVICE`／`LAST_REBUILD_REFUSED_ADVICE`／`REBUILD_BACKOFF_ADVICE`／`STATUS_UNREADABLE_FIRST_ADVICE`（`unavailable` 的 rebuild 建議，見下方「建議文字依狀態而定」）。
+  - 常數 `LOG_TAIL_BYTES`（256 KiB）、`LOG_EVENT_LIMIT`（10）、`COOLDOWN_ADVICE`（cooldown 的固定建議文字）、`STATE_UNREADABLE`、`WORKER_LOG_NOT_REGULAR`（`"worker.log is not a regular file; automatic detached workers cannot start"`）、`WAKE_TOKEN_IS_DIRECTORY`（`"wake.token is a directory; launchers cannot install a token, so automatic detached workers cannot start"`）、`PLAN_INCOMPLETE_ADVICE`／`LAST_REBUILD_REFUSED_ADVICE`／`REBUILD_BACKOFF_ADVICE`／`STATUS_UNREADABLE_FIRST_ADVICE`（`unavailable` 的 rebuild 建議，見下方「建議文字依狀態而定」）、`RECONCILE_BACKOFF_ADVICE`／`INDEX_AFTER_STATE_DIRECTORY`／`CHANGES_BLOCKED`（前提鏈，見下方「final review 修正輪的建議文字」）。
   - CLI：`agent-context doctor [--config-dir D] [--local-config P] [--json]`。
 - Consumes：`observe`／`classify_db`（observed state 與 DB 狀態，原樣採用，不重新判定）、`read_status`、`pending_summary`、`read_token`／`_is_live`（與 launcher 同一個 token 存活規則）、`worklog.LOG_NAME`、`pipeline.plan_run`（與 reconcile 同一份 discovery；`discovery_complete` 在任何 repo 被 Git 拒絕時為 `False`，是 Step 0 的共用修正）、`schema.open_reader`／`read_meta`。
 - 輸出的 observed state 欄位在 JSON 是 `state`／`reason`（spec 6.1：腳本讀 `state` 欄位），文字輸出的第一行是 `state: <state> (<reason>)`，第二行是 `exit code: N`。
 
 **設計要點：**
 - **一次 `collect` 的讀取順序與一致性**：先 `observe`（observed state 的唯一來源），再各自讀 `status.json`、DB 狀態、pending、token、log、index 內容，最後做 discovery。各項是獨立的唯讀快照，不保證彼此之間的一致性（writer 可能在中間完成一次執行）；這是 reader 的既有性質（spec 6.7），`doctor` 不為它加鎖。
-- **observed state 完全沿用 `observe`**；唯一的例外是 `observe` 因為 pending census 的 `OSError`（例如 `dirty/` 不是目錄、沒有讀取權限）而拋出時，`doctor` 報告 `failed`／`state_unreadable`（exit 1），並在 `pending_error` 與建議中寫出原因。這一列不在 spec 6.7 的判定表裡，只出現在 `doctor`（見「偏離」第 1 點）。
+- **observed state 完全沿用 `observe`**；唯一的例外是 pending census 的 `OSError`（例如 `dirty/` 不是目錄、沒有讀取權限）：不論 `observe` 拋出，或它先回報了 `unavailable`、`status_corrupt` 等較前面的列（census 在 `observe` 的判定表裡排在後面，所以那些列不會碰到它），`doctor` 一律報告 `failed`／`state_unreadable`（exit 1，與 `unavailable` 同為 1），`pending` 為 `null`，在 `pending_error` 與建議中寫出原因，`db_state` 仍標出 DB 的狀態（codex msg 1314，I2；之前這個錯誤只在 `observe` 走到 census 時才浮現，DB 不可用或 status 損壞時被遮蔽，建議卻仍說「rebuild」，而真實的 rebuild 以 `state_io_failed` 失敗）。這一列不在 spec 6.7 的判定表裡，只出現在 `doctor`（見「偏離」第 1 點）。
 - **`status.json` 三種異常分開顯示**：`absent`（從未寫過，兩條 track 以初始狀態顯示）、`corrupt`（讀得到但無法解析）、`unreadable`（讀不到：EIO、EACCES）。後兩種在 `observe` 都是 `failed`／`status_corrupt`（`StatusUnreadableError` 是 `StatusCorruptError` 的子類別），但建議不同：損壞時說明 repair worker 會自動啟動、`agent-context reconcile` 可以立刻修復、舊的退避資訊無法保留；讀不到時說明 writer 不會覆寫它（Task 11：只有讀得到但無法解析的檔案會被重建），要檢查權限與檔案系統。兩種情況的 `full_sync`／`incremental` 都是 `None`（內容未知，不編造）。
 - **wake token 六種狀態**：`none`；`worker`／`cooldown`（未過期，存活判定是 `wake._is_live`，與 `try_launch` 同一個函式：`abs(now - created_at) <= stale_seconds`，等號仍有效，未來時間戳以距離計算）；`worker_expired`／`cooldown_expired`（下一次觸發會取代並啟動 worker）；`unusable`（檔案存在但讀不出：損壞、欄位不全、沒有 UTC offset、`cooldown` 不是布林、路徑不是一般檔案或 `stat` 失敗；除了路徑本身是目錄這一種（見下方 `wake_token_error`），launcher 會視為失效並取代）。`state_dir` 本身是檔案時，token 路徑不可能存在，視為 `none`（與 `observe` 對 DB 路徑的處理一致）。`remaining_seconds` 是 `stale_seconds` 減去年齡的距離，期滿或過期為 0。文字輸出把兩種身分寫成不同的句子：`a worker is responsible for the pending work` 與 `NO worker is handling the work`。cooldown 未過期時，建議固定加上 `COOLDOWN_ADVICE`（目前沒有 worker 在處理、請檢查 `state_dir` 的權限、檔案系統與 I/O、cooldown 期滿後再重試）；過期的 cooldown 與一般 token 都不加。
 - **worker log 只做有上限的尾端讀取**：以 `O_NONBLOCK` 開啟 `logs/worker.log`（唯讀、不建立）、對同一個 descriptor `fstat` 確認是 regular file，僅讀取最後 `LOG_TAIL_BYTES` 個位元組；只有窗口從行中間開始時才丟掉第一行（窗口前一個位元組不是換行才算；剛好從行首開始的第一行是完整的事件，要保留）；以 `errors="replace"` 解碼；每行截到 300 字元；只保留最近 `LOG_EVENT_LIMIT` 筆分類為 `repair`（`status.json is corrupt`、`status.json was rebuilt`、`repaired status`）、`cooldown`（含 `cooldown`）、`spawn`（`worker start took`、`spawning the worker`）的行，依時間先後排列。檔案不存在、是目錄、FIFO 或裝置、讀取失敗都是「沒有紀錄」，不拋例外、不建立 `logs/`；輪替出去的 `worker.log.1` 不讀。分類字串與寫 log 的程式碼分開維護，所以測試用真正的 `worker_main`／`run_writer` 產生三類各一筆（`test_a_slow_worker_start_...`、`test_a_repair_is_reported_...`、`test_a_cooldown_is_reported_...`），log 措辭改了會在這裡失敗。
@@ -16310,6 +16314,7 @@ git commit -m "Stop state-file readers from blocking on special files" -m "A FIF
   - `failed`：`full_sync_failed`／`incremental_failed` → 檢視原因後 `agent-context reconcile --ignore-backoff`；`stale_worker` → 下一個 writer 會復原，要立刻復原就執行 `agent-context reconcile`；`status_corrupt` → 見上（**取代**骨架的「下一次 writer 會重建」，Task 11 之後 repair worker 會自動啟動）；`state_unreadable` → 檢查 `state_dir` 的權限與檔案系統。
   - `requested` → `agent-context reconcile` 立即處理，或等下一個 hook；`never_reconciled` → `agent-context reconcile`。`running` → 不需要處理。`clean` → 沒有建議。
   - 另外：cooldown 未過期 → `COOLDOWN_ADVICE`；discovery 有新增／消失／歸屬改變 → `agent-context reconcile` 會套用；有 `ambiguous` → 說明沒有唯一的主要 checkout，在解決之前會持續出現在失敗的 source 中；有 `git_errors` → 固定的一句 `Git rejected a repo (see the git errors above): fix the repository. Any source indexed from it fails to enumerate, and nothing indexed for it is removed until Git accepts it again.`：只陳述一定成立的事，不談 reconcile 的整體結果，也不談 manifest（有 source 使用該 scan root 時，被拒絕的 repo 的 source 會帶著 planned error 而 enumerate 失敗、執行不乾淨、已索引的文件不刪；沒有 source 使用時，Step 0 之後 `discovery_complete` 為 `False`，reconcile 同樣是 `partial`，不刪除不在本次計畫中的舊 source 與其文件，也不取代 manifest（其他成功列舉的 source 照常更新）；但「記為失敗的 source」在沒有 source 使用時不成立，所以句子不提它）。只有 `git_errors` 時不會出現「reconcile 會套用」那一句。
+- **建議前提鏈**（codex msg 1314，I1、I2；這是第三輪出現「建議了報告已經顯示會失敗的指令」，所以修的是這一類，不只是兩個實例）：任何會寫入的指令（`rebuild`、`reconcile`，或人工移除 DB 後 `rebuild`）的建議，都經過同一個有順序的檢查，第一個不成立的前提決定建議：(1) 狀態目錄無法列舉（census 的 `OSError`；同時是 observed state `failed`／`state_unreadable`）；(2) `status.json` 讀不到（`STATUS_UNREADABLE_FIRST_ADVICE`）；(3) source plan 已知不完整（`PLAN_INCOMPLETE_ADVICE`，只對以 rebuild／首次建置收尾的建議；DB 為 `ok` 的 `reconcile` 不受阻擋，結果是 `partial`）；(4) `full_sync` 依 `is_due` 仍在退避：只附加 `--ignore-backoff` 的句子（`REBUILD_BACKOFF_ADVICE` 或 `RECONCILE_BACKOFF_ADVICE`），不取代建議，也不在 (1)(2) 失敗時附加。套用範圍：`no_index`、`older`、`schema_newer`、`unrecognized`（較新或無法辨識的 DB 先給不動檔案的做法，只有前提都成立才說「人工移除後 rebuild」，否則是「同一句開頭加上第一個不成立的前提的建議」）、`stale_worker`、`requested`（含 `never_reconciled`）、discovery 變更那一句（前提 (1)(2) 不成立時改成不含指令的 `CHANGES_BLOCKED`）。`full_sync_failed`／`incremental_failed`、`status_corrupt`（可解析）在 (1)(2) 下不會出現（狀態已經是 `state_unreadable`／`status_corrupt` 的讀不到分支），前者本來就帶 `--ignore-backoff`。核心的行為用真實 `run_writer` 探測過：(1)(2) 下所有指令、所有 DB 狀態都回 `failed`／`state_io_failed`（`--ignore-backoff` 也一樣）；退避下 `manual_rebuild` 與 `manual_reconcile` 在 `missing`／`older`／`ok` 回 `deferred`／`backoff`，加旗標才 `succeeded`；`stale_worker`、`requested`、`never_reconciled` 加退避時 `manual_reconcile` 同樣被延後（`stale_worker` 的復原也不會發生）。
 - **唯讀**（C19）：`doctor.py` 不 import `WriterLock`、`coordinator`、`log_event`，不呼叫 `ensure_dirs`；token 以 `os.stat`＋`read_token` 無鎖讀取（不進 guard lock）；DB 只經 `classify_db`／`schema.open_reader`（`ok` 之外的狀態不再開第二次）。測試把 `fcntl.flock` 換成一個一呼叫就失敗的函式，並在另一個程序真的持有 `writer.lock` 與 `wake.lock` 時執行 `collect`。
 - **文字輸出的語言**：報告、建議與 `COOLDOWN_ADVICE` 用英文，沿用 CLI 其他使用者可見訊息與 log 的語言（`_fatal_message`、log 行）；骨架對 cooldown 建議的要求是語意（沒有 worker 在處理、檢查權限／檔案系統／I/O、期滿後重試），測試固定的是這些語意詞。若要改成中文，只改 `doctor.py` 的字串與測試中的 `needle`。
 - **CLI**：`doctor` 的 `--config-dir`／`--local-config` 與其他子指令相同，`--json` 輸出縮排的 JSON，否則輸出文字；沒有 `--wait`。`_run_doctor_command` 在函式內才 import `doctor`（它會載入 `pipeline`，不能讓 `import agent_context.cli` 付這個代價；`test_importing_the_cli_does_not_load_doctor_or_the_sync_core` 固定），沿用既有的 `ConfigError`→2 處理。
@@ -16341,6 +16346,7 @@ git commit -m "Stop state-file readers from blocking on special files" -m "A FIF
   - M1：失敗 track 建議逐字比對（`full_sync_failed`、`incremental_failed` 的 `failed`／`partial`），另有一個 track 沒有 reason、message、`failed_sources` 的案例；Step 0b 的訊息見該步 → `test_doctor_states.py`。
   - M3／M4：讀不到的 `status.json`（monkeypatch 讀取失敗、路徑是目錄）建議逐字比對；DB 不存在時損壞或讀不到的 status 維持 `unavailable`，`status.file` 仍標出（spec 6.1；這個測試在修正前後都通過，用來固定新的 spec 文字）→ `test_doctor_states.py`（+4 個）。
   - 再審查的三項修正：失敗 track 建議在無問題、過期的 cooldown、未過期的 cooldown 維持原句，`worker_log_error`、`wake_token_error`、cooldown 加 `worker_log_error` 改用新句，`full_sync` 與 `incremental` 各一 → `test_doctor_wake_and_log.py` 後半（12 個）；`status.json` 是目錄時 `no_index` 與 `older` 的建議是 `STATUS_UNREADABLE_FIRST_ADVICE`，真實的 `manual_rebuild` 回 `failed`／`state_io_failed`、DB 沒有建立（older 則維持原樣），修好之後回到原句，且它也優先於 plan 已知不完整的建議 → `test_doctor_discovery.py` 後半；ambiguous 的建議與真實 reconcile 一致（有 source 使用：`partial` 且有 failed source；沒有：`succeeded`、`failed_sources` 為空），另有一個案例是「有 source 使用的健康 repo」不會讓另一個 scan root 裡沒人使用的 ambiguous repo 變成使用中 → `test_doctor_discovery.py` 後半（共 6 個）。
+  - 建議前提鏈與 `state_unreadable`（codex msg 1314；`test_doctor_preconditions.py`，26 個，真實核心）：`schema_newer`／`unrecognized` 各自 × {全部成立（建議人工移除，移除後真實 `manual_rebuild` 成功）、`status.json` 讀不到（只有開頭加前提，真實 `manual_rebuild` 回 `state_io_failed`，移除 DB 後仍然）、plan 不完整（移除 DB 後真實 rebuild 回 `incomplete_run`、DB 不存在）、退避（附加 `--ignore-backoff`，移除後真實 rebuild 被延後，帶旗標成功）、前提組合的順序（plan 加退避、三者並存）}；`missing`／`older`／`newer`／`unrecognized`／`ok` × census 失敗：`failed`／`state_unreadable`、`pending` 為 null、`pending_error` 保留、exit 1、JSON 欄位、第一個建議修復狀態目錄、DB 不 ok 時第二句指向之後的 DB 建議、沒有任何建議含 rebuild／reconcile／人工移除、真實 rebuild 與 reconcile 都回 `state_io_failed`；census 失敗與 status 讀不到同時存在時以狀態目錄為準；`stale_worker`、`requested`、`never_reconciled` × {退避（建議附加 `--ignore-backoff`，真實 reconcile 被延後，帶旗標成功）、已到期（沒有附加）}；discovery 變更那一句 × {全部成立、census 失敗、status 讀不到（不含指令）、退避（附加）}，並以真實 reconcile 確認（成功／`state_io_failed`／`state_io_failed`／被延後）。矩陣見 `partc-final-fix-report.md`。
 
 
 - [ ] **Step 0：共用修正——Git 拒絕的 repo 使 discovery 不完整**（codex-reviewer msg 1279，Important；先於 Step 1，因為 Step 3 的 `doctor` 測試依賴它）
@@ -17212,7 +17218,7 @@ def test_a_state_dir_that_is_a_file_is_reported_without_raising(project, clock, 
 
     report = collect(config, clock=clock)
 
-    assert (report.state, report.reason, exit_code(report)) == ("failed", "status_corrupt", 1)
+    assert (report.state, report.reason, exit_code(report)) == ("failed", "state_unreadable", 1)
     assert report.status.file == "unreadable" and report.full_sync is None and report.incremental is None
     assert report.pending is None and "Not a directory" in report.pending_error
     assert report.wake.state == "none" and report.log_events == ()
@@ -19218,13 +19224,365 @@ def test_doctor_completes_while_another_process_holds_the_writer_lock_and_the_wa
         finish_child(child)
 ```
 
+- [ ] **Step 4b：寫建議前提鏈的測試**（codex msg 1314，I1、I2）
+
+每個建議會寫入的指令（`rebuild`、`reconcile`，或人工移除 DB 後 `rebuild`）的建議，都依同一個順序檢查前提：狀態目錄無法列舉、`status.json` 讀不到、source plan 已知不完整（只對以 rebuild 收尾的建議）、`full_sync` 在退避（只附加 `--ignore-backoff`，不取代）。檔案頂端的 docstring 就是這個契約；每個「報告說會失敗」的格子都用真實的 `run_writer`（`manual_rebuild`／`manual_reconcile`）確認核心真的失敗或被延後。
+
+建立 `tests/runtime/test_doctor_preconditions.py`：
+
+```python
+"""Every doctor suggestion that recommends a writer command (rebuild, reconcile, or removing the database by hand and
+then rebuilding) checks the same ordered preconditions, and every claim is checked against the real core (codex msg 1314).
+
+The order, first failing wins: the state directory cannot be listed, status.json cannot be read, the current source plan
+is known to be incomplete (only for advice that ends in a rebuild), and the full sync is in backoff (which only appends
+`--ignore-backoff`). A pending census failure is also the observed state: failed/state_unreadable, in every database
+state (spec 6.1)."""
+import json
+import shutil
+import sqlite3
+from dataclasses import replace
+from datetime import timedelta
+
+import pytest
+
+from agent_context.config.models import DiscoveredSource, ScanRoot, SourceKindPolicy
+from agent_context.metadata.enums import Authority, RetrievalPolicy, Scope
+from agent_context.runtime.coordinator import RunRequest, run_writer
+from agent_context.runtime.doctor import collect, exit_code, render_json
+from agent_context.runtime.pending import create_request
+from agent_context.runtime.status import StatusFile, TrackState, write_status
+from agent_context.store import schema, sync
+
+SUPERPOWERS = SourceKindPolicy(
+    source_kind="superpowers_docs", authority_ceiling=Authority.ARTIFACT, default_authority=Authority.ARTIFACT,
+    default_scope=Scope.PROJECT, default_policy=RetrievalPolicy.MANUAL_ONLY,
+    include_globs=("docs/superpowers/plans/*.md",), exclude_globs=(), status_map={}, max_file_bytes=1_000_000,
+    chunked=False,
+)
+STATUS_FIRST = (
+    "status.json cannot be read because of an I/O or permission error, or because it is not a regular file, so no "
+    "writer can run, including a rebuild. Fix status.json first: check the permissions and the filesystem of "
+    "{state_dir}, and that the path is a regular file. The advice for the index follows once status.json can be read."
+)
+PLAN_INCOMPLETE = (
+    "The index cannot be built or upgraded while the current source plan is incomplete. Fix the repository, "
+    "scan-root, ownership, or configured-source problem; use `agent-context inventory` when the discovery section "
+    "does not identify it, then run `agent-context rebuild`."
+)
+REBUILD_BACKOFF = (
+    "Full sync is still in backoff; use `agent-context rebuild --ignore-backoff` to retry before next_retry_after."
+)
+RECONCILE_BACKOFF = (
+    "Full sync is still in backoff; use `agent-context reconcile --ignore-backoff` to run before next_retry_after."
+)
+STATE_UNREADABLE = (
+    "The state directory cannot be read ({error}). Check the permissions and the filesystem of {state_dir}."
+)
+INDEX_LINE = "db_state is {db_state}: the advice for the index follows once the state directory can be read."
+HEADS = {
+    "newer": "{db} was written by a newer agent-context and is never downgraded: use the newer version",
+    "unrecognized": (
+        "Cannot confirm that {db} is an index created by this tool (its schema version cannot be read, or it is "
+        "not in WAL journal mode). Nothing is deleted automatically"
+    ),
+}
+OPEN_TAILS = {
+    "newer": ", or once you have confirmed the file can go, remove it by hand and run `agent-context rebuild`.",
+    "unrecognized": ": once you have confirmed the file can go, remove it by hand and run `agent-context rebuild`.",
+}
+
+
+def _db(project, make_db, db):
+    if db == "older":
+        make_db(project.db_path, schema_version=schema.SCHEMA_VERSION - 1)
+    elif db == "newer":
+        make_db(project.db_path, schema_version=schema.SCHEMA_VERSION + 1)
+    elif db == "unrecognized":
+        make_db(project.db_path, journal_mode="DELETE")
+    elif db == "ok":
+        project.write_doc("a.md")
+        assert sync.rebuild(project.load()).outcome == "succeeded"
+    else:
+        assert db == "missing"
+    project.layout.ensure_dirs()
+
+
+def _remove_by_hand(project):
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        path = project.db_path.with_name(project.db_path.name + suffix)
+        if path.exists():
+            path.unlink()
+
+
+def _census_error(project):
+    shutil.rmtree(project.layout.dirty_dir)
+    project.layout.dirty_dir.write_text("not a directory", encoding="utf-8")
+
+
+def _backoff(project, clock, *, result="failed", seconds=30, **fields):
+    track = TrackState(result, 1, clock.now() + timedelta(seconds=seconds), "transaction_failed", None, ())
+    write_status(project.layout, replace(StatusFile.initial(), full_sync=track, **fields))
+
+
+def _unclean_plan(project, gitutil, tmp_path):
+    """A repo Git rejects under a scan root no source uses: the plan is incomplete, so every rebuild is refused."""
+    repo = tmp_path / "scan" / "repo-a"
+    gitutil.init_repo(repo)
+    (repo / "docs" / "superpowers" / "plans").mkdir(parents=True)
+    (repo / "docs" / "superpowers" / "plans" / "p.md").write_text("---\nname: p\n---\nA plan.\n", encoding="utf-8")
+    (repo / ".git" / "HEAD").write_text("garbage\n", encoding="utf-8")
+    base = project.load()
+    scan = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    return replace(
+        base, policies={**base.policies, "superpowers_docs": SUPERPOWERS}, local=replace(base.local, scan_roots=(scan,)),
+    )
+
+
+def _run(config, spawner, clock, kind, *, ignore_backoff=False):
+    result = run_writer(config, RunRequest(kind, ignore_backoff=ignore_backoff), spawner=spawner, clock=clock)
+    return result.outcome, result.reason_code
+
+
+# --- schema_newer and unrecognized: removing the database is only advised when the rebuild afterwards can work --------
+
+def _open(db, project):
+    return (HEADS[db] + OPEN_TAILS[db]).format(db=project.db_path)
+
+
+def _blocked(db, project, blocker):
+    return f"{HEADS[db].format(db=project.db_path)}. {blocker}"
+
+
+@pytest.mark.parametrize("db", ["newer", "unrecognized"])
+def test_the_removal_is_advised_only_when_all_clear_and_then_the_real_rebuild_works(project, clock, spawner, make_db, db):
+    project.write_doc("a.md")
+    _db(project, make_db, db)
+
+    report = collect(project.load(), clock=clock)
+
+    assert (report.state, report.db_state) == ("unavailable", db)
+    assert report.suggestions[0] == _open(db, project)
+    _remove_by_hand(project)
+    assert _run(project.load(), spawner, clock, "manual_rebuild") == ("succeeded", None)
+
+
+@pytest.mark.parametrize("db", ["newer", "unrecognized"])
+def test_an_unreadable_status_comes_before_the_removal_and_every_real_command_fails(project, clock, spawner, make_db, db):
+    project.write_doc("a.md")
+    _db(project, make_db, db)
+    project.layout.status.mkdir()
+    config = project.load()
+
+    report = collect(config, clock=clock)
+
+    assert report.status.file == "unreadable"
+    assert report.suggestions[0] == _blocked(db, project, STATUS_FIRST.format(state_dir=project.state_dir))
+    assert not any("remove it by hand" in item for item in report.suggestions)
+    assert _run(config, spawner, clock, "manual_rebuild") == ("failed", "state_io_failed")
+    _remove_by_hand(project)
+    assert _run(config, spawner, clock, "manual_rebuild") == ("failed", "state_io_failed")
+
+
+@pytest.mark.parametrize("db", ["newer", "unrecognized"])
+def test_an_incomplete_plan_comes_before_the_removal_and_the_first_build_after_it_is_refused(
+    project, gitutil, tmp_path, clock, spawner, make_db, db,
+):
+    project.write_doc("a.md")
+    _db(project, make_db, db)
+    config = _unclean_plan(project, gitutil, tmp_path)
+
+    report = collect(config, clock=clock)
+
+    assert report.suggestions[0] == _blocked(db, project, PLAN_INCOMPLETE)
+    _remove_by_hand(project)
+    assert _run(config, spawner, clock, "manual_rebuild") == ("failed", "incomplete_run")
+    assert not project.db_path.exists()
+
+
+@pytest.mark.parametrize("db", ["newer", "unrecognized"])
+def test_backoff_only_appends_to_the_removal_advice_and_the_real_rebuild_after_it_is_deferred(
+    project, clock, spawner, make_db, db,
+):
+    project.write_doc("a.md")
+    _db(project, make_db, db)
+    _backoff(project, clock)
+    config = project.load()
+
+    report = collect(config, clock=clock)
+
+    assert report.suggestions[0] == f"{_open(db, project)} {REBUILD_BACKOFF}"
+    _remove_by_hand(project)
+    assert _run(config, spawner, clock, "manual_rebuild") == ("deferred", "backoff")
+    assert _run(config, spawner, clock, "manual_rebuild", ignore_backoff=True) == ("succeeded", None)
+
+
+@pytest.mark.parametrize("db", ["newer", "unrecognized"])
+def test_the_chain_stops_at_the_first_failing_precondition_and_backoff_never_replaces(
+    project, gitutil, tmp_path, clock, make_db, db,
+):
+    project.write_doc("a.md")
+    _db(project, make_db, db)
+    config = _unclean_plan(project, gitutil, tmp_path)
+    _backoff(project, clock)
+
+    both = collect(config, clock=clock)
+    assert both.suggestions[0] == f"{_blocked(db, project, PLAN_INCOMPLETE)} {REBUILD_BACKOFF}"
+
+    project.layout.status.unlink()
+    project.layout.status.mkdir()
+    all_three = collect(config, clock=clock)
+    assert all_three.suggestions[0] == _blocked(db, project, STATUS_FIRST.format(state_dir=project.state_dir))
+
+
+# --- a state directory that cannot be listed is the observed state, whatever the database is ------------------------
+
+@pytest.mark.parametrize("db", ["missing", "older", "newer", "unrecognized", "ok"])
+def test_a_pending_census_failure_is_failed_state_unreadable_in_every_database_state_and_nothing_is_advised(
+    project, clock, spawner, make_db, db,
+):
+    _db(project, make_db, db)
+    _census_error(project)
+    config = project.load()
+
+    report = collect(config, clock=clock)
+
+    assert (report.state, report.reason, report.db_state) == ("failed", "state_unreadable", "ok" if db == "ok" else db)
+    assert report.pending is None and report.pending_error is not None and exit_code(report) == 1
+    advice = STATE_UNREADABLE.format(error=report.pending_error, state_dir=project.state_dir)
+    expected = [advice] if db == "ok" else [advice, INDEX_LINE.format(db_state=db)]
+    assert list(report.suggestions) == expected
+    assert not any(word in item for item in report.suggestions for word in ("agent-context rebuild", "reconcile", "by hand"))
+    data = json.loads(render_json(report))
+    assert (data["state"], data["reason"], data["exit_code"], data["pending_error"]) == (
+        "failed", "state_unreadable", 1, report.pending_error,
+    )
+    # The core agrees: every writer command fails the same way, whatever the database.
+    for kind in ("manual_rebuild", "manual_reconcile"):
+        assert _run(config, spawner, clock, kind, ignore_backoff=True) == ("failed", "state_io_failed")
+
+
+def test_the_state_directory_outranks_an_unreadable_status_when_both_are_broken(project, clock, make_db):
+    _db(project, make_db, "newer")
+    project.layout.status.mkdir()
+    _census_error(project)
+
+    report = collect(project.load(), clock=clock)
+
+    assert (report.state, report.reason, report.status.file) == ("failed", "state_unreadable", "unreadable")
+    assert report.suggestions[0].startswith("The state directory cannot be read")
+
+
+# --- reconcile advice and a full sync in backoff ---------------------------------------------------------------------
+
+def _stale(clock):
+    return {
+        "run_id": "r1", "state": "running", "operation": "reconcile", "started_at": clock.now() - timedelta(seconds=300),
+        "heartbeat_at": clock.now() - timedelta(seconds=120), "status_generation": 7,
+    }
+
+
+def _requested(project, clock):
+    create_request(project.layout, operation="reconcile", scope="all", sources=(), reasons=("x",), clock=clock)
+
+
+def _never_reconciled(project, clock):
+    conn = sqlite3.connect(project.db_path)
+    conn.execute("UPDATE meta SET last_clean_generation = NULL")
+    conn.commit()
+    conn.close()
+
+
+@pytest.mark.parametrize("backoff", [True, False], ids=["in_backoff", "due"])
+@pytest.mark.parametrize(
+    ("scenario", "reason"),
+    [("stale_worker", "stale_worker"), ("requested", "reconcile_request"), ("never_reconciled", "never_reconciled")],
+)
+def test_a_reconcile_advice_says_to_ignore_the_backoff_exactly_when_the_real_reconcile_is_deferred(
+    project, clock, spawner, make_db, scenario, reason, backoff,
+):
+    _db(project, make_db, "ok")
+    seconds = 30 if backoff else -1
+    if scenario == "stale_worker":
+        _backoff(project, clock, seconds=seconds, **_stale(clock))
+    else:
+        _backoff(project, clock, result="succeeded", seconds=seconds)
+        (_requested if scenario == "requested" else _never_reconciled)(project, clock)
+    config = project.load()
+
+    waiting = collect(config, clock=clock)
+
+    assert (waiting.state, waiting.reason) == ("failed" if scenario == "stale_worker" else "requested", reason)
+    assert waiting.suggestions[0].endswith(RECONCILE_BACKOFF) == backoff
+    if backoff:
+        assert _run(config, spawner, clock, "manual_reconcile") == ("deferred", "backoff")
+    assert _run(config, spawner, clock, "manual_reconcile", ignore_backoff=True) == ("succeeded", None)
+
+
+# --- the discovery-changes line recommends reconcile, so it follows the same chain -------------------------------------
+
+CHANGES = "Discovery found changes: `agent-context reconcile` applies them."
+CHANGES_BLOCKED = "Discovery found changes (listed above); they can be applied once the problem above is fixed."
+
+
+@pytest.fixture
+def changed(project, gitutil, tmp_path):
+    """An index built over one repo, then a second repo appears: discovery reports a change."""
+    base = project.load()
+    scan = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    config = replace(
+        base,
+        policies={**base.policies, "superpowers_docs": SUPERPOWERS},
+        local=replace(
+            base.local, scan_roots=(scan,), discovered_sources=(DiscoveredSource(kind="superpowers_docs", scan_root_id="scan"),),
+        ),
+    )
+    for name in ("repo-a", "repo-b"):
+        repo = tmp_path / "scan" / name
+        gitutil.init_repo(repo)
+        (repo / "docs" / "superpowers" / "plans").mkdir(parents=True)
+        (repo / "docs" / "superpowers" / "plans" / "p.md").write_text("---\nname: p\n---\nA plan.\n", encoding="utf-8")
+    shutil.rmtree(tmp_path / "scan" / "repo-b")
+    project.write_doc("a.md")
+    assert sync.rebuild(config).outcome == "succeeded"
+    project.layout.ensure_dirs()
+    gitutil.init_repo(tmp_path / "scan" / "repo-b")
+    return config
+
+
+def _changes_line(report):
+    return [item for item in report.suggestions if item.startswith("Discovery found changes")]
+
+
+@pytest.mark.parametrize(
+    ("pre", "expected"),
+    [("none", CHANGES), ("census", CHANGES_BLOCKED), ("status", CHANGES_BLOCKED), ("backoff", f"{CHANGES} {RECONCILE_BACKOFF}")],
+)
+def test_the_discovery_changes_line_follows_the_chain(project, clock, spawner, changed, pre, expected):
+    if pre == "census":
+        _census_error(project)
+    elif pre == "status":
+        project.layout.status.mkdir()
+    elif pre == "backoff":
+        _backoff(project, clock, result="succeeded")
+
+    report = collect(changed, clock=clock)
+
+    assert len(report.discovery.new) == 1 and _changes_line(report) == [expected]
+    outcome = _run(changed, spawner, clock, "manual_reconcile")
+    assert outcome == {
+        "none": ("succeeded", None), "census": ("failed", "state_io_failed"), "status": ("failed", "state_io_failed"),
+        "backoff": ("deferred", "backoff"),
+    }[pre]
+```
+
 - [ ] **Step 5：執行並確認失敗**
 
 ```bash
-PYTHONPATH=src .venv/bin/pytest tests/runtime/test_doctor_states.py tests/runtime/test_doctor_wake_and_log.py tests/runtime/test_doctor_discovery.py tests/runtime/test_doctor_readonly.py -q -W error --tb=no
+PYTHONPATH=src .venv/bin/pytest tests/runtime/test_doctor_states.py tests/runtime/test_doctor_wake_and_log.py tests/runtime/test_doctor_discovery.py tests/runtime/test_doctor_readonly.py tests/runtime/test_doctor_preconditions.py -q -W error --tb=no
 ```
 
-實際輸出（節錄）。`agent_context.runtime.doctor` 還不存在，四個檔案都在收集階段就失敗，沒有任何測試被執行：
+實際輸出（節錄）。`agent_context.runtime.doctor` 還不存在，五個檔案都在收集階段就失敗，沒有任何測試被執行：
 
 ```text
 =========================== short test summary info ============================
@@ -19232,7 +19590,8 @@ ERROR tests/runtime/test_doctor_states.py
 ERROR tests/runtime/test_doctor_wake_and_log.py
 ERROR tests/runtime/test_doctor_discovery.py
 ERROR tests/runtime/test_doctor_readonly.py
-4 errors
+ERROR tests/runtime/test_doctor_preconditions.py
+5 errors
 ```
 
 - [ ] **Step 6：實作 `doctor.py`**
@@ -19338,6 +19697,11 @@ STATUS_UNREADABLE_FIRST_ADVICE = (
     "writer can run, including a rebuild. Fix status.json first: check the permissions and the filesystem of "
     "{state_dir}, and that the path is a regular file. The advice for the index follows once status.json can be read."
 )
+RECONCILE_BACKOFF_ADVICE = (
+    "Full sync is still in backoff; use `agent-context reconcile --ignore-backoff` to run before next_retry_after."
+)
+INDEX_AFTER_STATE_DIRECTORY = "db_state is {db_state}: the advice for the index follows once the state directory can be read."
+CHANGES_BLOCKED = "Discovery found changes (listed above); they can be applied once the problem above is fixed."
 REBUILD_BACKOFF_ADVICE = (
     "Full sync is still in backoff; use `agent-context rebuild --ignore-backoff` to retry before next_retry_after."
 )
@@ -19492,10 +19856,15 @@ def collect(config: AppConfig, *, clock: Clock) -> DoctorReport:
     discovery, planned_ids, plan = _discover(config, index, now)
     roots = _source_roots(index, planned_ids, now)
 
+    # A state directory that cannot be listed is the observed state whatever observe() saw first (spec 6.1): every
+    # writer command fails on it, so no suggestion may send the operator to the database or to a reconcile.
+    pending_error = pending_error or unreadable_detail
+    state, reason = (observation.state, observation.reason) if pending_error is None else ("failed", STATE_UNREADABLE)
+
     report = DoctorReport(
         generated_at=now,
-        state=observation.state,
-        reason=observation.reason,
+        state=state,
+        reason=reason,
         status_generation=observation.status_generation,
         state_dir=str(layout.root),
         db_path=str(db_path),
@@ -19505,7 +19874,7 @@ def collect(config: AppConfig, *, clock: Clock) -> DoctorReport:
         full_sync=_track_report(status.full_sync) if status is not None else None,
         incremental=_track_report(status.incremental) if status is not None else None,
         pending=pending,
-        pending_error=pending_error or unreadable_detail,
+        pending_error=pending_error,
         wake=wake,
         wake_token_error=_wake_token_error(layout),
         log_events=_log_events(layout),
@@ -19848,18 +20217,54 @@ def _in_backoff(track: TrackReport | None, now: datetime) -> bool:
     return not is_due(replace(TrackState.initial(), next_retry_after=track.next_retry_after), now)
 
 
-def _rebuild_advice(report: DoctorReport, usual: str, *, plan: _PlanFacts) -> str:
+def _state_unreadable_advice(report: DoctorReport) -> str:
+    return (
+        f"The state directory cannot be read ({report.pending_error}). Check the permissions and the filesystem "
+        f"of {report.state_dir}."
+    )
+
+
+def _writers_blocked(report: DoctorReport) -> str | None:
+    """The first two preconditions of every suggestion that recommends a writer command (rebuild, reconcile, or
+    removing the database by hand and rebuilding): the state directory can be listed, and status.json can be read.
+    Every writer fails with state_io_failed on either, so the advice for the first one that fails replaces the
+    command. A third precondition, a source plan that is not known to be incomplete, only applies to a rebuild
+    (see _rebuild_blocked); the fourth, backoff, never replaces anything (see _backoff_note)."""
+    if report.pending_error is not None:
+        return _state_unreadable_advice(report)
     if report.status.file == "unreadable":
         return STATUS_UNREADABLE_FIRST_ADVICE.format(state_dir=report.state_dir)
+    return None
+
+
+def _backoff_note(report: DoctorReport, sentence: str) -> str:
+    """Appended, never replacing: a manual rebuild or reconcile is deferred while full_sync is in backoff, by the rule
+    the coordinator applies (is_due), unless it carries --ignore-backoff."""
+    return f" {sentence}" if _in_backoff(report.full_sync, report.generated_at) else ""
+
+
+def _rebuild_advice(report: DoctorReport, usual: str, *, plan: _PlanFacts) -> str:
+    blocked = _writers_blocked(report)
+    if blocked is not None:
+        return blocked
     if plan.unclean:
         advice = PLAN_INCOMPLETE_ADVICE
     elif report.full_sync is not None and report.full_sync.reason == "incomplete_run":
         advice = LAST_REBUILD_REFUSED_ADVICE
     else:
         advice = usual
-    if _in_backoff(report.full_sync, report.generated_at):
-        advice = f"{advice} {REBUILD_BACKOFF_ADVICE}"
-    return advice
+    return advice + _backoff_note(report, REBUILD_BACKOFF_ADVICE)
+
+
+def _remove_then_rebuild_advice(report: DoctorReport, plan: _PlanFacts, *, head: str, open_tail: str) -> str:
+    """For a database that is never touched automatically: the non-destructive way out comes first, and removing the
+    file by hand is advised only when the rebuild that follows can work."""
+    blocked = _writers_blocked(report)
+    if blocked is not None:
+        return f"{head}. {blocked}"
+    if plan.unclean:
+        return f"{head}. {PLAN_INCOMPLETE_ADVICE}{_backoff_note(report, REBUILD_BACKOFF_ADVICE)}"
+    return f"{head}{open_tail}{_backoff_note(report, REBUILD_BACKOFF_ADVICE)}"
 
 
 def _failed_track_advice(outlook: _Outlook) -> str:
@@ -19886,9 +20291,11 @@ def _suggestions(report: DoctorReport, *, plan: _PlanFacts) -> list[str]:
             )
         elif reason == "schema_newer":
             out.append(
-                f"{report.db_path} was written by a newer agent-context and is never downgraded: use the newer "
-                "version, or once you have confirmed the file can go, remove it by hand and run "
-                "`agent-context rebuild`."
+                _remove_then_rebuild_advice(
+                    report, plan,
+                    head=f"{report.db_path} was written by a newer agent-context and is never downgraded: use the newer version",
+                    open_tail=", or once you have confirmed the file can go, remove it by hand and run `agent-context rebuild`.",
+                )
             )
         elif report.db_state == "older":
             out.append(
@@ -19899,9 +20306,14 @@ def _suggestions(report: DoctorReport, *, plan: _PlanFacts) -> list[str]:
             )
         else:
             out.append(
-                f"Cannot confirm that {report.db_path} is an index created by this tool (its schema version "
-                "cannot be read, or it is not in WAL journal mode). Nothing is deleted automatically: once you "
-                "have confirmed the file can go, remove it by hand and run `agent-context rebuild`."
+                _remove_then_rebuild_advice(
+                    report, plan,
+                    head=(
+                        f"Cannot confirm that {report.db_path} is an index created by this tool (its schema version "
+                        "cannot be read, or it is not in WAL journal mode). Nothing is deleted automatically"
+                    ),
+                    open_tail=": once you have confirmed the file can go, remove it by hand and run `agent-context rebuild`.",
+                )
             )
     elif state == "failed":
         if reason in ("full_sync_failed", "incremental_failed"):
@@ -19910,7 +20322,7 @@ def _suggestions(report: DoctorReport, *, plan: _PlanFacts) -> list[str]:
             out.append(
                 f"A writer stopped without finishing (no heartbeat for over {HEARTBEAT_STALE_SECONDS}s). The next "
                 "writer recovers its leftover work and rewrites status.json; run `agent-context reconcile` to "
-                "recover now."
+                "recover now." + _backoff_note(report, RECONCILE_BACKOFF_ADVICE)
             )
         elif reason == "status_corrupt" and report.status.file == "unreadable":
             out.append(
@@ -19921,15 +20333,17 @@ def _suggestions(report: DoctorReport, *, plan: _PlanFacts) -> list[str]:
         elif reason == "status_corrupt":
             out.append(_corrupt_status_advice(outlook))
         elif reason == STATE_UNREADABLE:
-            out.append(
-                f"The state directory cannot be read ({report.pending_error}). Check the permissions and the "
-                f"filesystem of {report.state_dir}."
-            )
+            out.append(_state_unreadable_advice(report))
+            if report.db_state != "ok":
+                out.append(INDEX_AFTER_STATE_DIRECTORY.format(db_state=report.db_state))
     elif state == "requested":
         if reason == "never_reconciled":
-            out.append("No reconcile has completed yet: run `agent-context reconcile`.")
+            out.append(
+                "No reconcile has completed yet: run `agent-context reconcile`."
+                + _backoff_note(report, RECONCILE_BACKOFF_ADVICE)
+            )
         else:
-            out.append(_requested_advice(outlook))
+            out.append(_requested_advice(outlook) + _backoff_note(report, RECONCILE_BACKOFF_ADVICE))
     elif state == "running":
         out.append(
             f"A writer is running; no action is needed. If its heartbeat stops for more than "
@@ -19939,7 +20353,12 @@ def _suggestions(report: DoctorReport, *, plan: _PlanFacts) -> list[str]:
         out.append(COOLDOWN_ADVICE.format(state_dir=report.state_dir))
     discovery = report.discovery
     if discovery.new or discovery.vanished or discovery.ownership_changed:
-        out.append("Discovery found changes: `agent-context reconcile` applies them.")
+        blocked = _writers_blocked(report)
+        out.append(
+            CHANGES_BLOCKED if blocked is not None else
+            "Discovery found changes: `agent-context reconcile` applies them."
+            + _backoff_note(report, RECONCILE_BACKOFF_ADVICE)
+        )
     if discovery.git_errors:
         out.append(
             "Git rejected a repo (see the git errors above): fix the repository. Any source indexed from it fails to "
@@ -20120,11 +20539,11 @@ def render_text(report: DoctorReport) -> str:
 - [ ] **Step 7：執行並確認通過**
 
 ```bash
-PYTHONPATH=src .venv/bin/pytest tests/runtime/test_doctor_states.py tests/runtime/test_doctor_wake_and_log.py tests/runtime/test_doctor_discovery.py tests/runtime/test_doctor_readonly.py -q -W error
+PYTHONPATH=src .venv/bin/pytest tests/runtime/test_doctor_states.py tests/runtime/test_doctor_wake_and_log.py tests/runtime/test_doctor_discovery.py tests/runtime/test_doctor_readonly.py tests/runtime/test_doctor_preconditions.py -q -W error
 PYTHONPATH=src .venv/bin/pytest tests -q -W error
 ```
 
-預期：第一行 `222 passed`；全套 `1901 passed`（Step 0c 之後 1679 個，本階段新增 222 個）。
+預期：第一行 `248 passed`；全套 `1927 passed`（Step 0c 之後 1679 個，本階段新增 248 個）。
 
 - [ ] **Step 8：寫 CLI 的測試**
 
@@ -20505,7 +20924,7 @@ PYTHONPATH=src .venv/bin/pytest tests/runtime/test_doctor_cli.py tests/runtime/t
 PYTHONPATH=src .venv/bin/pytest tests -q -W error
 ```
 
-預期：第一行 `22 passed`；全套 `1923 passed`（本階段新增 22 個）。
+預期：第一行 `22 passed`；全套 `1949 passed`（本階段新增 22 個）。
 
 - [ ] **Step 12：全套測試與重複執行**
 
@@ -20514,18 +20933,18 @@ PYTHONPATH=src .venv/bin/pytest -q -W error
 PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest -q -W error
 ```
 
-預期：兩個環境都是 `1923 passed`。
+預期：兩個環境都是 `1949 passed`。
 
-Task 10 的 6 個測試檔加上 Task 12 的 `test_special_files.py` 在每個環境各重複 3 次：
+Task 10 的 7 個測試檔加上 Task 12 的 `test_special_files.py` 在每個環境各重複 3 次：
 
 ```bash
 for i in 1 2 3; do
-  PYTHONPATH=src .venv/bin/pytest tests/runtime/test_special_files.py tests/runtime/test_doctor_states.py tests/runtime/test_doctor_wake_and_log.py tests/runtime/test_doctor_discovery.py tests/runtime/test_doctor_readonly.py tests/runtime/test_doctor_cli.py tests/runtime/test_doctor_special_files.py -q -W error
-  PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest tests/runtime/test_special_files.py tests/runtime/test_doctor_states.py tests/runtime/test_doctor_wake_and_log.py tests/runtime/test_doctor_discovery.py tests/runtime/test_doctor_readonly.py tests/runtime/test_doctor_cli.py tests/runtime/test_doctor_special_files.py -q -W error
+  PYTHONPATH=src .venv/bin/pytest tests/runtime/test_special_files.py tests/runtime/test_doctor_states.py tests/runtime/test_doctor_wake_and_log.py tests/runtime/test_doctor_discovery.py tests/runtime/test_doctor_readonly.py tests/runtime/test_doctor_preconditions.py tests/runtime/test_doctor_cli.py tests/runtime/test_doctor_special_files.py -q -W error
+  PYTHONPATH=src ~/.cache/agent-context-py313-venv/bin/python -m pytest tests/runtime/test_special_files.py tests/runtime/test_doctor_states.py tests/runtime/test_doctor_wake_and_log.py tests/runtime/test_doctor_discovery.py tests/runtime/test_doctor_readonly.py tests/runtime/test_doctor_preconditions.py tests/runtime/test_doctor_cli.py tests/runtime/test_doctor_special_files.py -q -W error
 done
 ```
 
-預期：六次執行每次都是 `276 passed`。
+預期：六次執行每次都是 `302 passed`。
 
 另外確認變更範圍：
 
@@ -20534,7 +20953,7 @@ git status --short
 git diff --stat -- src tests
 ```
 
-預期：`src` 的變更只有新檔 `runtime/doctor.py`、`cli.py`、Step 0 的 `pipeline.py`、Step 0b 的 `store/sync.py` 與 Step 0c 的 `runtime/coordinator.py`（docstring）；測試是 Task 10 的 6 個新檔（`test_doctor_states`、`test_doctor_wake_and_log`、`test_doctor_discovery`、`test_doctor_readonly`、`test_doctor_cli`、`test_doctor_special_files`）、Step 0 的新檔 `test_sync_git_error`（Step 0b 再加 10 個）、`test_pipeline.py` 新增的 2 個測試與 `test_coordinator_discovery.py` 新增的 1 個；修正輪只改了一個既有測試的比較方式（`test_the_log_problem_changes_neither_the_observed_state_nor_the_exit_code` 排除 `suggestions`），其他既有測試的期望都沒有改變。上面重複執行的 276 個測試包含 Task 12 的 `test_special_files.py`（32 個）。
+預期：`src` 的變更只有新檔 `runtime/doctor.py`、`cli.py`、Step 0 的 `pipeline.py`、Step 0b 的 `store/sync.py` 與 Step 0c 的 `runtime/coordinator.py`（docstring）；測試是 Task 10 的 7 個新檔（`test_doctor_states`、`test_doctor_wake_and_log`、`test_doctor_discovery`、`test_doctor_readonly`、`test_doctor_preconditions`、`test_doctor_cli`、`test_doctor_special_files`）、Step 0 的新檔 `test_sync_git_error`（Step 0b 再加 10 個）、`test_pipeline.py` 新增的 2 個測試與 `test_coordinator_discovery.py` 新增的 1 個；修正輪只改了一個既有測試的比較方式（`test_the_log_problem_changes_neither_the_observed_state_nor_the_exit_code` 排除 `suggestions`），其他既有測試的期望都沒有改變。上面重複執行的 302 個測試包含 Task 12 的 `test_special_files.py`（32 個）。
 
 - [ ] **Step 13：更新 spec v3.7**
 
@@ -20562,7 +20981,7 @@ diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.m
  | `search` | 否 | 與 MCP 相同的查詢 |
  | `get` | 否 | 與 MCP 相同的取得正文 |
 
-@@ -555,6 +555,15 @@ DB 為 fatal（6.3）時，手動 `reconcile`／`rebuild` 不執行，以 `outco
+@@ -555,6 +555,16 @@ DB 為 fatal（6.3）時，手動 `reconcile`／`rebuild` 不執行，以 `outco
 
  `doctor` 的 exit code：observed state（6.7）為 `clean`、`running`、`requested` 時為 0；`failed`、`unavailable` 時為 1；設定檔錯誤為 2；identity invariant 違反為 3。JSON 與文字輸出都明列 observed state；需要「只接受 clean」的腳本應讀輸出中的 state 欄位，不能只看 exit code。
 
@@ -20571,14 +20990,15 @@ diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.m
 +- wake token：標明年齡與剩餘時間。未過期的一般 token 表示有 worker 負責處理；未過期的冷卻 token（6.4）表示沒有 worker 在處理，剩餘時間是 `wake.stale_seconds` 減去年齡，並建議檢查 `state_dir` 的權限、檔案系統與 I/O，待冷卻期滿後再重試。已過期的 token 標為過期，下一次觸發會取代它。`wake.token` 路徑本身是目錄時（符號連結指向目錄不算，FIFO 與裝置也不算，launcher 會取代它們），launcher 無法在該處建立 token，自動啟動的 detached worker 因此都起不來，每次 hook 重試。報告以欄位 `wake_token_error`（JSON）與一行 `wake.token is a directory; launchers cannot install a token, so automatic detached workers cannot start`（文字）標明，其他情況為 null；wake token 的狀態、observed state 與 exit code 不變，手動 `reconcile`／`rebuild` 不受影響。
 +- worker log：僅讀取 `logs/worker.log` 尾端有上限的一段，列出最近的 spawn 逾時、冷卻與修復紀錄。`logs/worker.log` 存在但（解析符號連結之後）不是一般檔案時（FIFO、裝置、目錄、指向 `/dev/null` 的符號連結等），launcher 無法開啟它作為 detached worker 的輸出，自動啟動的 detached worker 因此都起不來，每次 hook 重試，卻沒有任何 log 可看。報告以欄位 `worker_log_error`（JSON）與一行 `worker.log is not a regular file; automatic detached workers cannot start`（文字）標明。這個欄位在 worker.log 是一般檔案、不存在（含指向不存在目標的符號連結，開啟時會建立目標）或無法檢查時為 null，無法判斷時不下結論。它不改變 observed state 與 exit code，近期紀錄維持為空；手動 `reconcile`／`rebuild` 不啟動 detached worker，不受影響。
 +- `status.json`：只有 DB 狀態為 `ok` 時，無法解析與讀不到內容才依 6.7 觀察為 `failed`／`status_corrupt`；DB 不可用時依 6.7 的判定順序維持 `unavailable`，報告的 `status.file` 仍標出是損壞或讀不到。無法解析時，建議等待自動啟動的 repair worker，或執行 `agent-context reconcile` 立即修復；讀不到內容（I/O 或權限錯誤，或該路徑不是一般檔案）時，說明 writer 不會覆寫它，應檢查權限與檔案系統，並確認該路徑是一般檔案。
-+- 狀態目錄本身無法列舉（例如 pending 目錄不是目錄，或沒有讀取權限）時，報告 `failed`，原因為 `state_unreadable`，exit 1；這個原因只出現在 `doctor`。
++- 狀態目錄本身無法列舉（例如 pending 目錄不是目錄，或沒有讀取權限）時，報告 `failed`，原因為 `state_unreadable`，exit 1；這個原因只出現在 `doctor`，而且優先於 6.7 判定表的每一列，包含 DB 不可用的 `unavailable`（`db_state` 欄位仍標出 DB 的狀態，`pending` 為 null，原因在 `pending_error`）。第一個建議是修復狀態目錄；修好之前不建議任何會寫入的指令。
++- 建議指令不建議報告已經顯示會失敗的指令。凡是建議會寫入的指令（`rebuild`、`reconcile`，或人工移除 DB 之後 `rebuild`）的建議，都依相同的順序檢查前提，第一個不成立的前提決定建議內容：(1) 狀態目錄無法列舉；(2) `status.json` 讀不到（任何寫入的程序都以 `state_io_failed` 結束，`--ignore-backoff` 也沒有用）；(3) 目前的 source plan 已知不完整（只適用於以 `rebuild` 或首次建置收尾的建議；DB 為 `ok` 時的 `reconcile` 不受阻擋，結果為 `partial`）；(4) `full_sync` 仍在退避期限內時，建議改帶 `--ignore-backoff`（只附加，不取代其他建議）。DB 為較新版本或無法辨識時，先建議改用較新的版本，或先確認該檔案的來源；前提都成立時，才建議人工移除 DB 後 `rebuild`，否則先指出尚未成立的前提。
 +- discovery（3.3）：`doctor` 每次執行都重新做 discovery，不快取，並與 DB 的 repo manifest 比對，列出新增、消失、歸屬改變（所屬的 scan root 或相對路徑不同）與 `ambiguous` 的 repo。DB 尚未寫入過 manifest 時回報「尚無 baseline」，不把任何 repo 報成新增；manifest 非空，或已完成過一次乾淨的同步（即使沒有任何 repo）時才有 baseline；DB 不可用時回報無法比對。任何 scan root 讀不到，或 Git 拒絕任何一個 repo 時，這次 discovery 不完整，不判定消失（3.3），並列出讀不到的 scan root 與被 Git 拒絕的 repo。被 Git 拒絕的 repo 不算新增、歸屬改變或 `ambiguous`，也不改變 observed state 與 exit code；manifest 中因 Git 拒絕而記錄的列不是 repo，永遠不算消失。`ambiguous` 的 repo 不依賴 baseline，一律列出。discovery 違反 identity invariant 時報告仍然輸出，exit code 為 3。
 +- 輸出編碼：文字與 JSON 輸出中的 lone surrogate code point 一律替換為 U+FFFD，其他 Unicode 原樣保留，stdout 為嚴格 UTF-8 時也能完整輸出。
 +
  ### 6.2 `index --paths`（PostToolUse 路徑）
 
  1. 以**每種工具各自的 decoder** 從 hook payload 取得路徑，不假設所有 payload 都使用 `tool_input.file_path`。MVP matcher 為 `Write|Edit|MultiEdit|NotebookEdit`；各工具的真實 payload 存成 fixture。
-@@ -906,7 +915,7 @@ Detached process 的要求：
+@@ -906,7 +916,7 @@ Detached process 的要求：
 
  ### 6.10 已知限制
 
@@ -20587,11 +21007,11 @@ diff --git a/docs/superpowers/specs/2026-10-01-agent-context-mcp-server-design.m
 
  ---
 
-@@ -1265,6 +1274,7 @@ eval/
+@@ -1265,6 +1275,7 @@ eval/
    - Plan 2b Part B 程式碼審查後的補充（codex-reviewer）：6.9 第 1 步由「建立 request」改為「確保有一筆 pending request 涵蓋這次需求」，已有涵蓋的 pending request 時不重複建立，`processing/` 內的 request 不算涵蓋，使 fatal DB 或持續部分失敗時連續的 SessionStart 不會讓 request 無限累積。
    - Plan 2b Part B 文件同步後的補充：6.7 規定寫入 `status.json` 的每個自由文字欄位，其中的 lone surrogate code point 在序列化時一律替換為 U+FFFD，其他 Unicode 原樣保留；原本只在 `internal_error` 的訊息上處理，現在涵蓋所有自由文字欄位。
    - Plan 2b Part C 審查後的補充（codex-reviewer）：6.7 規定無法解析的 `status.json` 由下一次取得 writer lock 的執行在做任何其他事之前修復，不論有沒有工作；兩條 track 回到初始狀態且不算失敗，重建後的 `status_generation` 以 UTC Unix epoch 微秒數作為 seed 而不是從 1 重新開始；讀不到內容不是損壞，不得重建，也不會單獨喚醒 worker；無法解析且 DB 不是 fatal 時，沒有 pending work 也會啟動一個 worker 修復。6.4、6.6、6.8 新增喚醒冷卻：detached worker 的執行因狀態目錄 I/O 失敗、status 寫入失敗或處置套用失敗而無法持久記錄結果時，留下帶 `cooldown` 標記的 token，期間內 launcher 不啟動 worker，不改變任何 track；冷卻期間沒有 worker 在處理 pending work，6.4 因此把冷卻與退避並列為 pending work 可以有期限地等待的兩種情況。
-+  - Plan 2b Part C（`doctor`）的補充：6.1 明定 `doctor` 的內容（`status_generation`、wake token 與冷卻分開顯示、worker log 中最近的 spawn 逾時、冷卻與修復紀錄、各 source root 距離上次列舉的時間），以及 `doctor` 作為 reader 不取得 lock、不寫任何檔案，狀態有問題時寫進報告而不是讓指令中斷；discovery 變化的判定（新增、消失、歸屬改變、`ambiguous`；尚未寫入過 manifest 時尚無 baseline，manifest 非空或已完成過乾淨的同步（即使沒有任何 repo）時才有 baseline，scan root 讀不到或 Git 拒絕 repo 時不判定消失）；狀態目錄無法列舉時的 `state_unreadable`；`logs/worker.log` 不是一般檔案、`wake.token` 本身是目錄時，分別以 `worker_log_error`、`wake_token_error` 標明自動啟動的 detached worker 無法啟動。輸出中的 lone surrogate code point 替換為 U+FFFD。3.3 明定任何被 Git 拒絕的 repo 都使 discovery 不完整，不論有沒有 source 使用它所在的 scan root（`reconcile` 為 `partial`，不移除無法列舉或不在本次 plan 中的 source 及其文件與 manifest 列，其他成功列舉的 source 照常更新；`rebuild` 拒絕執行，首次建置與舊版 DB 的升級也因此不進行，直到 Git 恢復正常並完成一次沒有錯誤的 discovery）。6.1 明定只有 DB 狀態為 `ok` 時，損壞或讀不到的 `status.json` 才觀察為 `failed`／`status_corrupt`（DB 不可用時維持 `unavailable`，`status.file` 仍標出），讀不到也涵蓋該路徑不是一般檔案。6.10 改為各 source root 距離上次列舉的時間。
++  - Plan 2b Part C（`doctor`）的補充：6.1 明定 `doctor` 的內容（`status_generation`、wake token 與冷卻分開顯示、worker log 中最近的 spawn 逾時、冷卻與修復紀錄、各 source root 距離上次列舉的時間），以及 `doctor` 作為 reader 不取得 lock、不寫任何檔案，狀態有問題時寫進報告而不是讓指令中斷；discovery 變化的判定（新增、消失、歸屬改變、`ambiguous`；尚未寫入過 manifest 時尚無 baseline，manifest 非空或已完成過乾淨的同步（即使沒有任何 repo）時才有 baseline，scan root 讀不到或 Git 拒絕 repo 時不判定消失）；狀態目錄無法列舉時的 `state_unreadable`；`logs/worker.log` 不是一般檔案、`wake.token` 本身是目錄時，分別以 `worker_log_error`、`wake_token_error` 標明自動啟動的 detached worker 無法啟動。輸出中的 lone surrogate code point 替換為 U+FFFD。3.3 明定任何被 Git 拒絕的 repo 都使 discovery 不完整，不論有沒有 source 使用它所在的 scan root（`reconcile` 為 `partial`，不移除無法列舉或不在本次 plan 中的 source 及其文件與 manifest 列，其他成功列舉的 source 照常更新；`rebuild` 拒絕執行，首次建置與舊版 DB 的升級也因此不進行，直到 Git 恢復正常並完成一次沒有錯誤的 discovery）。6.1 明定只有 DB 狀態為 `ok` 時，損壞或讀不到的 `status.json` 才觀察為 `failed`／`status_corrupt`（DB 不可用時維持 `unavailable`，`status.file` 仍標出），讀不到也涵蓋該路徑不是一般檔案。6.1 另明定 `doctor` 的 `state_unreadable` 優先於所有其他狀態（包含 `unavailable`），以及建議指令檢查前提的順序（狀態目錄、`status.json`、source plan、退避）。6.10 改為各 source root 距離上次列舉的時間。
 
  - v3.6（2026-10-08）：依真實資料量測結果修正（使用者決定）。
    - 3.7：ownership resolver 指紋的拓撲部分，從「整個 slug index」縮小為「該文件自己的 `claude_slug` 對應的 slug」。每列納入 canonical 目錄字串；pre-read slug 與 `parse()` 的 hint 共用同一個 adapter 方法，每個 adapter 都要明確實作（codex-reviewer msg 993）。v3.5 的做法在真實資料上，每次執行都要對約 20,000 個目錄執行 git（約 505 秒）；這只涉及被引用的 slug，正確性不變。
@@ -20630,6 +21050,12 @@ git commit -m "Add a read-only doctor report with wake cooldown, log events and 
 
 ## 修訂紀錄
 
+- r15（2026-10-12）：依 codex-reviewer 的程式碼審查（msg 1314，NEEDS FIXES，2 個 Important）修正 Task 10；FIX_BASE `576ce54`。
+  - I1：`schema_newer` 與 `unrecognized` 不再直接建議「人工移除 DB 後 rebuild」；所有會寫入的建議共用同一個有順序的前提鏈（狀態目錄、`status.json`、plan 不完整（只對 rebuild）、退避（只附加）），不是只補這兩個分支（fe55edf）。`schema_newer`／`unrecognized` 不能再列為殘餘風險，該條已移除。
+  - I2：pending census 失敗時，不論 DB 或 status 的狀態，報告都是 `failed`／`state_unreadable`（exit 1），保留 `pending_error`；第一個建議修復狀態目錄，DB 不 ok 時第二句說明 DB 的建議要等狀態目錄修好之後。
+  - 真實核心的探測（`manual_rebuild`／`manual_reconcile` × DB 五種狀態 × 四種前提）發現 `stale_worker`、`requested`、`never_reconciled` 與 discovery 變更那一句在退避下也會被延後，一併納入前提鏈。
+  - spec 6.1（c61b08e、32f2f86）：`state_unreadable` 優先於 6.7 判定表的每一列（包含 `unavailable`），並規定建議前提的順序；zhtw-mcp 88，沒有實作名稱。
+  - 測試：新增 `test_doctor_preconditions.py`（26 個），階段 1 為 248 個（全套 1927），階段 2 為 22 個（全套 1949）。待 codex 確認：偏離第 25 點（`state_unreadable` 覆寫的範圍）。
 - r14（2026-10-12）：依 r13 的範圍再審查（Opus，e5903ce..238e55e，核准，0 Critical、0 Important、5 Minor）與 controller 裁決修正 Task 10；FIX_BASE `238e55e`。Minor 1、2、3、5 現在修，Minor 4 為資訊性。
   - Minor 1（ca65c79）：失敗 track 的建議在 `worker_log_error`／`wake_token_error` 有值時去掉自動重試的子句（偏離第 21 點）。
   - Minor 2（c00cf34）：`status.json` 讀不到時，`no_index`／`older` 改為先處理 `status.json`，不建議 rebuild（偏離第 22 點）。
