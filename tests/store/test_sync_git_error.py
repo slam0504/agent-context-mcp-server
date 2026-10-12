@@ -1,6 +1,7 @@
 """A repo Git rejects makes discovery incomplete (spec 3.3), also when the current configuration no longer has a
-source that references its scan root: reconcile never removes anything and rebuild refuses, until Git recovers
-and a discovery completes without errors."""
+source that references its scan root: reconcile keeps the sources it cannot enumerate or that the plan no longer
+has, with their documents and the manifest (other sources that enumerate are updated as usual), and rebuild refuses,
+until Git recovers and a discovery completes without errors."""
 import shutil
 
 import pytest
