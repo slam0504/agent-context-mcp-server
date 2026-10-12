@@ -742,3 +742,55 @@ def test_an_unreadable_status_also_outranks_a_plan_that_is_known_to_be_incomplet
     project.layout.status.mkdir()
 
     assert _advice(config, clock) == STATUS_FIRST.format(state_dir=project.state_dir)
+
+
+# --- the ambiguous advice holds whether or not a source uses the repo (controller ruling, Minor 3) ---------------
+
+AMBIGUOUS_USED = (
+    "Ambiguous repos have no unique main checkout (only worktrees were seen, or several main checkouts): reconcile "
+    "keeps reporting the sources that use them as failed sources until that is resolved."
+)
+AMBIGUOUS_UNUSED = (
+    "Ambiguous repos have no unique main checkout (only worktrees were seen, or several main checkouts); no "
+    "configured source uses them, so nothing fails now, but a source that uses one will fail to enumerate until that "
+    "is resolved."
+)
+
+
+@pytest.mark.parametrize(
+    ("referenced", "outcome", "advice"),
+    [(True, "partial", AMBIGUOUS_USED), (False, "succeeded", AMBIGUOUS_UNUSED)],
+    ids=["referenced", "unreferenced"],
+)
+def test_the_ambiguous_advice_matches_what_a_real_reconcile_does(
+    project, gitutil, tmp_path, clock, referenced, outcome, advice,
+):
+    config = _ambiguous_scan(project, gitutil, tmp_path, referenced=referenced)
+    plain = replace(config, local=replace(config.local, scan_roots=(), discovered_sources=()))
+    _built(project, plain)
+
+    report = collect(config, clock=clock)
+    result = sync.reconcile(config)
+
+    assert [item for item in report.suggestions if "no unique main checkout" in item] == [advice]
+    assert result.outcome == outcome and bool(result.failed_sources) == referenced
+
+
+def test_a_healthy_repo_a_source_uses_does_not_make_an_ambiguous_repo_in_another_scan_root_used(
+    project, gitutil, tmp_path, clock,
+):
+    _repo(gitutil, tmp_path, "repo-a")
+    outside = tmp_path / "outside" / "main-repo"
+    gitutil.init_repo(outside)
+    gitutil.add_worktree(outside, tmp_path / "other" / "wt", "wt-branch")
+    config = _scan_config(
+        project, tmp_path, _scan(tmp_path), _scan(tmp_path, "other", "other"), discovered=("scan",),
+    )
+    plain = replace(config, local=replace(config.local, scan_roots=(), discovered_sources=()))
+    _built(project, plain)
+
+    report = collect(config, clock=clock)
+
+    assert len(report.discovery.ambiguous) == 1 and report.discovery.observed_repos == 2
+    assert [item for item in report.suggestions if "no unique main checkout" in item] == [AMBIGUOUS_UNUSED]
+    assert sync.reconcile(config).failed_sources == ()

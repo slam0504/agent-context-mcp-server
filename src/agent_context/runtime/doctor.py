@@ -206,6 +206,16 @@ class DoctorReport:
 
 
 @dataclass(frozen=True)
+class _PlanFacts:
+    """unclean: a rebuild is currently known to fail (the plan failed, discovery or ownership is incomplete, or a
+    planned source already carries an enumeration error; an ambiguous repo that no source uses does not count).
+    ambiguous_used: some planned source uses an ambiguous repo, so that source fails to enumerate."""
+
+    unclean: bool
+    ambiguous_used: bool
+
+
+@dataclass(frozen=True)
 class _Index:
     roots: tuple[RootEnumeration, ...]
     manifest: dict[str, RepoEntry]
@@ -237,7 +247,7 @@ def collect(config: AppConfig, *, clock: Clock) -> DoctorReport:
     index, index_error = _read_index(db_path, now) if db_state == "ok" else (None, None)
     pending, pending_error = _read_pending(layout)
     wake = _wake_report(layout, config.local.wake.stale_seconds, now)
-    discovery, planned_ids, plan_unclean = _discover(config, index, now)
+    discovery, planned_ids, plan = _discover(config, index, now)
     roots = _source_roots(index, planned_ids, now)
 
     report = DoctorReport(
@@ -262,7 +272,7 @@ def collect(config: AppConfig, *, clock: Clock) -> DoctorReport:
         discovery=discovery,
         suggestions=(),
     )
-    return replace(report, suggestions=tuple(_suggestions(report, plan_unclean=plan_unclean)))
+    return replace(report, suggestions=tuple(_suggestions(report, plan=plan)))
 
 
 # --- status.json, pending work, wake token --------------------------------------------------------
@@ -484,19 +494,17 @@ def _entry(repo: RepoRecord) -> RepoEntry:
     return RepoEntry(repo.repo_identity, str(repo.common_dir), repo.scan_root_id, repo.main_checkout_relative, repo.status)
 
 
-def _discover(config: AppConfig, index: _Index | None, now: datetime) -> tuple[DiscoveryReport, dict[str, str], bool]:
+def _discover(config: AppConfig, index: _Index | None, now: datetime) -> tuple[DiscoveryReport, dict[str, str], _PlanFacts]:
     """What reconcile would see right now, compared with the manifest the index recorded.
-    Returns the report, {source_root_id: kind} of the planned sources, and whether a rebuild is currently
-    known to be unclean: the plan itself failed, or discovery or ownership is incomplete, or a source the
-    plan has already carries an enumeration error (an ambiguous repo that no source uses does not count).
-    The last flag only feeds the suggestions; it is not part of the report."""
+    Returns the report, {source_root_id: kind} of the planned sources, and facts about the plan that only feed
+    the suggestions (they are not part of the report); see _PlanFacts."""
     baseline: Baseline = "unavailable" if index is None else ("present" if index.has_baseline else "none")
     try:
         run: PlannedRun = plan_run(config)
     except (DuplicateSourceRootIdError, RepoIdentityCollisionError) as exc:
-        return _discovery_failure(baseline, identity_error=str(exc)), {}, True
+        return _discovery_failure(baseline, identity_error=str(exc)), {}, _PlanFacts(unclean=True, ambiguous_used=False)
     except OSError as exc:
-        return _discovery_failure(baseline, error=str(exc)), {}, True
+        return _discovery_failure(baseline, error=str(exc)), {}, _PlanFacts(unclean=True, ambiguous_used=False)
 
     # Git rejecting a repo gives it a synthetic git-error identity, so the repo it replaces looks gone
     # while nothing about it is known. plan_run already counts that as an incomplete discovery (spec 3.3),
@@ -538,10 +546,14 @@ def _discover(config: AppConfig, index: _Index | None, now: datetime) -> tuple[D
         scan_root_errors=tuple(sorted(run.scan_root_errors.items())), git_errors=tuple(git_errors),
         identity_error=None, error=None,
     )
-    plan_unclean = (
-        not run.discovery_complete or not run.ownership_complete or any(plan.planned_error is not None for plan in run.sources)
+    facts = _PlanFacts(
+        unclean=(
+            not run.discovery_complete or not run.ownership_complete
+            or any(plan.planned_error is not None for plan in run.sources)
+        ),
+        ambiguous_used=any(plan.repo is not None and plan.repo.status == "ambiguous" for plan in run.sources),
     )
-    return report, {plan.source_root_id: plan.kind for plan in run.sources}, plan_unclean
+    return report, {plan.source_root_id: plan.kind for plan in run.sources}, facts
 
 
 def _discovery_failure(baseline: Baseline, *, identity_error: str | None = None, error: str | None = None) -> DiscoveryReport:
@@ -594,10 +606,10 @@ def _in_backoff(track: TrackReport | None, now: datetime) -> bool:
     return not is_due(replace(TrackState.initial(), next_retry_after=track.next_retry_after), now)
 
 
-def _rebuild_advice(report: DoctorReport, usual: str, *, plan_unclean: bool) -> str:
+def _rebuild_advice(report: DoctorReport, usual: str, *, plan: _PlanFacts) -> str:
     if report.status.file == "unreadable":
         return STATUS_UNREADABLE_FIRST_ADVICE.format(state_dir=report.state_dir)
-    if plan_unclean:
+    if plan.unclean:
         advice = PLAN_INCOMPLETE_ADVICE
     elif report.full_sync is not None and report.full_sync.reason == "incomplete_run":
         advice = LAST_REBUILD_REFUSED_ADVICE
@@ -621,14 +633,14 @@ def _failed_track_advice(outlook: _Outlook) -> str:
     return f"{start}; otherwise the retry waits for next_retry_after and the next hook."
 
 
-def _suggestions(report: DoctorReport, *, plan_unclean: bool) -> list[str]:
+def _suggestions(report: DoctorReport, *, plan: _PlanFacts) -> list[str]:
     state, reason = report.state, report.reason
     outlook = _outlook(report)
     out: list[str] = []
     if state == "unavailable":
         if reason == "no_index":
             out.append(
-                _rebuild_advice(report, "There is no index yet: build it with `agent-context rebuild`.", plan_unclean=plan_unclean)
+                _rebuild_advice(report, "There is no index yet: build it with `agent-context rebuild`.", plan=plan)
             )
         elif reason == "schema_newer":
             out.append(
@@ -640,7 +652,7 @@ def _suggestions(report: DoctorReport, *, plan_unclean: bool) -> list[str]:
             out.append(
                 _rebuild_advice(
                     report, "The index was written by an older schema: `agent-context rebuild` recreates it.",
-                    plan_unclean=plan_unclean,
+                    plan=plan,
                 )
             )
         else:
@@ -692,9 +704,12 @@ def _suggestions(report: DoctorReport, *, plan_unclean: bool) -> list[str]:
             "enumerate, and nothing indexed for it is removed until Git accepts it again."
         )
     if discovery.ambiguous:
+        unique = "Ambiguous repos have no unique main checkout (only worktrees were seen, or several main checkouts)"
         out.append(
-            "Ambiguous repos have no unique main checkout (only worktrees were seen, or several main "
-            "checkouts): reconcile keeps reporting them as failed sources until that is resolved."
+            f"{unique}: reconcile keeps reporting the sources that use them as failed sources until that is resolved."
+            if plan.ambiguous_used else
+            f"{unique}; no configured source uses them, so nothing fails now, but a source that uses one will fail "
+            "to enumerate until that is resolved."
         )
     return out
 
