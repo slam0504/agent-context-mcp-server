@@ -32,10 +32,10 @@ STATUS_FIRST = (
     "writer can run, including a rebuild. Fix status.json first: check the permissions and the filesystem of "
     "{state_dir}, and that the path is a regular file. The advice for the index follows once status.json can be read."
 )
-PLAN_INCOMPLETE = (
-    "The index cannot be built or upgraded while the current source plan is incomplete. Fix the repository, "
-    "scan-root, ownership, or configured-source problem; use `agent-context inventory` when the discovery section "
-    "does not identify it, then run `agent-context rebuild`."
+PLAN_FATAL = (
+    "The index cannot be replaced while the current source plan is incomplete. Fix the repository, scan-root, "
+    "ownership, or configured-source problem (use `agent-context inventory` when the discovery section does not "
+    "identify it), then run `agent-context doctor` again for the instructions for the index."
 )
 REBUILD_BACKOFF = (
     "Full sync is still in backoff; use `agent-context rebuild --ignore-backoff` to retry before next_retry_after."
@@ -93,17 +93,21 @@ def _backoff(project, clock, *, result="failed", seconds=30, **fields):
 
 
 def _unclean_plan(project, gitutil, tmp_path):
-    """A repo Git rejects under a scan root no source uses: the plan is incomplete, so every rebuild is refused."""
+    """A repo Git rejects under a scan root no source uses: the plan is incomplete, so every rebuild is refused.
+    Returns the configuration and a function that fixes the repository again."""
     repo = tmp_path / "scan" / "repo-a"
     gitutil.init_repo(repo)
     (repo / "docs" / "superpowers" / "plans").mkdir(parents=True)
     (repo / "docs" / "superpowers" / "plans" / "p.md").write_text("---\nname: p\n---\nA plan.\n", encoding="utf-8")
-    (repo / ".git" / "HEAD").write_text("garbage\n", encoding="utf-8")
+    head = repo / ".git" / "HEAD"
+    original = head.read_text(encoding="utf-8")
+    head.write_text("garbage\n", encoding="utf-8")
     base = project.load()
     scan = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
-    return replace(
+    config = replace(
         base, policies={**base.policies, "superpowers_docs": SUPERPOWERS}, local=replace(base.local, scan_roots=(scan,)),
     )
+    return config, lambda: head.write_text(original, encoding="utf-8")
 
 
 def _run(config, spawner, clock, kind, *, ignore_backoff=False):
@@ -152,17 +156,42 @@ def test_an_unreadable_status_comes_before_the_removal_and_every_real_command_fa
 
 
 @pytest.mark.parametrize("db", ["newer", "unrecognized"])
-def test_an_incomplete_plan_comes_before_the_removal_and_the_first_build_after_it_is_refused(
+def test_an_incomplete_plan_comes_before_the_removal_and_the_advice_never_says_to_rebuild_over_the_database(
     project, gitutil, tmp_path, clock, spawner, make_db, db,
 ):
     project.write_doc("a.md")
     _db(project, make_db, db)
-    config = _unclean_plan(project, gitutil, tmp_path)
+    config, fix_repository = _unclean_plan(project, gitutil, tmp_path)
 
     report = collect(config, clock=clock)
 
-    assert report.suggestions[0] == _blocked(db, project, PLAN_INCOMPLETE)
+    advice = report.suggestions[0]
+    assert advice == _blocked(db, project, PLAN_FATAL)
+    assert "agent-context rebuild" not in advice and "by hand" not in advice
+
+    # A user who follows it literally fixes the repository and leaves the database where it is. A rebuild is still
+    # refused for the database, which is why the advice sends them back to doctor instead of to rebuild.
+    fix_repository()
+    expected = ("failed", "schema_newer" if db == "newer" else "schema_mismatch")
+    assert _run(config, spawner, clock, "manual_rebuild") == expected
+    # That refused attempt was charged against full_sync, so the removal advice now carries the backoff sentence.
+    assert collect(config, clock=clock).suggestions[0] == f"{_open(db, project)} {REBUILD_BACKOFF}"
+
+    # Doctor's next advice is the removal; following that one works (with the flag, because of the backoff).
     _remove_by_hand(project)
+    assert _run(config, spawner, clock, "manual_rebuild", ignore_backoff=True) == ("succeeded", None)
+
+
+@pytest.mark.parametrize("db", ["newer", "unrecognized"])
+def test_the_first_build_after_a_removal_is_refused_while_the_plan_is_incomplete(
+    project, gitutil, tmp_path, clock, spawner, make_db, db,
+):
+    project.write_doc("a.md")
+    _db(project, make_db, db)
+    config, _ = _unclean_plan(project, gitutil, tmp_path)
+
+    _remove_by_hand(project)
+
     assert _run(config, spawner, clock, "manual_rebuild") == ("failed", "incomplete_run")
     assert not project.db_path.exists()
 
@@ -185,21 +214,49 @@ def test_backoff_only_appends_to_the_removal_advice_and_the_real_rebuild_after_i
 
 
 @pytest.mark.parametrize("db", ["newer", "unrecognized"])
-def test_the_chain_stops_at_the_first_failing_precondition_and_backoff_never_replaces(
+def test_the_chain_stops_at_the_first_failing_precondition_and_backoff_never_replaces_or_misleads(
     project, gitutil, tmp_path, clock, make_db, db,
 ):
     project.write_doc("a.md")
     _db(project, make_db, db)
-    config = _unclean_plan(project, gitutil, tmp_path)
+    config, _ = _unclean_plan(project, gitutil, tmp_path)
     _backoff(project, clock)
 
     both = collect(config, clock=clock)
-    assert both.suggestions[0] == f"{_blocked(db, project, PLAN_INCOMPLETE)} {REBUILD_BACKOFF}"
+    assert both.suggestions[0] == _blocked(db, project, PLAN_FATAL), "backoff would send the user to a rebuild that fails"
 
     project.layout.status.unlink()
     project.layout.status.mkdir()
     all_three = collect(config, clock=clock)
     assert all_three.suggestions[0] == _blocked(db, project, STATUS_FIRST.format(state_dir=project.state_dir))
+
+
+FATAL_CASES = {
+    "all_clear": lambda project, clock: None,
+    "status_unreadable": lambda project, clock: project.layout.status.mkdir(),
+    "backoff": lambda project, clock: _backoff(project, clock),
+}
+
+
+@pytest.mark.parametrize("plan", ["clean", "incomplete"])
+@pytest.mark.parametrize("case", sorted(FATAL_CASES))
+@pytest.mark.parametrize("db", ["newer", "unrecognized"])
+def test_a_rebuild_is_only_the_next_step_in_advice_that_removes_the_fatal_database_first(
+    project, gitutil, tmp_path, clock, make_db, db, case, plan,
+):
+    """The shared-tail audit: advice made of a head and a tail whose last command is `rebuild` must not leave a fatal
+    database in place. Whenever `rebuild` (or `--ignore-backoff`) is named, the removal comes before it."""
+    project.write_doc("a.md")
+    _db(project, make_db, db)
+    config = _unclean_plan(project, gitutil, tmp_path)[0] if plan == "incomplete" else project.load()
+    FATAL_CASES[case](project, clock)
+
+    advice = collect(config, clock=clock).suggestions[0]
+
+    command = "`agent-context rebuild"
+    if command in advice:
+        assert "remove it by hand" in advice and advice.index("remove it by hand") < advice.index(command)
+    assert ("remove it by hand" in advice) == (case in ("all_clear", "backoff") and plan == "clean")
 
 
 # --- a state directory that cannot be listed is the observed state, whatever the database is ------------------------
@@ -238,6 +295,50 @@ def test_the_state_directory_outranks_an_unreadable_status_when_both_are_broken(
 
     assert (report.state, report.reason, report.status.file) == ("failed", "state_unreadable", "unreadable")
     assert report.suggestions[0].startswith("The state directory cannot be read")
+
+
+def _running(clock, seconds):
+    return {
+        "run_id": "r1", "state": "running", "operation": "reconcile", "started_at": clock.now() - timedelta(seconds=200),
+        "heartbeat_at": clock.now() - timedelta(seconds=seconds), "status_generation": 7,
+    }
+
+
+def _damage_status(project, clock, kind):
+    if kind == "status_corrupt_parse":
+        project.layout.status.write_text("{broken", encoding="utf-8")
+    elif kind == "status_corrupt_unreadable":
+        project.layout.status.mkdir()
+    elif kind == "running":
+        write_status(project.layout, replace(StatusFile.initial(), **_running(clock, 10)))
+    elif kind == "stale_worker":
+        write_status(project.layout, replace(StatusFile.initial(), **_running(clock, 120)))
+    else:
+        failed = TrackState("failed", 1, clock.now() + timedelta(seconds=30), "transaction_failed", None, ())
+        write_status(project.layout, replace(StatusFile.initial(), **{kind.removesuffix("_failed"): failed}))
+
+
+OVERRIDDEN = {
+    "status_corrupt_parse": "status_corrupt", "status_corrupt_unreadable": "status_corrupt", "running": None,
+    "stale_worker": "stale_worker", "full_sync_failed": "full_sync_failed", "incremental_failed": "incremental_failed",
+}
+
+
+@pytest.mark.parametrize("kind", sorted(OVERRIDDEN))
+def test_a_census_failure_outranks_every_other_observed_state(project, clock, make_db, kind):
+    _db(project, make_db, "ok")
+    _damage_status(project, clock, kind)
+    before = collect(project.load(), clock=clock)
+    assert before.reason == OVERRIDDEN[kind] and before.pending_error is None
+
+    _census_error(project)
+    after = collect(project.load(), clock=clock)
+
+    assert (after.state, after.reason, exit_code(after)) == ("failed", "state_unreadable", 1)
+    assert after.pending is None and after.pending_error is not None
+    assert after.status.file == before.status.file
+    assert after.suggestions[0] == STATE_UNREADABLE.format(error=after.pending_error, state_dir=project.state_dir)
+    assert not any("agent-context reconcile" in item for item in after.suggestions)
 
 
 # --- reconcile advice and a full sync in backoff ---------------------------------------------------------------------

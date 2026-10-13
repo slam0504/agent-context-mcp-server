@@ -86,6 +86,13 @@ PLAN_INCOMPLETE_ADVICE = (
     "scan-root, ownership, or configured-source problem; use `agent-context inventory` when the discovery section "
     "does not identify it, then run `agent-context rebuild`."
 )
+# The same condition for a database that must be removed by hand first: PLAN_INCOMPLETE_ADVICE ends in "run rebuild",
+# which would fail on the database that is still there, so this one sends the operator back to doctor instead.
+PLAN_INCOMPLETE_FATAL_ADVICE = (
+    "The index cannot be replaced while the current source plan is incomplete. Fix the repository, scan-root, "
+    "ownership, or configured-source problem (use `agent-context inventory` when the discovery section does not "
+    "identify it), then run `agent-context doctor` again for the instructions for the index."
+)
 LAST_REBUILD_REFUSED_ADVICE = (
     "The last rebuild was refused because discovery or ownership was incomplete, or a source failed to enumerate. "
     "Fix that problem, then run `agent-context rebuild`."
@@ -662,7 +669,7 @@ def _remove_then_rebuild_advice(report: DoctorReport, plan: _PlanFacts, *, head:
     if blocked is not None:
         return f"{head}. {blocked}"
     if plan.unclean:
-        return f"{head}. {PLAN_INCOMPLETE_ADVICE}{_backoff_note(report, REBUILD_BACKOFF_ADVICE)}"
+        return f"{head}. {PLAN_INCOMPLETE_FATAL_ADVICE}"
     return f"{head}{open_tail}{_backoff_note(report, REBUILD_BACKOFF_ADVICE)}"
 
 
