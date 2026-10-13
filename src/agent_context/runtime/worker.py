@@ -9,10 +9,11 @@ import subprocess
 import sys
 import traceback
 from collections.abc import Sequence
+from functools import partial
 from pathlib import Path
 
 from agent_context.runtime.statefiles import SYSTEM_CLOCK, Clock, StateLayout
-from agent_context.runtime.wake import Spawner, read_token, release_own_token
+from agent_context.runtime.wake import Spawner, install_cooldown, read_token, release_own_token
 from agent_context.runtime.worklog import log_event, open_capped_log
 
 
@@ -82,12 +83,25 @@ def _work(
                 f"worker start took {elapsed:.1f}s, over wake.spawn_timeout_seconds={config.local.wake.spawn_timeout_seconds}",
             )
 
-    from agent_context.runtime.coordinator import RunRequest, run_writer
+    from agent_context.runtime.coordinator import RunRequest, run_writer, state_not_recorded
 
     if spawner is None:
         spawner = spawn_detached(("--config-dir", str(config_dir), "--local-config", str(local_config)), layout)
-    run_writer(
+    result = run_writer(
         config,
         RunRequest("worker", wait_seconds=config.local.wake.lock_wait_seconds, token_id=token_id),
         spawner=spawner, clock=clock,
     )
+    if state_not_recorded(result):
+        # The cooldown carries a new token_id, so worker_main's cleanup of this worker's own
+        # token (which runs next) cannot delete it.
+        log_event(
+            layout, clock,
+            f"the outcome could not be recorded (reason={result.reason_code} "
+            f"status_write_failed={result.status_write_failed} disposition_failed={result.disposition_failed}), "
+            f"attempting a wake cooldown of {config.local.wake.stale_seconds}s",
+        )
+        if install_cooldown(
+            layout, config.local.wake, clock=clock, own_token_id=token_id, log=partial(log_event, layout, clock),
+        ):
+            log_event(layout, clock, f"wake cooldown of {config.local.wake.stale_seconds}s installed")

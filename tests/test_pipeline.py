@@ -453,3 +453,30 @@ def test_run_inventory_reads_each_document_snapshot_exactly_once(tmp_path, write
 
     assert report.sources[0].parsed_file_count == 1
     assert calls["count"] == 1
+
+
+def _broken_repo_config(tmp_path, gitutil, *, referenced):
+    repo = tmp_path / "scan" / "repo-a"
+    gitutil.init_repo(repo)
+    scan_root = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
+    discovered = [DiscoveredSource(kind="superpowers_docs", scan_root_id="scan")] if referenced else []
+    config = _config(tmp_path, scan_roots=[scan_root], discovered_sources=discovered)
+    assert plan_run(config).discovery_complete is True, "a healthy repo is a complete discovery"
+    (repo / ".git" / "HEAD").write_text("garbage\n", encoding="utf-8")
+    return config
+
+
+@pytest.mark.parametrize("referenced", [True, False])
+def test_plan_run_discovery_complete_is_false_for_a_repo_git_rejects_whether_or_not_a_source_references_it(
+    tmp_path, gitutil, referenced,
+):
+    # Spec 3.3: a repo Git rejects gets a new git-error identity, so the repo it replaces looks gone while
+    # nothing about it is known. That is never a complete discovery, even when no source uses the scan root
+    # (an unreferenced broken scan root is incomplete the same way).
+    config = _broken_repo_config(tmp_path, gitutil, referenced=referenced)
+
+    run = plan_run(config)
+
+    assert [repo.status for repo in run.repos] == ["git_error"]
+    assert run.scan_root_errors == {} and run.discovery_complete is False
+    assert len(run.sources) == (1 if referenced else 0)

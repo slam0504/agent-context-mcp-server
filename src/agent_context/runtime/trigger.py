@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from agent_context.runtime.observe import DbState, classify_db, due_tracks, is_fatal, writer_is_running
 from agent_context.runtime.pending import create_request, pending_request_covers, pending_summary
 from agent_context.runtime.statefiles import Clock, StateLayout
-from agent_context.runtime.status import read_status_lenient
+from agent_context.runtime.status import StatusCorruptError, StatusUnreadableError, read_status
 from agent_context.runtime.wake import LaunchOutcome, Spawner, try_launch
 
 if TYPE_CHECKING:
@@ -23,20 +23,30 @@ def wake_if_due(
 ) -> LaunchOutcome | None:
     """None when nothing is due. An unreadable state directory is reported to `log` and also
     means "nothing to do now", and so does a wake lock or token that cannot be used: the next
-    trigger looks again, and a caller that has already finished a run keeps that run's outcome."""
+    trigger looks again, and a caller that has already finished a run keeps that run's outcome.
+
+    A status.json that was read but cannot be parsed is itself due work (spec 6.7): one worker
+    is started to repair it even with nothing pending, unless the index is fatal. A status.json
+    that cannot be read at all is not: its content is unknown, and only a parse failure may be
+    rebuilt."""
     try:
-        status = read_status_lenient(layout)
+        try:
+            status, corrupt = read_status(layout), False
+        except StatusUnreadableError:
+            status, corrupt = None, False
+        except StatusCorruptError:
+            status, corrupt = None, True
         db_state = classify_db(config.local.db_path)
         now = clock.now()
-        # The census parses every pending request, so the two answers that need no census come first.
+        # The census parses every pending request, so the answers that need none come first.
         if is_fatal(db_state) or writer_is_running(status, now):
             return None
-        due = due_tracks(pending_summary(layout), status, db_state, now=now)
+        due = frozenset() if corrupt else due_tracks(pending_summary(layout), status, db_state, now=now)
     except OSError as exc:
         if log is not None:
             log(f"cannot inspect pending work: {exc!r}")
         return None
-    if not due:
+    if not (corrupt or due):
         return None
     try:
         return try_launch(layout, config.local.wake, spawner, clock=clock, log=log)

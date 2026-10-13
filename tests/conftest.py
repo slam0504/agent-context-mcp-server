@@ -8,6 +8,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from hypothesis import HealthCheck, settings
+
+
+# A slow or busy machine must not fail a property test: too_slow and the per-example deadline measure the machine,
+# not the code. Everything else (max_examples, the database, the seed behaviour) stays at Hypothesis' default.
+settings.register_profile("agent-context", deadline=None, suppress_health_check=[HealthCheck.too_slow])
+settings.load_profile("agent-context")
 
 
 @pytest.fixture

@@ -123,3 +123,22 @@ def test_a_manual_source_run_for_a_hidden_repo_is_refused_up_front_and_publishes
 
     assert (refused.outcome, refused.reason_code) == ("failed", "config_error")
     assert _pending(project) == []
+
+
+def test_a_partial_run_caused_only_by_a_rejected_repo_carries_its_message_into_status_and_the_result(
+    world, project, spawner, clock, tmp_path,
+):
+    # Nothing in the configuration uses the scan root any more, so no source fails: the run is partial for
+    # the discovery alone, and the message is the only explanation (codex msg 1293, M1).
+    config, repo_id, repo = world
+    config = replace(config, local=replace(config.local, discovered_sources=()))
+    (repo / ".git" / "HEAD").write_text("garbage\n", encoding="utf-8")
+
+    result = run_writer(config, RunRequest("manual_reconcile"), spawner=spawner, clock=clock)
+
+    message = "discovery incomplete: Git rejected 1 repo(s)"
+    assert (result.outcome, result.message) == ("partial", message)
+    assert result.full_sync.failed_sources == () and result.full_sync.reason_code is None
+    track = read_status(project.layout).full_sync
+    assert (track.last_result, track.consecutive_failures, track.last_message) == ("partial", 1, message)
+    assert track.last_reason_code is None and track.failed_sources == ()

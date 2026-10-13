@@ -257,7 +257,7 @@ superpowers 文件與 `.remember/` 需要找出各個 repo，規則如下：
 - Git 只用來區分 worktree 與主要 checkout：以 canonical `git-common-dir` 分組，每組必須剛好有一個主要 checkout 才是 `ok`；只看到 worktree（主要 checkout 不在掃描範圍內）或無法唯一判定時標成 `ambiguous`，不自行選擇。同一個 common dir 被多個 scan root 觀察到時只算一個 repo。
 - repo identity 只有本機身分 `repo-local:<16 位小寫十六進位>`：取 canonical `git-common-dir` 的 SHA-256 前 16 碼，不使用原始絕對路徑。系統索引的是已在本機磁碟上的檔案，**不讀取、也不使用** git remote 或 commit 作為身分。同一個 repo 的主要 checkout 與所有 worktree 共用同一個 common dir，因此共用同一個 identity；彼此獨立的 clone 各有自己的 common dir，是不同的 repo，都可以是 `ok`，不會因為來源相同而標成 `ambiguous`。
 - identity 只在 canonical common dir 不變時穩定；搬移 repo 會得到新的 identity 與新的 source，舊的 source 只能在一次完整且沒有錯誤的 discovery 之後才移除。
-- 有 `.git` 但 Git 指令失敗的目錄標成 `git_error`，identity 為 `git-error:<canonical 路徑的 SHA-256 前 16 碼>`。它不會成為成功的 `project_id`、不設定 alias，也不與 `repo-local` 合併。reconciliation 不得因為 `git_error` 刪除先前已索引的資料；只有在 Git 恢復正常、而且完成一次完整且沒有錯誤的 discovery 之後，才以新的結果取代。
+- 有 `.git` 但 Git 指令失敗的目錄標成 `git_error`，identity 為 `git-error:<canonical 路徑的 SHA-256 前 16 碼>`。它不會成為成功的 `project_id`、不設定 alias，也不與 `repo-local` 合併。reconciliation 不得因為 `git_error` 刪除先前已索引的資料；只有在 Git 恢復正常、而且完成一次完整且沒有錯誤的 discovery 之後，才以新的結果取代。只要有任何 repo 被 Git 拒絕，這次 discovery 就不完整，不論目前的設定中有沒有 source 使用它所在的 scan root：`reconcile` 的結果為 `partial`；不移除因 Git 錯誤而無法列舉、或因 discovery 不完整而不在本次 plan 中的 source 及其既有文件，也不刪除 manifest 列。其他成功列舉的 source 仍照常更新，包含刪除其中已消失的文件；`rebuild` 拒絕執行，保留既有的 DB。首次建置與舊版 schema 的升級也是 `rebuild`，所以同樣受影響：只要有任何 repo 被 Git 拒絕，尚無 DB 時不會建立，舊版 DB 也不會升級；Git 恢復正常並完成一次沒有錯誤的 discovery 之前，DB 會維持不存在或舊版的狀態。
 - 兩個不同的 canonical 位置算出相同的 hash 時，discovery 直接失敗並列出兩個位置，不合併。
 - discovered source 的 `source_root_id` 使用固定的 tag 段落：`{kind}:repo:repo-local:<hash>`、`{kind}:repo:git-error:<hash>`、`{kind}:scan-root-error:<scan_root_id>`；每個 repo 剛好對應一個 source，所有 `source_root_id` 在一次盤點中必須唯一。
 - reconciliation 保存 discovery manifest，記錄 `first_seen`、`last_seen`、repo identity、common dir 與主要 checkout。
@@ -543,7 +543,7 @@ Golden test 使用正規化後的 logical identity。同一台機器上的等價
 | `reconcile [--source <id>...] [--ignore-backoff] [--wait N]` | 是 | 列舉來源並補齊差異；`--ignore-backoff` 只能手動使用 |
 | `rebuild [--ignore-backoff] [--wait N]` | 是 | 全量重建（5.5） |
 | `inventory` | 否 | metadata 盤點（2.8） |
-| `doctor` | 否 | 唯讀健康檢查：observed state 與原因、兩條 track 的狀態、下次重試時間、pending work 摘要（含損壞的 pending 檔案）、建議指令、discovery 變化；輸出明列 observed state，exit code 見下方 |
+| `doctor` | 否 | 唯讀健康檢查：observed state 與原因、兩條 track 的狀態、下次重試時間、pending work 摘要（含損壞的 pending 檔案）、建議指令、discovery 變化；另顯示 `status_generation`、wake token 與冷卻 token、worker log 的近期紀錄，以及各 source root 的列舉時間；輸出明列 observed state，exit code 見下方 |
 | `search` | 否 | 與 MCP 相同的查詢 |
 | `get` | 否 | 與 MCP 相同的取得正文 |
 
@@ -554,6 +554,16 @@ Golden test 使用正規化後的 logical identity。同一台機器上的等價
 DB 為 fatal（6.3）時，手動 `reconcile`／`rebuild` 不執行，以 `outcome: failed`、`reason_code: schema_newer` 或 `schema_mismatch` 回報，exit 1，輸出的 JSON 帶有人工處理指示。這個指令沒有完成使用者要求的事，而且需要人工處理，所以不能以 exit 0 回報。
 
 `doctor` 的 exit code：observed state（6.7）為 `clean`、`running`、`requested` 時為 0；`failed`、`unavailable` 時為 1；設定檔錯誤為 2；identity invariant 違反為 3。JSON 與文字輸出都明列 observed state；需要「只接受 clean」的腳本應讀輸出中的 state 欄位，不能只看 exit code。
+
+`doctor` 是 reader（6.7）：不取得 writer lock 與 wake guard lock，不建立也不修改任何狀態檔，不寫 log，也不建立不存在的 `state_dir`；DB 只以 6.7 規定的方式探測。其他程序持有任一 lock 時 `doctor` 照常完成。狀態檔或 DB 有問題（`status.json` 損壞或讀不到、wake token 損壞、request 損壞、DB 不存在、外來或較新的 DB、被手動改到欄位值不是預期文字的 DB）時，一律寫進報告，指令不會因此中斷（檔案類型在檢查與開啟之間被同時換掉的競爭窗口除外）。報告包含：
+
+- wake token：標明年齡與剩餘時間。未過期的一般 token 表示有 worker 負責處理；未過期的冷卻 token（6.4）表示沒有 worker 在處理，剩餘時間是 `wake.stale_seconds` 減去年齡，並建議檢查 `state_dir` 的權限、檔案系統與 I/O，待冷卻期滿後再重試。已過期的 token 標為過期，下一次觸發會取代它。`wake.token` 路徑本身是目錄時（符號連結指向目錄不算，FIFO 與裝置也不算，launcher 會取代它們），launcher 無法在該處建立 token，自動啟動的 detached worker 因此都起不來，每次 hook 重試。報告以欄位 `wake_token_error`（JSON）與一行 `wake.token is a directory; launchers cannot install a token, so automatic detached workers cannot start`（文字）標明，其他情況為 null；wake token 的狀態、observed state 與 exit code 不變，手動 `reconcile`／`rebuild` 不受影響。
+- worker log：僅讀取 `logs/worker.log` 尾端有上限的一段，列出最近的 spawn 逾時、冷卻與修復紀錄。`logs/worker.log` 存在但（解析符號連結之後）不是一般檔案時（FIFO、裝置、目錄、指向 `/dev/null` 的符號連結等），launcher 無法開啟它作為 detached worker 的輸出，自動啟動的 detached worker 因此都起不來，每次 hook 重試，卻沒有任何 log 可看。報告以欄位 `worker_log_error`（JSON）與一行 `worker.log is not a regular file; automatic detached workers cannot start`（文字）標明。這個欄位在 worker.log 是一般檔案、不存在（含指向不存在目標的符號連結，開啟時會建立目標）或無法檢查時為 null，無法判斷時不下結論。它不改變 observed state 與 exit code，近期紀錄維持為空；手動 `reconcile`／`rebuild` 不啟動 detached worker，不受影響。
+- `status.json`：只有 DB 狀態為 `ok` 時，無法解析與讀不到內容才依 6.7 觀察為 `failed`／`status_corrupt`；DB 不可用時依 6.7 的判定順序維持 `unavailable`，報告的 `status.file` 仍標出是損壞或讀不到。無法解析時，建議等待自動啟動的 repair worker，或執行 `agent-context reconcile` 立即修復；讀不到內容（I/O 或權限錯誤，或該路徑不是一般檔案）時，說明 writer 不會覆寫它，應檢查權限與檔案系統，並確認該路徑是一般檔案。
+- 狀態目錄本身無法列舉（例如 pending 目錄不是目錄，或沒有讀取權限）時，報告 `failed`，原因為 `state_unreadable`，exit 1；這個原因只出現在 `doctor`，而且優先於 6.7 判定表的每一列，包含 DB 不可用的 `unavailable`（`db_state` 欄位仍標出 DB 的狀態，`pending` 為 null，原因在 `pending_error`）。第一個建議是修復狀態目錄；修好之前不建議任何會寫入的指令。
+- 建議指令不建議報告已經顯示會失敗的指令。凡是建議會寫入的指令（`rebuild`、`reconcile`，或人工移除 DB 之後 `rebuild`）的建議，都依相同的順序檢查前提，第一個不成立的前提決定建議內容：(1) 狀態目錄無法列舉；(2) `status.json` 讀不到（任何寫入的程序都以 `state_io_failed` 結束，`--ignore-backoff` 也沒有用）；(3) 目前的 source plan 已知不完整（只適用於以 `rebuild` 或首次建置收尾的建議；DB 為 `ok` 時的 `reconcile` 不受阻擋，結果為 `partial`）；(4) `full_sync` 仍在退避期限內時，建議改帶 `--ignore-backoff`（只附加，不取代其他建議）。DB 為較新版本或無法辨識時，先建議改用較新的版本，或先確認該檔案的來源；前提都成立時，才建議人工移除 DB 後 `rebuild`，否則先指出尚未成立的前提；其中 source plan 不完整時，建議只說要先修好 source plan，再執行 `doctor` 取得下一步，DB 還在的時候不建議 `rebuild`，也不附加 `--ignore-backoff`。
+- discovery（3.3）：`doctor` 每次執行都重新做 discovery，不快取，並與 DB 的 repo manifest 比對，列出新增、消失、歸屬改變（所屬的 scan root 或相對路徑不同）與 `ambiguous` 的 repo。DB 尚未寫入過 manifest 時回報「尚無 baseline」，不把任何 repo 報成新增；manifest 非空，或已完成過一次乾淨的同步（即使沒有任何 repo）時才有 baseline；DB 不可用時回報無法比對。任何 scan root 讀不到，或 Git 拒絕任何一個 repo 時，這次 discovery 不完整，不判定消失（3.3），並列出讀不到的 scan root 與被 Git 拒絕的 repo。被 Git 拒絕的 repo 不算新增、歸屬改變或 `ambiguous`，也不改變 observed state 與 exit code；manifest 中因 Git 拒絕而記錄的列不是 repo，永遠不算消失。`ambiguous` 的 repo 不依賴 baseline，一律列出。discovery 違反 identity invariant 時報告仍然輸出，exit code 為 3。
+- 輸出編碼：文字與 JSON 輸出中的 lone surrogate code point 一律替換為 U+FFFD，其他 Unicode 原樣保留，stdout 為嚴格 UTF-8 時也能完整輸出。
 
 ### 6.2 `index --paths`（PostToolUse 路徑）
 
@@ -690,26 +700,31 @@ track 歸屬：可解析的 request、損壞的 request、損壞的 marker、檔
 
 1. Writer 完成工作後先釋放 lock。
 2. 釋放後重新列出 `dirty/`、`requests/pending/` 與遺留的 `processing/*`。
-3. 依 6.3 的到期判定：DB 不是 fatal，且有對應 track 已過退避期限（6.8）的 pending work 時，依下方的 wake token 規則啟動 detached worker。最後的 status 寫入失敗或套用處置失敗（6.6）時，本次不做這項喚醒，等下一次外部觸發。
+3. 依 6.3 的到期判定：DB 不是 fatal，且有對應 track 已過退避期限（6.8）的 pending work，或 `status.json` 無法解析（6.7）時，依下方的 wake token 規則啟動 detached worker。最後的 status 寫入失敗或套用處置失敗（6.6）時，本次不做這項喚醒，等下一次外部觸發。
 
-任何在步驟 2 之前出現的 marker 或 request 會被這次檢查看到；在步驟 2 之後出現的，其 launcher 在寫完檔案後才做喚醒判斷，此時 writer 已釋放 lock，launcher 依下方的 wake token 規則自行啟動 worker，或發現已有未過期的 token，由該 worker 負責：該 worker 取得 lock 後會處理它，等待逾時時會重新列出 pending work（見下方「Worker」）。退避期限內的工作除外，留待期限過後的下一次觸發（6.8）。因此 pending work 不會在沒有任何程序負責的情況下留下。
+任何在步驟 2 之前出現的 marker 或 request 會被這次檢查看到；在步驟 2 之後出現的，其 launcher 在寫完檔案後才做喚醒判斷，此時 writer 已釋放 lock，launcher 依下方的 wake token 規則自行啟動 worker，或發現已有未過期的 token，由該 worker 負責：該 worker 取得 lock 後會處理它，等待逾時時會重新列出 pending work（見下方「Worker」）。退避期限內的工作除外，留待期限過後的下一次觸發（6.8）；喚醒冷卻（見下方）期間內也一樣，沒有 worker 在處理，pending work 刻意留到冷卻期滿後的下一次觸發。除這兩種有明確期限的等待之外，pending work 不會在沒有任何程序負責的情況下留下。
 
 **Wake token 避免重複啟動**
 
-`state/wake.token` 表示「已有 worker 負責處理 pending work」。為了避免舊 worker 刪到新 worker 的 token，token 具有所有權，所有建立、過期取代與刪除動作都必須在 guard lock 內完成：
+`state/wake.token` 表示「已有 worker 負責處理 pending work」；冷卻 token（見下方）例外，它表示沒有 worker 在處理，只是在冷卻期間內暫不啟動新的 worker。為了避免舊 worker 刪到新 worker 的 token，token 具有所有權，所有建立、過期取代與刪除動作都必須在 guard lock 內完成：
 
-- Token 內容：`token_id`（隨機值）、`owner_pid`、`created_at`。
+- Token 內容：`token_id`（隨機值）、`owner_pid`、`created_at`；冷卻 token（見下方）另帶 `cooldown: true`，欄位不存在或為 false 就是一般的 worker token。
 - Token 寫入在 guard lock 內以「寫入暫存檔再 rename 成 `wake.token`」完成，確保讀者只會看到完整內容。若程序中途結束留下無法解析、欄位不完整，或 `created_at` 沒有 UTC offset 的 token，下一個 launcher 在 guard lock 內視其為失效並直接取代。
 - Guard lock：`state/wake.lock`，與 writer lock 分開，只在讀取並修改 `wake.token` 的極短期間持有。依用途有不同的等待規則：
   - **Launcher 的啟動嘗試**（hook、writer 釋放後重新檢查）：最多等 `guard_wait_ms`（預設 50 ms），取不到就放棄這次啟動，pending work 保留，由下一次觸發處理。
   - **持有 token 的 worker 清理自己的 token**：這是必要清理，不得在 50 ms 後放棄。worker 以短間隔重試取得 guard lock，直到刪除自己的 token，或確認 `wake.token` 已被其他 `token_id` 取代（或已不存在）為止。否則留下未過期的舊 token，會讓後續 launcher 誤以為已有 worker 待命而不啟動。
 - **啟動 worker**：在 guard lock 內讀取 `wake.token`。
   - 不存在：寫入新 token（新的 `token_id`），釋放 guard lock 後啟動 detached worker，並以參數把 `token_id` 傳給 worker。
-  - 存在且未過期：不啟動。
+  - 存在且未過期：不啟動；未過期的是冷卻 token 時，回報原因為「冷卻中」，與「已有 worker 負責」（未過期的一般 token）區分。
   - 存在且已過期（`created_at` 超過 `stale_seconds`）：以新 token 取代，再啟動 worker。
 - **刪除 token**：一律在 guard lock 內讀取 `wake.token`，只有 `token_id` 等於自己持有的值時才刪除；不相等表示 token 已被取代，不做任何動作。
 - **Worker**：以設有上限的方式等待 writer lock（`lock_wait_seconds`）。取得 lock 後依上述規則刪除自己的 token，再處理 pending work，最後依上方流程釋放並重新檢查。等待逾時時：先依上述規則刪除自己的 token，再重新列出 pending work；DB 不是 fatal 且有對應 track 已過退避期限的工作時，再做一次完整的 wake token 規則（同樣受 `guard_wait_ms` 限制），然後結束，pending work 保留。這一步避免「釋放 lock 的 writer 看到舊 token 而不啟動，緊接著等待中的 worker 逾時並刪除 token」造成 pending work 無人負責。
 - **啟動失敗**：launcher 啟動 detached worker 失敗時，只能依上述規則刪除自己剛建立的 token。
+- **喚醒冷卻**：狀態目錄持續不可用時，worker 無法把結果持久記錄下來（沒有 `next_retry_after` 可以擋住下一次觸發），每次 hook 都會再啟動一個 worker 重試。因此 detached worker 在執行結束時，若符合下列任一項（6.6），就在 guard lock 內留下一個冷卻 token：狀態目錄 I/O 失敗（`state_io_failed`）、開始時或最後的 status 寫入失敗，或套用處置中途失敗。
+  - 冷卻 token 使用新的 `token_id`，並在 worker 清理自己原本的 token 之前寫入，所以原 worker 的清理不會刪掉它；存活規則與一般 token 相同（`created_at` 與現在相差剛好 `stale_seconds` 仍有效，超過才失效，失效後可被取代並啟動 worker）。
+  - 已有另一個未過期的 token 時不覆蓋；worker 自己的原 token（執行在取得 writer lock 之前就失敗時還沒被釋放）則由冷卻 token 取代。
+  - 寫入或 guard lock 失敗只寫 log，不改變這次執行的結果，也不啟動另一個 worker，沒有備用檔案。
+  - 只有 detached worker 會寫入冷卻；手動指令直接回報實際的失敗。冷卻不寫入任何 track，不改變 `consecutive_failures` 或 `next_retry_after`，與 6.8 的退避各自獨立；期滿後下一次觸發照常判斷是否啟動 worker。
 - 被暫停後恢復的舊 worker，即使 token 已被取代，仍可能取得 writer lock 並處理 pending work；writer lock 保證同一時間只有一個 writer，因此不影響正確性。
 
 設定值：
@@ -784,8 +799,11 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關�
 
 - 開始時寫入 `running` status 失敗：不執行任何同步核心，outcome 為 `failed`、`reason_code: state_write_failed`，回報中標明是開始時的 status 寫入失敗，本次結束後不做 6.4 的喚醒。
 - 最後的 status 寫入失敗，或套用處置中途失敗：outcome 仍依下方的合併規則由同步核心的結果決定（不把已 commit 的 DB 變更改報成失敗），但本次結束後不做喚醒，等下一次外部觸發復原；已套用的處置不回退，其餘檔案留在 `processing/`，並寫入 log。
+- 修復損壞 `status.json` 的寫入失敗（6.7）：視為開始時的 status 寫入失敗，同樣不執行任何同步核心，也不移動任何 pending 或 `processing/` 檔案。
 - 其他狀態目錄的 I/O 失敗（建立目錄或 request、開啟 lock、讀取 `status.json`、列舉 pending、放回遺留檔案、認領）：不執行任何同步核心，outcome 為 `failed`、`reason_code: state_io_failed`，回報中不標示 status 寫入失敗（沒有任何 status 寫入失敗），本次結束後不做喚醒。`status.json` 讀取失敗（讀不到，而不是解析失敗）時，必須在動任何 pending 或 `processing/` 檔案之前結束，包括不放回上一個 writer 遺留的 `processing/` 檔案。
 - 同步核心丟出它沒有轉成結果的未預期例外（例如 `db_path` 的上層目錄不存在或不可寫）：該階段視為已執行且 `failed`，`reason_code: internal_error`。依 6.8 對該階段所屬的 track 記一次失敗並設定退避，認領的工作放回 pending，status 回到 `idle`（不停在 `running`），完整的錯誤堆疊寫入 log。指令以 `failed`（exit 1）結束並印出 JSON，不輸出錯誤堆疊。結束後的重新檢查照一般規則：該 track 已在退避期限內，不會立刻再喚醒 worker。
+
+上述的狀態目錄 I/O 失敗、任何一次 status 寫入失敗，以及處置套用失敗，都表示這次執行無法把結果持久記錄在狀態目錄，下一次觸發很可能以同樣方式失敗；detached worker 因此依 6.4 留下喚醒冷卻。
 
 **合併 outcome**：一次執行可能包含 full-sync 與 marker 兩個階段，每個階段的狀態為「已執行」（帶有上方的結果分類）、`skipped_backoff`（仍在退避期限內）、`skipped_unavailable`（因 DB 狀態而不能執行，原因為 `no_index`、`schema_mismatch` 或 `schema_newer`），或 `not_needed`（沒有工作）。「主要階段」：手動 `reconcile`／`rebuild` 為 full-sync 階段，手動 `index --paths` 為 marker 階段，detached worker 沒有主要階段。對外 outcome 依序套用第一條成立的規則：
 
@@ -817,7 +835,7 @@ incremental 的結果只依本次認領的目標路徑判定；與目標無關�
 
 Writer 以原子方式更新 `state/status.json`，內容包含：`run_id`、`state`（`idle`／`running`）、`operation`、`started_at`、`heartbeat_at`、`status_generation`，以及 `full_sync`、`incremental` 兩條 track 各自的 `last_result`、`consecutive_failures`、`next_retry_after`、失敗原因（`full_sync` 另有 `failed_sources`）。不能只靠 PID 判斷 worker 是否存活。
 
-`status_generation` 只在 writer 寫入狀態轉換時遞增（開始執行、結束並寫入結果）；heartbeat 更新**不**遞增。
+`status_generation` 只在 writer 寫入狀態轉換時遞增（開始執行、結束並寫入結果）；heartbeat 更新**不**遞增。它只在同一份有效的 status 內單調遞增；損壞後重建會開啟新的世代（見下方）。
 
 兩條 track 的 `last_result` 只由各自的工作更新，規則見 6.6。
 
@@ -843,7 +861,13 @@ Writer 以原子方式更新 `state/status.json`，內容包含：`run_id`、`st
 
 Reader（hook、MCP、search CLI）只能讀 status、request 與 marker，**不能**嘗試取得 flock，也不能改寫任何狀態檔；若用 flock 檢查是否有 writer，reader 短暫持有 lock 的瞬間會讓真正的 writer 因取不到 lock 而延後。`stale_worker` 只是唯讀判斷，下一個真正取得 writer lock 的程序負責復原 `processing/*`、更新正式狀態並執行重試。Heartbeat 逾時門檻必須高於正常更新間隔，並在實際的睡眠與喚醒情境中測試。
 
-`status.json` 無法解析時，reader 回報 `failed`／`status_corrupt`，不改動任何檔案；只有取得 writer lock 的程序能以初始狀態重建它並寫入 log。`doctor` 在這個狀態下 exit 1。
+`status.json` 無法解析（讀得到內容，但解析失敗）時，reader 回報 `failed`／`status_corrupt`，不改動任何檔案；`doctor` 在這個狀態下 exit 1。只有取得 writer lock 的程序能修復它：
+
+- 修復發生在取得 lock 之後、放回遺留的 `processing/` 檔案、盤點 pending work 與任何階段之前，不論這次執行有沒有工作：以原子寫入的方式寫出重建的 status，兩條 track 都回到初始狀態，並在 log 說明原有的退避資訊因檔案損壞而無法保留。修復不算 `full_sync` 也不算 `incremental` 的失敗，兩條 track 的 `consecutive_failures` 都不增加。
+- 重建後的 `status_generation` 以重建當下的 UTC Unix epoch 微秒數作為 seed（不是秒，也不從 1 重新開始），之後每次狀態轉換照常加 1。重建開啟新的世代，seed 極可能與先前的值不同，但不保證大於損壞前無法讀取的舊值。不從 1 重新開始，是因為這會重複使用 reader 已經通知過的 `notice_key`。seed 低於 JSON 的安全整數上限（2^53 − 1）。
+- 修復的寫入失敗，視為開始時的 status 寫入失敗（6.6）：不執行任何同步核心，pending 與 `processing/` 的檔案都不動。
+- 讀不到內容（EIO、EACCES 等讀取失敗）不是損壞：內容未知，不得重建或覆寫（否則會忘記所有退避），依 6.6 的 `state_io_failed` 處理。讀取失敗本身不是需要修復的工作，不會單獨喚醒 worker；若另有已到期的 pending work，仍會依一般的到期判定喚醒；此時沒有可用的退避資訊，兩條 track 都視為已到期。
+- 自動喚醒（6.4）：`status.json` 無法解析、而且 DB 不是 fatal 時，即使沒有 pending work，也依一般的 wake token 與冷卻規則啟動一個 worker 來修復。DB 為 fatal 時不自動喚醒，但手動指令取得 writer lock 時仍會修復。修復之後這個條件消失，不會再喚醒。
 
 **唯讀探測的檔案副作用**：reader 與 launcher 判定 DB 狀態時，採用兩階段判定：先以 immutable 連線只確認主檔是否帶有本工具的 `meta`，再以 `mode=ro` 連線讀取 schema version 與 journal mode。保證如下：
 
@@ -872,6 +896,7 @@ delay = min(base_delay * 2^(consecutive_failures - 1), max_delay)
 - 手動 `index --paths` 取得 lock 時，若 `incremental` 仍在退避期限內，只留下 marker，不處理，回報 `deferred`／`backoff`。
 - 系統沒有計時器：退避期限到了之後，要等下一次 PostToolUse、`UserPromptSubmit` 或 SessionStart 觸發才會啟動 worker。
 - 自動事件不能帶 `--ignore-backoff`。
+- 喚醒冷卻（6.4）不是退避：它不改變任何 track 的 `consecutive_failures` 或 `next_retry_after`，與退避期限各自獨立判斷；冷卻期間內的自動觸發不啟動 worker。
 - 手動執行 `agent-context reconcile --ignore-backoff` 或 `agent-context rebuild --ignore-backoff` 可以略過等待；在同一次持有 lock 的期間，`full_sync` 與後續 marker 階段的 `incremental` 兩條 track 都略過退避。`index --paths` 沒有這個旗標。
 - 時鐘不一致：`next_retry_after` 比現在晚超過 `max_delay`（時鐘回撥或損壞的未來時間戳）時視為已到期；剛好等於 `max_delay` 仍未到期。未來的時間戳本身不增加失敗次數。
 
@@ -891,7 +916,7 @@ Detached process 的要求：
 
 ### 6.10 已知限制
 
-Codex 這側沒有 hook，Codex 來源只會在 Claude 觸發 SessionStart 或手動執行 reconcile 時更新。`doctor` 顯示各 root 距離上次 reconcile 的時間。
+Codex 這側沒有 hook，Codex 來源只會在 Claude 觸發 SessionStart 或手動執行 reconcile 時更新。`doctor` 顯示各 source root 距離上次列舉的時間（尚未列舉過的 root 標示為尚未列舉）。
 
 ---
 
@@ -1249,6 +1274,8 @@ eval/
   - Plan 2b 最終審查後的補充：6.6 新增 `internal_error`（同步核心丟出未預期的例外）：該階段記一次 `failed` 並設定退避、認領的工作放回、status 回到 `idle`、錯誤堆疊寫入 log，指令以 `failed`（exit 1）結束；status 寫入發生任何錯誤（不只 I/O 錯誤）都依 `state_write_failed` 處理。
   - Plan 2b Part B 程式碼審查後的補充（codex-reviewer）：6.9 第 1 步由「建立 request」改為「確保有一筆 pending request 涵蓋這次需求」，已有涵蓋的 pending request 時不重複建立，`processing/` 內的 request 不算涵蓋，使 fatal DB 或持續部分失敗時連續的 SessionStart 不會讓 request 無限累積。
   - Plan 2b Part B 文件同步後的補充：6.7 規定寫入 `status.json` 的每個自由文字欄位，其中的 lone surrogate code point 在序列化時一律替換為 U+FFFD，其他 Unicode 原樣保留；原本只在 `internal_error` 的訊息上處理，現在涵蓋所有自由文字欄位。
+  - Plan 2b Part C 審查後的補充（codex-reviewer）：6.7 規定無法解析的 `status.json` 由下一次取得 writer lock 的執行在做任何其他事之前修復，不論有沒有工作；兩條 track 回到初始狀態且不算失敗，重建後的 `status_generation` 以 UTC Unix epoch 微秒數作為 seed 而不是從 1 重新開始；讀不到內容不是損壞，不得重建，也不會單獨喚醒 worker；無法解析且 DB 不是 fatal 時，沒有 pending work 也會啟動一個 worker 修復。6.4、6.6、6.8 新增喚醒冷卻：detached worker 的執行因狀態目錄 I/O 失敗、status 寫入失敗或處置套用失敗而無法持久記錄結果時，留下帶 `cooldown` 標記的 token，期間內 launcher 不啟動 worker，不改變任何 track；冷卻期間沒有 worker 在處理 pending work，6.4 因此把冷卻與退避並列為 pending work 可以有期限地等待的兩種情況。
+  - Plan 2b Part C（`doctor`）的補充：6.1 明定 `doctor` 的內容（`status_generation`、wake token 與冷卻分開顯示、worker log 中最近的 spawn 逾時、冷卻與修復紀錄、各 source root 距離上次列舉的時間），以及 `doctor` 作為 reader 不取得 lock、不寫任何檔案，狀態有問題時寫進報告而不是讓指令中斷；discovery 變化的判定（新增、消失、歸屬改變、`ambiguous`；尚未寫入過 manifest 時尚無 baseline，manifest 非空或已完成過乾淨的同步（即使沒有任何 repo）時才有 baseline，scan root 讀不到或 Git 拒絕 repo 時不判定消失）；狀態目錄無法列舉時的 `state_unreadable`；`logs/worker.log` 不是一般檔案、`wake.token` 本身是目錄時，分別以 `worker_log_error`、`wake_token_error` 標明自動啟動的 detached worker 無法啟動。輸出中的 lone surrogate code point 替換為 U+FFFD。3.3 明定任何被 Git 拒絕的 repo 都使 discovery 不完整，不論有沒有 source 使用它所在的 scan root（`reconcile` 為 `partial`，不移除無法列舉或不在本次 plan 中的 source 及其文件與 manifest 列，其他成功列舉的 source 照常更新；`rebuild` 拒絕執行，首次建置與舊版 DB 的升級也因此不進行，直到 Git 恢復正常並完成一次沒有錯誤的 discovery）。6.1 明定只有 DB 狀態為 `ok` 時，損壞或讀不到的 `status.json` 才觀察為 `failed`／`status_corrupt`（DB 不可用時維持 `unavailable`，`status.file` 仍標出），讀不到也涵蓋該路徑不是一般檔案。6.1 另明定 `doctor` 的 `state_unreadable` 優先於所有其他狀態（包含 `unavailable`），以及建議指令檢查前提的順序（狀態目錄、`status.json`、source plan、退避）。6.10 改為各 source root 距離上次列舉的時間。
 
 - v3.6（2026-10-08）：依真實資料量測結果修正（使用者決定）。
   - 3.7：ownership resolver 指紋的拓撲部分，從「整個 slug index」縮小為「該文件自己的 `claude_slug` 對應的 slug」。每列納入 canonical 目錄字串；pre-read slug 與 `parse()` 的 hint 共用同一個 adapter 方法，每個 adapter 都要明確實作（codex-reviewer msg 993）。v3.5 的做法在真實資料上，每次執行都要對約 20,000 個目錄執行 git（約 505 秒）；這只涉及被引用的 slug，正確性不變。

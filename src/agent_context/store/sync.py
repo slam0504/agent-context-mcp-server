@@ -456,6 +456,24 @@ def _run_incomplete(run: PlannedRun) -> bool:
     return not run.discovery_complete or not run.ownership_complete
 
 
+def _incomplete_message(run: PlannedRun) -> str:
+    """Why `_run_incomplete(run)` holds, for a partial run that has no failed source to point at. Counts only, in a
+    fixed order (discovery, then ownership), so the text is deterministic and carries no path. A cause without a
+    count of its own keeps the plain words."""
+    parts: list[str] = []
+    if not run.discovery_complete:
+        causes = []
+        rejected = sum(1 for repo in run.repos if repo.status == "git_error")
+        if rejected:
+            causes.append(f"Git rejected {rejected} repo(s)")
+        if run.scan_root_errors:
+            causes.append(f"{len(run.scan_root_errors)} scan root(s) unreadable")
+        parts.append("discovery incomplete" + (f": {', '.join(causes)}" if causes else ""))
+    if not run.ownership_complete:
+        parts.append("ownership incomplete" + (f": {len(run.slug_index_errors)} slug index error(s)" if run.slug_index_errors else ""))
+    return "; ".join(parts)
+
+
 def _record_observed_manifest(
     conn: sqlite3.Connection, run: PlannedRun, plans: Sequence[SourcePlan], enum_results: dict[str, EnumerationResult]
 ) -> None:
@@ -627,10 +645,13 @@ def reconcile_locked(
     else:
         outcome = "succeeded"
 
+    # With no enumerated source failing, the incomplete discovery or ownership is the only cause, and nothing else
+    # in the result says so (failed_sources stays as it is: it names sources, not causes).
+    message = _incomplete_message(run) if incomplete and not failed_source_ids and not unresolved_sources else None
     return RunResult(
         outcome=outcome, reason_code=None, documents_written=documents_written, documents_deleted=documents_deleted,
         ingest_errors=ingest_errors_count, failed_sources=failed_sources, clean=clean,
-        index_generation=new_generation, message=None, skipped_sources=skipped_sources,
+        index_generation=new_generation, message=message, skipped_sources=skipped_sources,
     )
 
 
