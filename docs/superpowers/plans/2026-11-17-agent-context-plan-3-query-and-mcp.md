@@ -536,11 +536,11 @@ def test_concurrent_writer_snapshot_via_cli(...)   # spec 8.2 並行第一項：
 ### Task 8：MCP SDK optional extra
 
 **Files:**
-- Modify: `pyproject.toml`（`[project.optional-dependencies] mcp = ["mcp>=<Task 0 實測版本>,<<下一個 major>"]`）
+- Modify: `pyproject.toml`（`[project.optional-dependencies] mcp = ["mcp>=2.3,<3"]`；Task 0 實測為 mcp 2.3.0，見 `eval/local/plan3-mcp-sdk-check.md`）
 - Test: `tests/test_mcp_sdk_available.py`
 
-- [ ] **Step 1:** 寫測試 `test_mcp_extra_is_importable`（`pytest.importorskip("mcp")` 之後 import `FastMCP`）與 `test_core_import_does_not_load_mcp`（子程序 import `agent_context.cli`、`agent_context.query`，`"mcp"` 不在 `sys.modules`）。
-- [ ] **Step 2:** 修改 `pyproject.toml`，版本下限填 Task 0 的實測版本、上限為下一個 major。
+- [ ] **Step 1:** 寫測試 `test_mcp_extra_is_importable`（`pytest.importorskip("mcp")` 之後 `from mcp.server.mcpserver import MCPServer`；mcp 2.x 已把 v1 的 `FastMCP` 改名為 `MCPServer`）與 `test_core_import_does_not_load_mcp`（子程序 import `agent_context.cli`、`agent_context.query`，`"mcp"` 不在 `sys.modules`）。
+- [ ] **Step 2:** 修改 `pyproject.toml`，加入上述 extra。
 - [ ] **Step 3:** 兩個正式 venv 以 `<venv>/bin/python -m pip install -e '.[mcp]'` 安裝（這一步才改動正式環境）後跑上述測試 PASS。
 - [ ] **Step 4:** Commit：`Add the MCP SDK as an optional extra pinned to the version checked on 3.13 and 3.14`
 
@@ -554,7 +554,7 @@ def test_concurrent_writer_snapshot_via_cli(...)   # spec 8.2 並行第一項：
 **Interfaces:**
 - Consumes: Task 3、5、6；`load_config`、`load_ranker_config`
 - Produces:
-  - `build_server(config: AppConfig, ranker: RankerConfig, *, clock: Clock) -> FastMCP`
+  - `build_server(config: AppConfig, ranker: RankerConfig, *, clock: Clock) -> MCPServer`（`mcp.server.mcpserver`；2.x 的 tool 結果欄位為 snake_case，例如 `is_error`；回傳 `dict` 時內容以 JSON 文字放在 `content`，測試以此解析）
   - Tool `search_context(query: str, scope: Literal["default","all"] = "default", cwd: str | None = None, project: str | None = None, source_kinds: list[str] | None = None, limit: int = 10) -> dict`（`mode="manual"`）
   - Tool `get_context(source_root_id: str, relative_path: str, start_line: int | None = None, end_line: int | None = None, max_chars: int = 20000, scope: Literal["default","all"] = "default", cwd: str | None = None, project: str | None = None) -> dict`（`mode="manual"`）
   - 成功回應：`results`（search）或 `document`＋`segments`＋`requested_range`＋`covered_range`＋`truncated`（get）、`freshness`（7.5 的六個欄位加 `stale`）、`project_context`（`source`、`project_ids` 排序後的 list、`trusted`）、`scope`、`ranker_version`、`like_truncated`、`broader_scope_matches`；不含 `canonical_path`。
@@ -697,6 +697,7 @@ def test_must_not_return_violation_is_counted(...)
 
 ## 修訂紀錄
 
+- r3.1（2026-11-17）：依 Task 0 SDK 探測結果，把 Task 8、9 的 `FastMCP` 改為 mcp 2.x 的 `MCPServer`，extra 固定為 `mcp>=2.3,<3`。Task 0 Step 3 的 (a)、(b) 描述保留原文，作為當時的探測指示。
 - r3（2026-11-17）：依 r2 審查修正。
   - P1：`get` 契約改為回傳帶原始行號的索引片段（`segments`），不宣稱能還原原文；新增全空白中段被略過的反例測試。rg 基線改為逐 chunk 搜尋再聚合到文件（Task 6、Task 11、D10）。
   - SDK 探測改以固定 interpreter 新建暫存 venv、一律用 `python -m pip`，並以前後 `pip freeze` 確認正式 venv 未變動（Task 0、Task 8）。
