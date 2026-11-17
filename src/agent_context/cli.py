@@ -271,10 +271,12 @@ def _run_get_command(args: argparse.Namespace) -> int:
     for segment in response.segments:
         print(f"--- lines {segment.start_line}-{segment.end_line} (segment {segment.ordinal}) ---")
         sys.stdout.write(segment.text)
+    # Segment text is printed as stored; only the trailer lines below start on a fresh line.
+    if response.segments and not response.segments[-1].text.endswith("\n"):
+        print()
     if response.truncated:
-        if response.segments and not response.segments[-1].text.endswith("\n"):
-            print()
         print("--- truncated ---")
+    print(_freshness_line(response.freshness))
     return 0
 
 

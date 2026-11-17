@@ -27,6 +27,10 @@ def _run(capsys, argv: list[str]) -> tuple[int, str, str]:
     return code, captured.out, captured.err
 
 
+def _freshness_ok(line: str) -> bool:
+    return line.startswith("state=") and " generation=" in line and " stale=" in line
+
+
 def _keys(payload: dict) -> set[str]:
     return {f"{r['source_root_id']}/{r['relative_path']}" for r in payload["results"]}
 
@@ -48,7 +52,7 @@ def test_search_json_round_trip(indexed_project, cli_args, capsys):
 def test_search_json_show_paths_includes_canonical_path(indexed_project, cli_args, capsys):
     _, out, _ = _run(capsys, ["search", "Always prefer small reviewable commits", "--json", "--show-paths", *cli_args])
     first = json.loads(out)["results"][0]
-    assert first["canonical_path"] == str(indexed_project.approved_dir / "global-style.md") or first["canonical_path"].endswith("global-style.md")
+    assert first["canonical_path"].endswith("global-style.md")
 
 
 def test_search_plain_text_format(indexed_project, cli_args, capsys):
@@ -60,11 +64,17 @@ def test_search_plain_text_format(indexed_project, cli_args, capsys):
     assert lines[-1].startswith("state=") and " generation=" in lines[-1] and " stale=" in lines[-1]
 
 
-def test_search_cwd_and_project_together_exit_2(indexed_project, cli_args, capsys):
+@pytest.mark.parametrize("command", [["search", "rollout"], ["get", "approved-memory", "global-style.md"]])
+def test_cwd_and_project_together_exit_2(indexed_project, cli_args, capsys, command):
+    alpha = str(indexed_project.repo_dirs["alpha"])
+    assert main([*command, "--cwd", alpha, *cli_args]) == 0  # each alone is fine
+    capsys.readouterr()
     with pytest.raises(SystemExit) as exc:
-        main(["search", "rollout", "--cwd", str(indexed_project.repo_dirs["alpha"]), "--project", "x", *cli_args])
+        main([*command, "--cwd", alpha, "--project", "x", *cli_args])
     assert exc.value.code == 2
-    assert capsys.readouterr().out == ""
+    captured = capsys.readouterr()
+    assert "not allowed with" in captured.err
+    assert captured.out == ""
 
 
 def test_search_defaults_to_process_cwd(monkeypatch, indexed_project, cli_args, capsys):
@@ -90,17 +100,17 @@ def test_search_with_project_does_not_add_process_cwd(monkeypatch, indexed_proje
 
 
 def test_search_without_show_paths_has_no_absolute_path(tmp_path, indexed_project, cli_args, capsys):
-    monkey_cwd = str(indexed_project.repo_dirs["alpha"])
+    alpha_dir = str(indexed_project.repo_dirs["alpha"])
     for argv in (
-        ["search", "blue green rollout", "--cwd", monkey_cwd, *cli_args],
-        ["search", "blue green rollout", "--cwd", monkey_cwd, "--json", *cli_args],
+        ["search", "blue green rollout", "--cwd", alpha_dir, *cli_args],
+        ["search", "blue green rollout", "--cwd", alpha_dir, "--json", *cli_args],
         ["get", "approved-memory", "global-style.md", *cli_args],
         ["get", "approved-memory", "global-style.md", "--json", *cli_args],
     ):
         code, out, err = _run(capsys, argv)
         assert code == 0
         assert str(tmp_path) not in out + err
-    _, out, _ = _run(capsys, ["search", "blue green rollout", "--cwd", monkey_cwd, "--show-paths", *cli_args])
+    _, out, _ = _run(capsys, ["search", "blue green rollout", "--cwd", alpha_dir, "--show-paths", *cli_args])
     assert str(tmp_path) in out
 
 
@@ -116,7 +126,9 @@ def test_search_limit_over_max_is_invalid_arguments(indexed_project, cli_args, c
 def test_get_returns_segments_with_content_caveat(indexed_project, cli_args, capsys):
     code, out, _ = _run(capsys, ["get", "approved-memory", "global-style.md", *cli_args])
     assert code == 0
-    assert "--- lines " in out and "(segment 0)" in out or "(segment 1)" in out
+    assert "--- lines " in out
+    assert "(segment " in out
+    assert _freshness_ok(out.splitlines()[-1])
     assert "small reviewable commits" in out
     assert "source file" in out  # the indexed-content caveat points at the original file
     code, out, _ = _run(capsys, ["get", "approved-memory", "global-style.md", "--json", *cli_args])
@@ -128,7 +140,16 @@ def test_get_returns_segments_with_content_caveat(indexed_project, cli_args, cap
 def test_get_truncated_marker(indexed_project, cli_args, capsys):
     code, out, _ = _run(capsys, ["get", "approved-memory", "global-style.md", "--max-chars", "5", *cli_args])
     assert code == 0
-    assert out.rstrip().endswith("--- truncated ---") or "--- truncated ---" in out
+    lines = out.splitlines()
+    assert lines[-2] == "--- truncated ---"
+    assert _freshness_ok(lines[-1])
+    _, full, _ = _run(capsys, ["get", "approved-memory", "global-style.md", "--json", *cli_args])
+    _, cut, _ = _run(capsys, ["get", "approved-memory", "global-style.md", "--max-chars", "5", "--json", *cli_args])
+    full_chars = sum(len(g["text"]) for g in json.loads(full)["segments"])
+    cut_payload = json.loads(cut)
+    assert full_chars > 5
+    assert cut_payload["truncated"] is True
+    assert sum(len(g["text"]) for g in cut_payload["segments"]) == 5
 
 
 def test_get_hidden_document_exit_1_with_not_found(indexed_project, cli_args, capsys):
@@ -178,46 +199,58 @@ def test_search_is_read_only(indexed_project, cli_args, capsys, dir_snapshot):
 
 def test_concurrent_writer_snapshot_via_cli(indexed_project, cli_args, capsys):
     """Spec 8.2 first concurrency item: every CLI search sees one consistent snapshot, so the
-    generation it reports matches exactly the documents it returns."""
-    total = 8
+    generation it reports matches exactly the documents it returns. The writer pauses after
+    MIDWAY commits until a search has run, so a mid-flight state is observed by construction."""
+    total, midway = 8, 4
+    names = [f"burst-{i}.md" for i in range(total)]
     generation_of: dict[str, int] = {}
-    stop = threading.Event()
+    reached_midway, proceed = threading.Event(), threading.Event()
+    finished = threading.Event()
     failures: list[BaseException] = []
 
-    def writer() -> None:
-        try:
-            for i in range(total):
-                name = f"burst-{i}.md"
-                path = indexed_project.add_global_doc(name, "burstmarker unique concurrent text.\n")
-                assert path.exists()
-                generation_of[f"approved-memory/{name}"] = sync_generation(indexed_project)
-        except BaseException as exc:  # noqa: BLE001 - surfaced in the main thread
-            failures.append(exc)
-        finally:
-            stop.set()
-
-    def sync_generation(project: IndexedProject) -> int:
+    def current_generation() -> int:
         from agent_context.store import schema  # noqa: PLC0415
 
-        conn = schema.open_reader(project.db_path)
+        conn = schema.open_reader(indexed_project.db_path)
         try:
             return int(schema.read_meta(conn)["index_generation"])
         finally:
             conn.close()
 
+    def writer() -> None:
+        try:
+            for i, name in enumerate(names):
+                indexed_project.add_global_doc(name, "burstmarker unique concurrent text.\n")
+                generation_of[f"approved-memory/{name}"] = current_generation()  # sole writer: exact
+                if i + 1 == midway:
+                    reached_midway.set()
+                    assert proceed.wait(60), "no search ran at the midway point"
+        except BaseException as exc:  # noqa: BLE001 - surfaced in the main thread
+            failures.append(exc)
+            reached_midway.set()
+        finally:
+            finished.set()
+
     thread = threading.Thread(target=writer)
     thread.start()
     outputs: list[dict] = []
-    while not stop.is_set() or len(outputs) < 3:
+    while not finished.is_set() or len(outputs) < 3:
+        at_midway = reached_midway.is_set() and not proceed.is_set()
         code, out, _ = _run(capsys, ["search", "burstmarker", "--limit", "20", "--json", *cli_args])
         assert code == 0
         outputs.append(json.loads(out))
+        if at_midway:
+            proceed.set()
     thread.join()
     assert not failures, failures
-
     assert len(generation_of) == total
+
+    # Evaluated after the run, with every commit's generation known.
+    seen_sizes = []
     for payload in outputs:
         reported = payload["freshness"]["index_generation"]
         seen = {k for k in _keys(payload) if "/burst-" in k}
         expected = {k for k, g in generation_of.items() if g <= reported}
         assert seen == expected, (reported, seen, generation_of)
+        seen_sizes.append(len(seen))
+    assert any(0 < n < total for n in seen_sizes), seen_sizes
