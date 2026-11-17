@@ -28,6 +28,7 @@ T0 = datetime(2026, 10, 8, 0, 0, 0, tzinfo=timezone.utc)
 SHIPPED_CONFIG = Path(__file__).resolve().parent.parent.parent / "config"
 
 IDENTICAL_BODY = "Identical rollout checklist used by two different roots.\n"
+CANON_PAIR_BODY = "Canonical flag is the only thing separating these two auto-memory copies.\n"
 SHARED_HINT_BODY = "Shared retry guidance copied into every project memory.\n"
 
 
@@ -93,6 +94,11 @@ class IndexedProject:
     claude-auto-memory/<slug-alpha>/memory/shared-hint.md | auto-memory | auto-hint | alpha | the beta copy
     claude-auto-memory/<slug-beta>/memory/shared-hint.md | auto-memory | auto-hint | beta | the alpha copy
       (both copies auto-visible and non-canonical: auto-mode duplicate_count == 2)
+    a-auto-plain/<slug-alpha>/memory/canon-pair.md | auto-memory | auto-hint | alpha | z-auto-canon copy
+    z-auto-canon/<slug-alpha>/memory/canon-pair.md | auto-memory | auto-hint | alpha | a-auto-plain copy
+      (claude_auto_memory roots; z-auto-canon is `canonical: true`, a-auto-plain is not. Equal authority, policy,
+       project, neither is a main-checkout root, and the NON-canonical root id sorts first: only an is_canonical
+       ordering clause selects z-auto-canon as representative. The approved pair above only tests authority clamping.)
     """
 
     config: AppConfig
@@ -125,7 +131,9 @@ def indexed_project(tmp_path: Path, gitutil) -> IndexedProject:
     review = tmp_path / "review"
     auto = tmp_path / "auto-memory"
     scan = tmp_path / "scan"
-    for d in (approved, mirror, review, auto, scan):
+    auto_plain = tmp_path / "auto-plain"  # claude_auto_memory root, root id sorts first, NOT canonical
+    auto_canon = tmp_path / "auto-canon"  # claude_auto_memory root, root id sorts last, canonical: true
+    for d in (approved, mirror, review, auto, scan, auto_plain, auto_canon):
         d.mkdir()
 
     repo_dirs = {name: scan / name for name in ("alpha", "beta")}
@@ -139,6 +147,10 @@ def indexed_project(tmp_path: Path, gitutil) -> IndexedProject:
             _doc(f"{name}-hint", f"The {name} service uses a blue green rollout.\n"), encoding="utf-8"
         )
         (memory / "shared-hint.md").write_text(_doc("shared-hint", SHARED_HINT_BODY), encoding="utf-8")
+    for root in (auto_plain, auto_canon):
+        memory = root / claude_slug(repo_dirs["alpha"].resolve()) / "memory"
+        memory.mkdir(parents=True)
+        (memory / "canon-pair.md").write_text(_doc("canon-pair", CANON_PAIR_BODY), encoding="utf-8")
 
     (approved / "global-style.md").write_text(
         _doc("global-style", "Always prefer small reviewable commits across every repository.\n"), encoding="utf-8"
@@ -168,6 +180,8 @@ def indexed_project(tmp_path: Path, gitutil) -> IndexedProject:
             {"source_root_id": "approved-memory", "kind": "approved_memory", "path": str(approved), "canonical": True, "required": True},
             {"source_root_id": "a-mirror", "kind": "approved_memory", "path": str(mirror), "canonical": False, "required": True},
             {"source_root_id": "review-memory", "kind": "review_memory", "path": str(review), "canonical": False, "required": True},
+            {"source_root_id": "a-auto-plain", "kind": "claude_auto_memory", "path": str(auto_plain), "canonical": False, "required": True},
+            {"source_root_id": "z-auto-canon", "kind": "claude_auto_memory", "path": str(auto_canon), "canonical": True, "required": True},
             {"source_root_id": "claude-auto-memory", "kind": "claude_auto_memory", "path": str(auto), "canonical": False, "required": True},
         ],
         "scan_roots": [{"scan_root_id": "scan", "path": str(scan), "max_depth": 3, "exclude_dirs": [], "follow_symlinks": False}],

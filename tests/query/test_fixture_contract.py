@@ -37,4 +37,11 @@ def test_fixture_documents_match_the_documented_table(indexed_project):
     assert len({v[3] for v in by_name["shared-hint.md"]}) == 1 and len(by_name["shared-hint.md"]) == 2
     assert rows[("approved-memory", "identical.md")][3] == rows[("a-mirror", "identical.md")][3]
     assert rows[("approved-memory", "deploy-active.md")][3] != rows[("approved-memory", "deploy-old.md")][3]
-    assert "a-mirror" < "approved-memory"  # the non-canonical copy sorts first on source_root_id
+    # the pair only canonical status can separate: equal authority/policy/project/group, canonical root sorts last
+    pair = {k[0]: v for k, v in rows.items() if k[1].endswith("/canon-pair.md")}
+    assert set(pair) == {"a-auto-plain", "z-auto-canon"}
+    assert pair["a-auto-plain"][:3] == pair["z-auto-canon"][:3] == ("auto-memory", "auto-hint", indexed_project.project_ids["alpha"])
+    assert pair["a-auto-plain"][3] == pair["z-auto-canon"][3]
+    canonical = {r.source_root_id for r in indexed_project.config.local.roots if r.canonical}
+    assert canonical == {"approved-memory", "z-auto-canon"}
+    assert "a-auto-plain" < "z-auto-canon"
