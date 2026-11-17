@@ -9,8 +9,10 @@ at a nonexistent path; such installs must always pass --config-dir explicitly.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import math
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -67,7 +69,58 @@ def build_parser() -> argparse.ArgumentParser:
     doctor_parser.add_argument("--local-config", type=Path, default=_default_local_config_path())
     doctor_parser.add_argument("--json", action="store_true", help="Print the report as JSON instead of text")
 
+    search_parser = subparsers.add_parser("search", help="Search the index (read-only)")
+    search_parser.add_argument("query")
+    _add_query_common_arguments(search_parser)
+    search_parser.add_argument(
+        "--source-kind", action="append", default=None, metavar="K", help="Only these source kinds; repeatable",
+    )
+    search_parser.add_argument("--limit", type=int, default=10, help="Number of results, 1-20 (default: 10)")
+    search_parser.add_argument("--mode", choices=["manual", "auto"], default="manual")
+
+    get_parser = subparsers.add_parser(
+        "get", help="Print the indexed segments of one document (read-only)", description=_GET_CAVEAT,
+    )
+    get_parser.add_argument("source_root_id")
+    get_parser.add_argument("relative_path")
+    _add_query_common_arguments(get_parser)
+    get_parser.add_argument("--lines", type=_line_range, default=None, metavar="A:B", help="Only segments overlapping lines A..B")
+    get_parser.add_argument("--max-chars", type=int, default=_default_get_chars(), metavar="N", help="Character budget (default: %(default)s)")
+
     return parser
+
+
+_GET_CAVEAT = (
+    "Segments are indexed content: they may lack all-blank pieces and trailing newlines. "
+    "For the original text, open the source file."
+)
+
+
+def _default_get_chars() -> int:
+    from agent_context.query.engine import DEFAULT_GET_CHARS
+
+    return DEFAULT_GET_CHARS
+
+
+def _line_range(text: str) -> tuple[int, int]:
+    start, sep, end = text.partition(":")
+    try:
+        if not sep:
+            raise ValueError(text)
+        return int(start), int(end)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected A:B with integer lines, got {text!r}") from None
+
+
+def _add_query_common_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--config-dir", type=Path, default=_default_config_dir())
+    parser.add_argument("--local-config", type=Path, default=_default_local_config_path())
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--cwd", default=None, help="Resolve the project from this directory (default: this process's cwd)")
+    group.add_argument("--project", default=None, metavar="ID", help="Use this project id instead of a cwd")
+    parser.add_argument("--scope", choices=["default", "all"], default="default")
+    parser.add_argument("--json", action="store_true", help="Print one JSON line")
+    parser.add_argument("--show-paths", action="store_true", help="Include canonical_path (absolute) in the output")
 
 
 def _build_worker_parser() -> argparse.ArgumentParser:
@@ -132,6 +185,97 @@ def _run_doctor_command(args: argparse.Namespace) -> int:
     report = doctor.collect(config, clock=SYSTEM_CLOCK)
     print(doctor.render_json(report) if args.json else doctor.render_text(report))
     return doctor.exit_code(report)
+
+
+def _query_setup(args: argparse.Namespace):
+    from agent_context.config.loader import load_config
+    from agent_context.query.context import resolve_project_context
+    from agent_context.runtime.statefiles import SYSTEM_CLOCK, StateLayout
+
+    config = load_config(args.config_dir, args.local_config)
+    layout = StateLayout.for_config(config)
+    # D3: the process cwd is only a fallback when neither --cwd nor --project was given.
+    cwd = args.cwd
+    if cwd is None and args.project is None:
+        cwd = os.getcwd()
+    context = resolve_project_context(cwd=cwd, project=args.project, overrides=config.overrides)
+    return config, layout, context, SYSTEM_CLOCK
+
+
+def _json_default(value: object) -> object:
+    if isinstance(value, (frozenset, set)):
+        return sorted(value)
+    raise TypeError(f"not JSON serializable: {type(value).__name__}")
+
+
+def _without_canonical_path(value: object) -> object:
+    if isinstance(value, dict):
+        return {k: _without_canonical_path(v) for k, v in value.items() if k != "canonical_path"}
+    if isinstance(value, list):
+        return [_without_canonical_path(v) for v in value]
+    return value
+
+
+def _dump_json(response: object, show_paths: bool) -> str:
+    data = dataclasses.asdict(response)  # type: ignore[call-overload]
+    if not show_paths:
+        data = _without_canonical_path(data)
+    return json.dumps(data, sort_keys=True, ensure_ascii=False, default=_json_default)
+
+
+def _freshness_line(freshness: object) -> str:
+    return f"state={freshness.observed_state} generation={freshness.index_generation} stale={str(freshness.stale).lower()}"  # type: ignore[attr-defined]
+
+
+def _run_search_command(args: argparse.Namespace) -> int:
+    from agent_context.query import SearchFilters, search
+    from agent_context.query.ranker import load_ranker_config
+
+    config, layout, context, clock = _query_setup(args)
+    filters = SearchFilters(frozenset(args.source_kind) if args.source_kind else None)
+    response = search(
+        args.query, context, args.scope, filters, args.limit, args.mode,
+        config=config, layout=layout, ranker=load_ranker_config(args.config_dir), clock=clock,
+    )
+    if args.json:
+        print(_dump_json(response, args.show_paths))
+        return 0
+    for result in response.results:
+        line = (
+            f"{result.score:.3f}  {result.source_root_id}/{result.relative_path}  "
+            f"[{result.authority}/{result.lifecycle}/{result.effective_retrieval_policy}]"
+        )
+        if args.show_paths:
+            line += f"  {result.canonical_path}"
+        print(line)
+        print("  " + result.snippet.replace("\n", " "))
+    print(_freshness_line(response.freshness))
+    return 0
+
+
+def _run_get_command(args: argparse.Namespace) -> int:
+    from agent_context.query import get
+
+    config, layout, context, clock = _query_setup(args)
+    # An explicit request for a document is a manual query (spec 7.5).
+    response = get(
+        args.source_root_id, args.relative_path, args.lines, args.max_chars, context, args.scope, "manual",
+        config=config, layout=layout, clock=clock,
+    )
+    if args.json:
+        print(_dump_json(response, args.show_paths))
+        return 0
+    print(f"# {_GET_CAVEAT}")
+    if args.show_paths:
+        print(f"# {response.document.canonical_path}")
+    for segment in response.segments:
+        print(f"--- lines {segment.start_line}-{segment.end_line} (segment {segment.ordinal}) ---")
+        sys.stdout.write(segment.text)
+    if response.truncated:
+        if response.segments and not response.segments[-1].text.endswith("\n"):
+            print()
+        print("--- truncated ---")
+    return 0
 
 
 def _exit_code(outcome: str, reason_code: str | None) -> int:
@@ -214,13 +358,23 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     from agent_context.config.loader import ConfigError
     from agent_context.pipeline import DuplicateSourceRootIdError
+    from agent_context.query.errors import QueryError
     from agent_context.ownership.identity import RepoIdentityCollisionError
 
     parser = build_parser()
     args = parser.parse_args(arguments)
 
-    if args.command in ("inventory", "rebuild", "reconcile", "index", "doctor"):
+    if args.command in ("inventory", "rebuild", "reconcile", "index", "doctor", "search", "get"):
         try:
+            if args.command in ("search", "get"):
+                try:
+                    return _run_search_command(args) if args.command == "search" else _run_get_command(args)
+                except QueryError as exc:
+                    if args.json:
+                        print(json.dumps({"error": {"code": exc.code, "message": exc.message}}, sort_keys=True, ensure_ascii=False))
+                    else:
+                        print(f"agent-context: {exc.code}: {exc.message}", file=sys.stderr)
+                    return 1
             if args.command == "inventory":
                 return _run_inventory_command(args)
             if args.command == "doctor":
