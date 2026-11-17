@@ -102,3 +102,15 @@ def test_error_codes_are_exact():
     )
     err = QueryError(NOT_FOUND, "nothing here")
     assert (err.code, err.message) == ("not_found", "nothing here") and str(err) == "nothing here"
+
+
+@pytest.mark.parametrize("suffix", ["a\x00b", "\x00"])
+def test_cwd_with_embedded_null_is_untrusted_and_empty(tmp_path, suffix):
+    # Under an existing directory, so the NUL (not a missing parent) is what fails resolution.
+    assert resolve_project_context(cwd=f"{tmp_path}/{suffix}", project=None, overrides=EMPTY) == ProjectContext(
+        "cwd", frozenset(), False
+    )
+
+
+def test_empty_cwd_is_untrusted_and_empty():
+    assert resolve_project_context(cwd="", project=None, overrides=EMPTY) == ProjectContext("cwd", frozenset(), False)

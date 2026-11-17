@@ -36,7 +36,11 @@ def resolve_project_context(*, cwd: str | None, project: str | None, overrides: 
         return ProjectContext.NONE
     if not Path(cwd).is_absolute():
         return _UNTRUSTED_CWD
-    session = ProjectResolver(overrides).session_context(Path(cwd))
+    try:
+        session = ProjectResolver(overrides).session_context(Path(cwd))
+    except ValueError:
+        # Not a valid path (e.g. embedded NUL): session_context only catches OSError.
+        return _UNTRUSTED_CWD
     if not session.trusted:
         return _UNTRUSTED_CWD
     return ProjectContext("cwd", session.project_ids, True)
