@@ -8,7 +8,7 @@ from agent_context.query.errors import INDEX_UNAVAILABLE, QueryError
 from agent_context.query.snapshot import Freshness, observe_freshness, read_snapshot
 from agent_context.runtime import observe as observe_mod
 from agent_context.runtime import pending
-from agent_context.store import schema, sync
+from agent_context.store import schema
 
 
 def test_snapshot_meta_and_query_share_one_transaction(indexed_project):

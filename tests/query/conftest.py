@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import shutil
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -28,6 +28,7 @@ T0 = datetime(2026, 10, 8, 0, 0, 0, tzinfo=timezone.utc)
 SHIPPED_CONFIG = Path(__file__).resolve().parent.parent.parent / "config"
 
 IDENTICAL_BODY = "Identical rollout checklist used by two different roots.\n"
+SHARED_HINT_BODY = "Shared retry guidance copied into every project memory.\n"
 
 
 class FakeClock:
@@ -72,10 +73,27 @@ def _doc(name: str, body: str, status: str | None = None) -> str:
 
 @dataclass
 class IndexedProject:
-    """A reconciled index over: approved global docs (`auto-body`), two git repos with one
-    `auto-hint` project doc each, a `manual-only` doc, an `excluded` doc, an identical pair in
-    two roots (only `approved-memory` is canonical), an active/superseded pair about one
-    topic, and a CJK doc containing 資料同步."""
+    """A reconciled index (probed from the real writer; tests/query/test_fixture_contract.py
+    asserts every row below). Tasks 5-7 depend on this table.
+
+    root / relative_path | authority | effective policy | project | content-group partner
+    approved-memory/global-style.md | approved | auto-body | global | -
+    approved-memory/excluded-note.md | approved | excluded | global | - (override)
+    approved-memory/identical.md | approved | auto-body | global | a-mirror/identical.md
+    a-mirror/identical.md | unknown | manual-only | global | approved-memory/identical.md
+      (non-canonical approved_memory root clamps authority to unknown -> manual-only; its root id
+       sorts BEFORE 'approved-memory', so only an is_canonical ordering clause prefers the canonical copy)
+    approved-memory/deploy-active.md | approved | auto-body | global | -
+    approved-memory/deploy-old.md | approved | manual-only (superseded lifecycle) | global | -
+      (the pair shares the tokens "deployment procedure": query that to isolate the weak_signal penalty)
+    approved-memory/sync-cjk.md | approved | auto-body | global | - (contains 資料同步)
+    review-memory/manual-only.md | unknown | manual-only | global | -
+    claude-auto-memory/<slug-alpha>/memory/alpha-hint.md | auto-memory | auto-hint | alpha | -
+    claude-auto-memory/<slug-beta>/memory/beta-hint.md | auto-memory | auto-hint | beta | -
+    claude-auto-memory/<slug-alpha>/memory/shared-hint.md | auto-memory | auto-hint | alpha | the beta copy
+    claude-auto-memory/<slug-beta>/memory/shared-hint.md | auto-memory | auto-hint | beta | the alpha copy
+      (both copies auto-visible and non-canonical: auto-mode duplicate_count == 2)
+    """
 
     config: AppConfig
     layout: StateLayout
@@ -86,7 +104,6 @@ class IndexedProject:
     mirror_dir: Path
     config_dir: Path
     local_config: Path
-    paths: dict[str, tuple[str, str]] = field(default_factory=dict)  # label -> (source_root_id, relative_path)
 
     def add_global_doc(self, name: str, body: str) -> Path:
         """Write a new approved global document and run a real writer reconcile."""
@@ -121,6 +138,7 @@ def indexed_project(tmp_path: Path, gitutil) -> IndexedProject:
         (memory / f"{name}-hint.md").write_text(
             _doc(f"{name}-hint", f"The {name} service uses a blue green rollout.\n"), encoding="utf-8"
         )
+        (memory / "shared-hint.md").write_text(_doc("shared-hint", SHARED_HINT_BODY), encoding="utf-8")
 
     (approved / "global-style.md").write_text(
         _doc("global-style", "Always prefer small reviewable commits across every repository.\n"), encoding="utf-8"
@@ -129,10 +147,10 @@ def indexed_project(tmp_path: Path, gitutil) -> IndexedProject:
     (approved / "identical.md").write_text(_doc("identical", IDENTICAL_BODY), encoding="utf-8")
     (mirror / "identical.md").write_text(_doc("identical", IDENTICAL_BODY), encoding="utf-8")
     (approved / "deploy-active.md").write_text(
-        _doc("deploy-active", "Deployment procedure: use the pipeline job.\n", status="active"), encoding="utf-8"
+        _doc("deploy-active", "Deployment procedure for releases: use the pipeline job.\n", status="active"), encoding="utf-8"
     )
     (approved / "deploy-old.md").write_text(
-        _doc("deploy-old", "Deployment procedure: copy files by hand.\n", status="superseded"), encoding="utf-8"
+        _doc("deploy-old", "Deployment procedure for releases: copy files by hand.\n", status="superseded"), encoding="utf-8"
     )
     (approved / "sync-cjk.md").write_text(
         _doc("sync-cjk", "排程每晚執行資料同步，失敗時重試三次。\n"), encoding="utf-8"
@@ -148,7 +166,7 @@ def indexed_project(tmp_path: Path, gitutil) -> IndexedProject:
     local = {
         "roots": [
             {"source_root_id": "approved-memory", "kind": "approved_memory", "path": str(approved), "canonical": True, "required": True},
-            {"source_root_id": "approved-mirror", "kind": "approved_memory", "path": str(mirror), "canonical": False, "required": True},
+            {"source_root_id": "a-mirror", "kind": "approved_memory", "path": str(mirror), "canonical": False, "required": True},
             {"source_root_id": "review-memory", "kind": "review_memory", "path": str(review), "canonical": False, "required": True},
             {"source_root_id": "claude-auto-memory", "kind": "claude_auto_memory", "path": str(auto), "canonical": False, "required": True},
         ],
