@@ -27,7 +27,7 @@ from agent_context.runtime.statefiles import Clock, StateLayout
 
 MAX_LIMIT = 20
 MAX_GET_CHARS = 50_000
-DEFAULT_GET_CHARS = 20_000
+DEFAULT_GET_CHARS = 20_000  # CLI/MCP default; get() itself takes max_chars explicitly
 SNIPPET_CONTEXT = 120
 SNIPPET_FALLBACK = 240
 _PROGRESS_STEPS = 100  # VM instructions between deadline checks
@@ -425,8 +425,12 @@ def run_get(
     if not _is_int(max_chars) or not 1 <= max_chars <= MAX_GET_CHARS:
         raise QueryError(INVALID_ARGUMENTS, f"max_chars must be between 1 and {MAX_GET_CHARS}")
     if line_range is not None:
-        if len(line_range) != 2 or not all(_is_int(n) for n in line_range) or not 1 <= line_range[0] <= line_range[1]:
+        if (
+            not isinstance(line_range, (tuple, list)) or len(line_range) != 2
+            or not all(_is_int(n) for n in line_range) or not 1 <= line_range[0] <= line_range[1]
+        ):
             raise QueryError(INVALID_ARGUMENTS, "line_range must be two integers with 1 <= start <= end")
+        line_range = (line_range[0], line_range[1])
     cte, params = _rep_cte(
         scope=scope, mode=mode, source_kinds=None, project_ids=project_context.project_ids,
         canonical_root_ids=canonical_root_ids,
@@ -445,7 +449,9 @@ def run_get(
             f"document is not the representative of its content group; use {rep_row['source_root_id']}:{rep_row['relative_path']}",
         )
 
-    segments = document_segments(conn, source_root_id, relative_path)
+    # Spec 7.5: only manual queries may read a stale snapshot; auto mode keeps the access checks above
+    # but returns no content, like run_search.
+    segments = [] if mode == "auto" and freshness.stale else document_segments(conn, source_root_id, relative_path)
     if line_range is not None:
         a, b = line_range
         segments = [g for g in segments if g.start_line <= b and g.end_line >= a]
@@ -473,10 +479,10 @@ def get(
     source_root_id: str,
     relative_path: str,
     line_range: tuple[int, int] | None,
-    max_chars: int = DEFAULT_GET_CHARS,
-    project_context: ProjectContext = ProjectContext.NONE,
-    scope: Literal["default", "all"] = "default",
-    mode: Literal["auto", "manual"] = "auto",
+    max_chars: int,
+    project_context: ProjectContext,
+    scope: Literal["default", "all"],
+    mode: Literal["auto", "manual"],
     *,
     config: AppConfig,
     layout: StateLayout,

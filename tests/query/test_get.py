@@ -240,10 +240,59 @@ def test_document_segments_matches_stored_chunks(g):
 def test_online_get_and_unavailable_index(indexed_project, clock, tmp_path):
     from agent_context.query import get
 
-    resp = get("approved-memory", "global-style.md", None, config=indexed_project.config,
+    resp = get("approved-memory", "global-style.md", None, 20_000, ProjectContext.NONE, "default", "auto", config=indexed_project.config,
                layout=indexed_project.layout, clock=clock)
     assert resp.segments and resp.document.source_root_id == "approved-memory"
     indexed_project.db_path.unlink()
-    err = _code(lambda: get("approved-memory", "global-style.md", None, config=indexed_project.config,
+    err = _code(lambda: get("approved-memory", "global-style.md", None, 20_000, ProjectContext.NONE, "default", "auto", config=indexed_project.config,
                             layout=indexed_project.layout, clock=clock))
     assert err.code == INDEX_UNAVAILABLE
+
+
+def _stale(g):
+    return dataclasses.replace(g.freshness, observed_state="requested", stale=True)
+
+
+def _run_stale(g, root, rel, **kw):
+    g.freshness = _stale(g)
+    return g.run(root, rel, **kw)
+
+
+def test_auto_mode_get_on_stale_index_hides_segments(g):
+    resp = _run_stale(g, "approved-memory", "global-style.md")
+    assert resp.segments == [] and resp.covered_range is None and resp.truncated is False
+    assert resp.freshness.stale is True and resp.document.relative_path == "global-style.md"
+
+
+def test_manual_mode_get_on_stale_index_returns_segments_marked_stale(g):
+    resp = _run_stale(g, "approved-memory", "global-style.md", mode="manual")
+    assert resp.segments and resp.covered_range is not None and resp.freshness.stale is True
+
+
+def test_access_errors_are_unchanged_under_auto_and_stale(g):
+    beta = g.slug("beta-hint.md")[0]
+    g.freshness = _stale(g)
+    assert _code(lambda: g.run("review-memory", "manual-only.md")).code == NOT_FOUND
+    assert _code(lambda: g.run("claude-auto-memory", beta, ctx=g.alpha())).code == NOT_FOUND
+    assert _code(lambda: g.run("approved-memory", "nope.md")).code == NOT_FOUND
+    rel = g.conn.execute("SELECT relative_path FROM documents WHERE source_root_id = 'a-auto-plain'").fetchone()[0]
+    assert _code(lambda: g.run("a-auto-plain", rel, ctx=g.alpha())).code == NOT_REPRESENTATIVE
+    assert _code(lambda: g.run("approved-memory", "global-style.md", line_range=(0, 1))).code == INVALID_ARGUMENTS
+
+
+@pytest.mark.parametrize("rng", [5, "1-2", (1,), [1], 3.5, [3, "5"], [3, 5.0], [True, 5]])
+def test_malformed_line_range_is_invalid_arguments_not_typeerror(g, rng):
+    assert _code(lambda: g.run("approved-memory", "global-style.md", line_range=rng)).code == INVALID_ARGUMENTS
+
+
+def test_list_line_range_is_accepted_and_stored_as_tuple(g):
+    resp = g.run("approved-memory", "global-style.md", line_range=[1, 99])
+    assert resp.requested_range == (1, 99) and isinstance(resp.requested_range, tuple) and resp.segments
+
+
+def test_get_has_no_parameter_defaults_beyond_search_style():
+    import inspect
+    from agent_context.query import get
+
+    params = inspect.signature(get).parameters
+    assert all(p.default is inspect.Parameter.empty for p in params.values())
