@@ -7,6 +7,7 @@ in SQL, before any candidate truncation) -> FTS/LIKE candidates from representat
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 import sqlite3
@@ -18,13 +19,15 @@ from typing import Any, Literal
 from agent_context.config.models import AppConfig
 from agent_context.metadata.enums import AUTHORITY_TRUST
 from agent_context.query.context import ProjectContext
-from agent_context.query.errors import INDEX_UNAVAILABLE, INVALID_ARGUMENTS, QueryError
+from agent_context.query.errors import INDEX_UNAVAILABLE, INVALID_ARGUMENTS, NOT_FOUND, NOT_REPRESENTATIVE, QueryError
 from agent_context.query.parser import ParsedQuery, parse_query
 from agent_context.query.ranker import Candidate, RankerConfig, ranker_version, score_documents
 from agent_context.query.snapshot import Freshness, observe_freshness, read_snapshot
 from agent_context.runtime.statefiles import Clock, StateLayout
 
 MAX_LIMIT = 20
+MAX_GET_CHARS = 50_000
+DEFAULT_GET_CHARS = 20_000
 SNIPPET_CONTEXT = 120
 SNIPPET_FALLBACK = 240
 _PROGRESS_STEPS = 100  # VM instructions between deadline checks
@@ -200,6 +203,41 @@ SELECT COUNT(*) FROM rep r WHERE r.rn = 1 AND EXISTS (
         return None
 
 
+def _build_result(
+    conn: sqlite3.Connection, r: dict[str, Any], *, score: float, score_breakdown: dict[str, dict[str, Any]],
+    snippet: str, heading_path: list[str], start_line: int, end_line: int,
+) -> SearchResult:
+    """One SearchResult from a representative row (`rep` columns) plus its stored provenance."""
+    key = (r["source_root_id"], r["relative_path"])
+    adjustments = [
+        {"rule_id": rule, "reason": reason, "evidence": _decode(ev), "before": before, "after": after}
+        for rule, reason, ev, before, after in conn.execute(
+            "SELECT rule_id, reason, evidence, before, after FROM policy_adjustments "
+            "WHERE source_root_id = ? AND relative_path = ? ORDER BY rule_id",
+            key,
+        )
+    ]
+    signals = [
+        {"signal": sig, "value": val, "rule_version": ver, "evidence": _decode(ev), "effect": eff}
+        for sig, val, ver, ev, eff in conn.execute(
+            "SELECT signal, value, rule_version, evidence, effect FROM derived_signals "
+            "WHERE source_root_id = ? AND relative_path = ? ORDER BY signal, rule_version",
+            key,
+        )
+    ]
+    return SearchResult(
+        source_root_id=key[0], relative_path=key[1], source_kind=r["source_kind"], authority=r["authority"],
+        lifecycle=r["lifecycle"], scope=r["scope"], project_id=r["project_id"],
+        ownership_status=r["ownership_status"],
+        configured_retrieval_policy=r["configured_retrieval_policy"],
+        effective_retrieval_policy=r["effective_retrieval_policy"],
+        metadata_basis=_decode(r["metadata_basis"]), policy_adjustments=adjustments, derived_signals=signals,
+        content_group_id=r["content_group_id"], duplicate_count=r["duplicate_count"], score=score,
+        score_breakdown=score_breakdown, snippet=snippet, heading_path=heading_path,
+        start_line=start_line, end_line=end_line, canonical_path=r["canonical_path"],
+    )
+
+
 def run_search(
     conn: sqlite3.Connection,
     *,
@@ -289,37 +327,14 @@ ORDER BY c.chunk_pk LIMIT ?"""
     results = []
     for s in scored:
         r = rows[s.candidate.chunk_pk]
-        key = (r["source_root_id"], r["relative_path"])
-        adjustments = [
-            {"rule_id": rule, "reason": reason, "evidence": _decode(ev), "before": before, "after": after}
-            for rule, reason, ev, before, after in conn.execute(
-                "SELECT rule_id, reason, evidence, before, after FROM policy_adjustments "
-                "WHERE source_root_id = ? AND relative_path = ? ORDER BY rule_id",
-                key,
-            )
-        ]
-        signals = [
-            {"signal": sig, "value": val, "rule_version": ver, "evidence": _decode(ev), "effect": eff}
-            for sig, val, ver, ev, eff in conn.execute(
-                "SELECT signal, value, rule_version, evidence, effect FROM derived_signals "
-                "WHERE source_root_id = ? AND relative_path = ? ORDER BY signal, rule_version",
-                key,
-            )
-        ]
         results.append(
-            SearchResult(
-                source_root_id=key[0], relative_path=key[1], source_kind=r["source_kind"], authority=r["authority"],
-                lifecycle=r["lifecycle"], scope=r["scope"], project_id=r["project_id"],
-                ownership_status=r["ownership_status"],
-                configured_retrieval_policy=r["configured_retrieval_policy"],
-                effective_retrieval_policy=r["effective_retrieval_policy"],
-                metadata_basis=_decode(r["metadata_basis"]), policy_adjustments=adjustments, derived_signals=signals,
-                content_group_id=r["content_group_id"], duplicate_count=r["duplicate_count"], score=s.score,
+            _build_result(
+                conn, r, score=s.score,
                 score_breakdown={
                     name: {"raw": f.raw, "normalized": f.normalized, "weight": f.weight} for name, f in s.breakdown.items()
                 },
                 snippet=_snippet(r["text"], parsed), heading_path=_decode(r["heading_path"]),
-                start_line=r["start_line"], end_line=r["end_line"], canonical_path=r["canonical_path"],
+                start_line=r["start_line"], end_line=r["end_line"],
             )
         )
 
@@ -354,4 +369,124 @@ def search(
             conn, query=query, project_context=project_context, scope=scope, filters=filters, limit=limit, mode=mode,
             freshness=freshness, canonical_root_ids=frozenset(r.source_root_id for r in config.local.roots if r.canonical),
             ranker=ranker, now=clock.now(),
+        )
+
+
+@dataclass(frozen=True)
+class Segment:
+    ordinal: int
+    start_line: int
+    end_line: int
+    heading_path: list[str]
+    text: str
+
+
+@dataclass(frozen=True)
+class GetResponse:
+    document: SearchResult  # score 0.0, score_breakdown {}, snippet ""; heading_path [] and lines = covered range (0, 0 if none)
+    segments: list[Segment]
+    requested_range: tuple[int, int] | None
+    covered_range: tuple[int, int] | None
+    truncated: bool
+    freshness: Freshness
+    project_context: ProjectContext
+    scope: str
+
+
+def document_segments(conn: sqlite3.Connection, source_root_id: str, relative_path: str) -> list[Segment]:
+    """Indexed chunks of one document in ordinal order, as stored (no joining, no gap filling)."""
+    return [
+        Segment(ordinal, start, end, _decode(heading), text)
+        for ordinal, start, end, heading, text in conn.execute(
+            "SELECT ordinal, start_line, end_line, heading_path, text FROM chunks "
+            "WHERE source_root_id = ? AND relative_path = ? ORDER BY ordinal",
+            (source_root_id, relative_path),
+        )
+    ]
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def run_get(
+    conn: sqlite3.Connection,
+    source_root_id: str,
+    relative_path: str,
+    line_range: tuple[int, int] | None,
+    max_chars: int,
+    *,
+    project_context: ProjectContext,
+    scope: Literal["default", "all"],
+    mode: Literal["auto", "manual"],
+    freshness: Freshness,
+    canonical_root_ids: frozenset[str],
+) -> GetResponse:
+    if not _is_int(max_chars) or not 1 <= max_chars <= MAX_GET_CHARS:
+        raise QueryError(INVALID_ARGUMENTS, f"max_chars must be between 1 and {MAX_GET_CHARS}")
+    if line_range is not None:
+        if len(line_range) != 2 or not all(_is_int(n) for n in line_range) or not 1 <= line_range[0] <= line_range[1]:
+            raise QueryError(INVALID_ARGUMENTS, "line_range must be two integers with 1 <= start <= end")
+    cte, params = _rep_cte(
+        scope=scope, mode=mode, source_kinds=None, project_ids=project_context.project_ids,
+        canonical_root_ids=canonical_root_ids,
+    )
+    # Eligibility first (same CTE as search): a hidden document and a missing one are indistinguishable.
+    rows = _fetch(conn, f"{cte} SELECT * FROM rep WHERE source_root_id = ? AND relative_path = ?",
+                  [*params, source_root_id, relative_path])
+    if not rows:
+        raise QueryError(NOT_FOUND, "document not found")
+    row = rows[0]
+    if row["rn"] != 1:
+        rep_row = _fetch(conn, f"{cte} SELECT source_root_id, relative_path FROM rep WHERE content_group_id = ? AND rn = 1",
+                         [*params, row["content_group_id"]])[0]
+        raise QueryError(
+            NOT_REPRESENTATIVE,
+            f"document is not the representative of its content group; use {rep_row['source_root_id']}:{rep_row['relative_path']}",
+        )
+
+    segments = document_segments(conn, source_root_id, relative_path)
+    if line_range is not None:
+        a, b = line_range
+        segments = [g for g in segments if g.start_line <= b and g.end_line >= a]
+    out: list[Segment] = []
+    remaining = max_chars
+    truncated = False
+    for seg in segments:
+        if len(seg.text) <= remaining:
+            out.append(seg)
+            remaining -= len(seg.text)
+            continue
+        if remaining > 0:
+            out.append(dataclasses.replace(seg, text=seg.text[:remaining]))
+        truncated = True
+        break
+    covered = (min(g.start_line for g in out), max(g.end_line for g in out)) if out else None
+    document = _build_result(
+        conn, row, score=0.0, score_breakdown={}, snippet="", heading_path=[],
+        start_line=covered[0] if covered else 0, end_line=covered[1] if covered else 0,
+    )
+    return GetResponse(document, out, line_range, covered, truncated, freshness, project_context, scope)
+
+
+def get(
+    source_root_id: str,
+    relative_path: str,
+    line_range: tuple[int, int] | None,
+    max_chars: int = DEFAULT_GET_CHARS,
+    project_context: ProjectContext = ProjectContext.NONE,
+    scope: Literal["default", "all"] = "default",
+    mode: Literal["auto", "manual"] = "auto",
+    *,
+    config: AppConfig,
+    layout: StateLayout,
+    clock: Clock,
+) -> GetResponse:
+    with read_snapshot(config.local.db_path) as (conn, meta):
+        freshness = observe_freshness(config, layout, meta, clock=clock)
+        if freshness.observed_state == "unavailable":
+            raise QueryError(INDEX_UNAVAILABLE, f"index unavailable: {freshness.reason or 'unavailable'}")
+        return run_get(
+            conn, source_root_id, relative_path, line_range, max_chars, project_context=project_context, scope=scope,
+            mode=mode, freshness=freshness, canonical_root_ids=frozenset(r.source_root_id for r in config.local.roots if r.canonical),
         )
