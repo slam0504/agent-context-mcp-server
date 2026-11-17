@@ -34,7 +34,7 @@ class ParsedQuery:
     truncated: bool
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=4096)
 def _is_cjk(ch: str) -> bool:
     # Han characters are str.isalnum(), so this must be decided before the "word" rule.
     return unicodedata.name(ch, "").startswith(_CJK_NAME_PREFIXES)

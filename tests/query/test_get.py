@@ -296,3 +296,16 @@ def test_get_has_no_parameter_defaults_beyond_search_style():
 
     params = inspect.signature(get).parameters
     assert all(p.default is inspect.Parameter.empty for p in params.values())
+
+
+@pytest.mark.parametrize("scope", ["bogus", "", None, "ALL"])
+def test_get_rejects_unknown_scope(g, scope):
+    # beta's own document is out of alpha's default scope; an unknown scope must not widen to it.
+    beta = g.slug("beta-hint.md")[0]
+    assert _code(lambda: g.run("claude-auto-memory", beta, ctx=g.alpha(), scope="default")).code == NOT_FOUND
+    assert _code(lambda: g.run("claude-auto-memory", beta, ctx=g.alpha(), scope=scope)).code == INVALID_ARGUMENTS
+
+
+@pytest.mark.parametrize("mode", ["MANUAL", "x", "", None])
+def test_get_rejects_unknown_mode(g, mode):
+    assert _code(lambda: g.run("review-memory", "manual-only.md", mode=mode)).code == INVALID_ARGUMENTS

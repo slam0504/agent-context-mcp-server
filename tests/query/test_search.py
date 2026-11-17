@@ -383,3 +383,95 @@ def test_search_on_missing_index_is_index_unavailable(indexed_project, clock):
         search("anything here", ProjectContext.NONE, "default", NO_FILTERS, 10, "manual",
                config=indexed_project.config, layout=indexed_project.layout, ranker=RANKER, clock=clock)
     assert info.value.code == INDEX_UNAVAILABLE
+
+
+def test_main_checkout_copy_wins_the_representative_tie(tmp_path, clock, gitutil):
+    # Spec 5.3 rule 2. The same plan lives in a discovered repo (superpowers_docs, authority artifact) and in a
+    # static codex_rollout_summaries root (ceiling artifact) with equal authority and policy, neither canonical.
+    # The static id "a-copy" sorts before "superpowers_docs:repo:...", so authority and id order both favour it:
+    # only is_main_checkout can pick the repo copy. (Ambiguous/git_error repos make a rebuild fail, so every
+    # indexed repo document comes from an 'ok' repo; the static copy is the only way to have a non-main twin.)
+    body = "# Plan\n\nMainline checkout rollout plan shared with a mirror.\n"
+    scan = tmp_path / "scan"
+    repo = scan / "main"
+    gitutil.init_repo(repo)
+    plan = repo / "docs" / "superpowers" / "plans" / "plan.md"
+    plan.parent.mkdir(parents=True)
+    plan.write_text(body, encoding="utf-8")
+    mirror = tmp_path / "mirror"
+    mirror.mkdir()
+    (mirror / "plan.md").write_text(body, encoding="utf-8")
+
+    config_dir = tmp_path / "cfg"
+    config_dir.mkdir()
+    shutil.copy(SHIPPED_CONFIG / "source-policies.yaml", config_dir / "source-policies.yaml")
+    (config_dir / "metadata-overrides.yaml").write_text(
+        yaml.safe_dump({"documents": {}, "project_aliases": {"claude_project_slug": {}}}), encoding="utf-8"
+    )
+    state = tmp_path / "state"
+    local = {
+        "roots": [{"source_root_id": "a-copy", "kind": "codex_rollout_summaries", "path": str(mirror),
+                   "canonical": False, "required": True}],
+        "scan_roots": [{"scan_root_id": "scan", "path": str(scan), "max_depth": 3, "exclude_dirs": [],
+                        "follow_symlinks": False}],
+        "discovered_sources": [{"kind": "superpowers_docs", "scan_root_id": "scan"}],
+        "wake": {}, "state_dir": str(state), "db_path": str(state / "index.db"),
+    }
+    local_path = tmp_path / "sources.local.yaml"
+    local_path.write_text(yaml.safe_dump(local), encoding="utf-8")
+    config = load_config(config_dir, local_path)
+    StateLayout(state).ensure_dirs()
+    built = sync.rebuild(config)
+    assert built.outcome == "succeeded", built
+
+    conn = sqlite3.connect(config.local.db_path)
+    rows = conn.execute(
+        "SELECT source_root_id, authority, effective_retrieval_policy, content_group_id FROM documents ORDER BY 1"
+    ).fetchall()
+    conn.close()
+    assert len(rows) == 2 and rows[0][0] == "a-copy" and rows[1][0].startswith("superpowers_docs:repo:"), rows
+    assert rows[0][1:3] == rows[1][1:3] and rows[0][3] == rows[1][3], rows  # equal authority/policy, one group
+
+    with read_snapshot(config.local.db_path) as (conn, meta):
+        fresh = observe_freshness(config, StateLayout(config.local.state_dir), meta, clock=clock)
+        resp = run_search(
+            conn, query="rollout", project_context=ProjectContext.NONE, scope="all", filters=NO_FILTERS, limit=10,
+            mode="manual", freshness=fresh, canonical_root_ids=frozenset(), ranker=RANKER, now=T0,
+        )
+    assert [(r.source_root_id, r.duplicate_count) for r in resp.results] == [(rows[1][0], 2)]
+
+
+@pytest.mark.parametrize("scope", ["bogus", "", None, "ALL"])
+def test_search_rejects_unknown_scope(s, scope):
+    # An unknown scope used to skip the project filter and widen to every project.
+    with pytest.raises(QueryError) as exc:
+        s.run("blue green", ctx=s.alpha(), scope=scope)
+    assert exc.value.code == INVALID_ARGUMENTS
+
+
+@pytest.mark.parametrize("mode", ["MANUAL", "x", "", None])
+def test_search_rejects_unknown_mode(s, mode):
+    with pytest.raises(QueryError) as exc:
+        s.run("blue green", ctx=s.alpha(), mode=mode)
+    assert exc.value.code == INVALID_ARGUMENTS
+
+
+HOSTILE_QUERIES = [
+    '"', 'a" OR "b', "x AND y OR z", "NEAR(a b)", "NEAR(", "abc*", "*", "^head", "col:val", "a\x00b\x07c\x1b[0m",
+    "lone\ud800surrogate", "z" * 5000, "deploy " * 800, "'; DROP TABLE chunks; --", "%_\\",
+    *[a + b for a in "ab" for b in "ab"], "a", "ab", "資", "資料", "　", "",
+]
+
+
+@pytest.mark.parametrize("mode", ["auto", "manual"])
+@pytest.mark.parametrize("query", HOSTILE_QUERIES, ids=lambda q: repr(q[:20]))
+def test_hostile_queries_never_raise_or_match_an_empty_pattern(s, query, mode):
+    statements: list[str] = []
+    s.conn.set_trace_callback(statements.append)
+    try:
+        s.run(query, ctx=s.alpha(), mode=mode, scope="all")
+    finally:
+        s.conn.set_trace_callback(None)
+    for stmt in statements:
+        if "MATCH" in stmt:
+            assert "MATCH ''" not in stmt and "MATCH ?" not in stmt, stmt

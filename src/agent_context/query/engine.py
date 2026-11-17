@@ -98,6 +98,9 @@ def _rep_cte(
     if source_kinds is not None:
         where.append("d.source_kind IN (SELECT value FROM json_each(?))")
         params.append(json.dumps(sorted(source_kinds)))
+    # is_main_checkout below re-encodes the repo source_root_id format (kind ':repo:' identity). Its owner is
+    # adapters/discovery.py repo_source_root_id(); the query package may not import it, so keep them in sync
+    # (tests/query/test_search.py::test_main_checkout_copy_wins_the_representative_tie fails if they drift).
     sql = f"""WITH eligible AS (
   SELECT d.source_root_id, d.relative_path, d.canonical_path, d.source_kind, d.content_group_id, d.project_id,
          d.ownership_status, d.authority, d.lifecycle, d.scope, d.configured_retrieval_policy,
@@ -238,6 +241,14 @@ def _build_result(
     )
 
 
+def _validate_scope_mode(scope: object, mode: object) -> None:
+    """Both values select access rules; anything else must fail instead of silently widening or loosening them."""
+    if scope not in ("default", "all"):
+        raise QueryError(INVALID_ARGUMENTS, "scope must be 'default' or 'all'")
+    if mode not in ("auto", "manual"):
+        raise QueryError(INVALID_ARGUMENTS, "mode must be 'auto' or 'manual'")
+
+
 def run_search(
     conn: sqlite3.Connection,
     *,
@@ -252,6 +263,7 @@ def run_search(
     ranker: RankerConfig,
     now: datetime,
 ) -> SearchResponse:
+    _validate_scope_mode(scope, mode)
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_LIMIT:
         raise QueryError(INVALID_ARGUMENTS, f"limit must be between 1 and {MAX_LIMIT}")
     parsed = parse_query(query, mode)
@@ -422,6 +434,7 @@ def run_get(
     freshness: Freshness,
     canonical_root_ids: frozenset[str],
 ) -> GetResponse:
+    _validate_scope_mode(scope, mode)
     if not _is_int(max_chars) or not 1 <= max_chars <= MAX_GET_CHARS:
         raise QueryError(INVALID_ARGUMENTS, f"max_chars must be between 1 and {MAX_GET_CHARS}")
     if line_range is not None:
