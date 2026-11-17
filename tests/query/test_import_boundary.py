@@ -41,4 +41,4 @@ def test_probe_covers_every_query_submodule():
     import agent_context.query as pkg
 
     names = {info.name for info in pkgutil.iter_modules(pkg.__path__)}
-    assert {"parser", "ranker", "context", "errors", "snapshot"} <= names
+    assert {"parser", "ranker", "context", "errors", "snapshot", "engine"} <= names
