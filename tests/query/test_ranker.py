@@ -120,6 +120,27 @@ def test_config_rejects_non_numeric_weight_and_setting(tmp_path):
         load_ranker_config(tmp_path)
 
 
+def test_config_rejects_nonzero_checkbox_progress_weight(tmp_path):
+    write_ranker_yaml(tmp_path, weights="{bm25: 1, coverage: 1, authority: 0.9, current_project: 0.3, weak_signal: 0.4, recency: 0.2, checkbox_progress: 0.1}")
+    with pytest.raises(ConfigError, match="checkbox_progress"):
+        load_ranker_config(tmp_path)
+
+
+@pytest.mark.parametrize("key", ["bm25_like_only_neutral", "recency_neutral"])
+@pytest.mark.parametrize("value", ["1.5", "-0.1"])
+def test_config_bounds_neutral_values_to_unit_interval(tmp_path, key, value):
+    write_ranker_yaml(tmp_path, extra="")
+    p = tmp_path / "ranker.yaml"
+    p.write_text(p.read_text().replace(f"{key}: 0.5", f"{key}: {value}"), encoding="utf-8")
+    with pytest.raises(ConfigError, match=key):
+        load_ranker_config(tmp_path)
+
+
+def test_equal_bm25_raw_normalizes_to_one():
+    s = score_documents([cand("a", bm25=-3.0), cand("b", bm25=-3.0), cand("c", bm25=-3.0)], **base())
+    assert [x.breakdown["bm25"].normalized for x in s] == [1.0, 1.0, 1.0]
+
+
 def test_superseded_ranks_below_active_with_identical_text():
     s = score_documents([cand("old", lifecycle="superseded"), cand("new", lifecycle="active")], **base())
     assert s[0].candidate.relative_path == "new"

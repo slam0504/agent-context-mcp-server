@@ -67,11 +67,13 @@ class Scored:
     breakdown: Mapping[str, Feature]
 
 
-def _require_number(value: Any, context: str, *, minimum: float | None = None, positive: bool = False) -> float:
+def _require_number(value: Any, context: str, *, minimum: float | None = None, maximum: float | None = None, positive: bool = False) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ConfigError(f"{context}: must be a finite number, got {value!r}")
     if minimum is not None and value < minimum:
         raise ConfigError(f"{context}: must be >= {minimum}, got {value}")
+    if maximum is not None and value > maximum:
+        raise ConfigError(f"{context}: must be <= {maximum}, got {value}")
     if positive and value <= 0:
         raise ConfigError(f"{context}: must be > 0, got {value}")
     return float(value)
@@ -88,6 +90,8 @@ def load_ranker_config(repo_config_dir: Path) -> RankerConfig:
         name: _require_number(_required_field(raw_weights, name, f"{ctx}.weights.{name}"), f"{ctx}.weights.{name}", minimum=0.0)
         for name in FEATURES
     }
+    if weights["checkbox_progress"] != 0:
+        raise ConfigError(f"{ctx}.weights.checkbox_progress: must be 0 (recorded for calibration only)")
     # recency is at most 1.0, so capping its weight below one authority level (weight/3)
     # guarantees it can never overturn a one-level authority difference.
     if not weights["recency"] < weights["authority"] / 3:
@@ -95,10 +99,10 @@ def load_ranker_config(repo_config_dir: Path) -> RankerConfig:
     return RankerConfig(
         weights=weights,
         bm25_like_only_neutral=_require_number(
-            _required_field(data, "bm25_like_only_neutral", f"{ctx}.bm25_like_only_neutral"), f"{ctx}.bm25_like_only_neutral", minimum=0.0
+            _required_field(data, "bm25_like_only_neutral", f"{ctx}.bm25_like_only_neutral"), f"{ctx}.bm25_like_only_neutral", minimum=0.0, maximum=1.0
         ),
         recency_neutral=_require_number(
-            _required_field(data, "recency_neutral", f"{ctx}.recency_neutral"), f"{ctx}.recency_neutral", minimum=0.0
+            _required_field(data, "recency_neutral", f"{ctx}.recency_neutral"), f"{ctx}.recency_neutral", minimum=0.0, maximum=1.0
         ),
         recency_half_life_days=_require_number(
             _required_field(data, "recency_half_life_days", f"{ctx}.recency_half_life_days"),
@@ -173,7 +177,7 @@ def _score_one(
         "coverage": Feature(coverage, coverage, w["coverage"]),
         "authority": Feature(cand.authority, authority, w["authority"]),
         "current_project": Feature(cand.project_id, in_project, w["current_project"]),
-        # Penalty: stored weight is negative so raw/normalized * weight is the real contribution.
+        # Penalty: stored weight is negative so normalized * weight is the real contribution (raw may be a string).
         "weak_signal": Feature(cand.lifecycle, weak, -w["weak_signal"]),
         "recency": Feature(cand.doc_timestamp, recency, w["recency"]),
         # Derived signal kept for calibration only; weight is fixed at 0 and never affects score.
