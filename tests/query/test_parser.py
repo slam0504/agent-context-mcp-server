@@ -50,6 +50,27 @@ def test_long_prompt_sampling_is_stable_and_spread():
     assert words[15][:3] in a.coverage_grams  # the last kept fragment is represented
 
 
+def test_whitespace_controls_separate_but_other_controls_are_removed():
+    for text in ("a\nb", "a\tb"):
+        assert [f.text for f in parse_query(text, "manual").fragments] == ["a", "b"]
+    q = parse_query("a\u200bb", "manual")  # zero-width space is Cf, not whitespace
+    assert [f.text for f in q.fragments] == ["ab"]
+
+
+def test_lone_surrogates_are_dropped_without_raising():
+    for mode in ("auto", "manual"):
+        q = parse_query("\ud800abc\udfffdef", mode)
+        q.normalized.encode("utf-8")
+        assert q.normalized == "abcdef"
+
+
+def test_truncation_flag_and_bound():
+    long = parse_query("x" * 1500, "manual")
+    assert long.truncated is True and len(long.normalized) <= 1000
+    short = parse_query("x" * 10, "manual")
+    assert short.truncated is False and short.normalized == "x" * 10
+
+
 @given(st.text())
 def test_any_unicode_never_raises_and_is_bounded(text):
     for mode in ("auto", "manual"):
