@@ -86,7 +86,9 @@ class IndexedProject:
        sorts BEFORE 'approved-memory', so only an is_canonical ordering clause prefers the canonical copy)
     approved-memory/deploy-active.md | approved | auto-body | global | -
     approved-memory/deploy-old.md | approved | manual-only (superseded lifecycle) | global | -
-      (the pair shares the tokens "deployment procedure": query that to isolate the weak_signal penalty)
+      (the pair shares the tokens "deployment procedure", but the bodies differ in length: on this fixture
+       the ranker's bm25 min-max over a 2-candidate pool can outweigh the 0.4 weak_signal penalty, so it does
+       NOT isolate that penalty; test_search.py covers the penalty with a dedicated equal-length index)
     approved-memory/sync-cjk.md | approved | auto-body | global | - (contains 資料同步)
     review-memory/manual-only.md | unknown | manual-only | global | -
     claude-auto-memory/<slug-alpha>/memory/alpha-hint.md | auto-memory | auto-hint | alpha | -

@@ -256,6 +256,24 @@ def test_interrupted_like_statement_leaves_connection_usable(s, monkeypatch):
     assert keys(s.run("資料", mode="manual")) == [("approved-memory", "sync-cjk.md")]
 
 
+def test_exhausted_like_budget_leaves_no_time_for_broader_scope(s):
+    statements: list[str] = []
+    s.conn.set_trace_callback(statements.append)
+    try:
+        resp = s.run("資料", mode="manual", ranker=dataclasses.replace(RANKER, manual_deadline_ms=0))
+    finally:
+        s.conn.set_trace_callback(None)
+    assert resp.like_truncated is True and resp.results == [] and resp.broader_scope_matches is None
+    assert not any("COUNT(*)" in stmt for stmt in statements)  # skipped, not run with a fresh budget
+
+
+def test_non_deadline_sqlite_error_is_not_swallowed(s, monkeypatch):
+    monkeypatch.setattr(engine, "_AUTHORITY_CASE", "BOGUS(")
+    with pytest.raises(sqlite3.OperationalError):
+        s.run("資料", mode="manual")
+    assert s.conn.execute("SELECT 1").fetchone() == (1,)
+
+
 def test_auto_mode_on_stale_index_returns_nothing(s):
     stale = dataclasses.replace(s.freshness, observed_state="requested", stale=True)
     resp = s.run("small reviewable commits", freshness=stale)
@@ -314,7 +332,7 @@ def test_run_search_reads_no_state_dir_or_config(indexed_project, clock, dir_sna
         conn.execute("SELECT count(*) FROM chunks").fetchone()
         shutil.rmtree(indexed_project.config_dir)
         indexed_project.local_config.unlink()
-        state = indexed_project.layout.root if hasattr(indexed_project.layout, "root") else indexed_project.db_path.parent
+        state = indexed_project.layout.root
         before = dir_snapshot(state)
         resp = run_search(
             conn, query="small reviewable commits", project_context=ProjectContext.NONE, scope="default",

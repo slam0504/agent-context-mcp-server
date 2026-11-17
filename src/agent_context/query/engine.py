@@ -124,7 +124,8 @@ _REP_JOIN = "JOIN rep r ON r.source_root_id = c.source_root_id AND r.relative_pa
 
 
 class _Deadline:
-    """Aborts the running statement once the budget is spent; always uninstalled afterwards."""
+    """One end time per run_search, shared by every phase that can run long (spec 7.5 "同一個 deadline").
+    Entering installs the abort handler for one statement phase; leaving always uninstalls it."""
 
     def __init__(self, conn: sqlite3.Connection, budget_ms: int) -> None:
         self._conn = conn
@@ -132,6 +133,10 @@ class _Deadline:
 
     def expired(self) -> bool:
         return time.monotonic() >= self._end
+
+    def interrupted(self, exc: sqlite3.OperationalError) -> bool:
+        """True only for our own abort; any other OperationalError is a real failure."""
+        return self.expired() and "interrupt" in str(exc).lower()
 
     def __enter__(self) -> _Deadline:
         self._conn.set_progress_handler(lambda: 1 if self.expired() else 0, _PROGRESS_STEPS)
@@ -167,8 +172,10 @@ def _decode(raw: str | None) -> Any:
 
 def _broader_scope_matches(
     conn: sqlite3.Connection, parsed: ParsedQuery, *, mode: str, filters: SearchFilters,
-    canonical_root_ids: frozenset[str], ranker: RankerConfig,
+    canonical_root_ids: frozenset[str], deadline: _Deadline,
 ) -> int | None:
+    if deadline.expired():
+        return None
     cte, params = _rep_cte(
         scope="all", mode=mode, source_kinds=filters.source_kinds, project_ids=frozenset(), canonical_root_ids=canonical_root_ids
     )
@@ -185,9 +192,11 @@ SELECT COUNT(*) FROM rep r WHERE r.rn = 1 AND EXISTS (
   SELECT 1 FROM chunks c WHERE c.source_root_id = r.source_root_id AND c.relative_path = r.relative_path
     AND ({' OR '.join(hits)}))"""
     try:
-        with _Deadline(conn, ranker.manual_deadline_ms):
+        with deadline:
             return int(conn.execute(sql, params).fetchone()[0])
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not deadline.interrupted(exc):
+            raise
         return None
 
 
@@ -213,6 +222,7 @@ def run_search(
             [], freshness, project_context, scope, ranker_version(ranker), parsed, False, None, now.isoformat()
         )
 
+    deadline = _Deadline(conn, ranker.manual_deadline_ms)
     cte, cte_params = _rep_cte(
         scope=scope, mode=mode, source_kinds=filters.source_kinds,
         project_ids=project_context.project_ids, canonical_root_ids=canonical_root_ids,
@@ -236,7 +246,7 @@ FROM chunks c {_REP_JOIN}
 WHERE c.text LIKE ? ESCAPE '\\'
 ORDER BY c.chunk_pk LIMIT ?"""
         like_rows: dict[int, dict[str, Any]] = {}
-        with _Deadline(conn, ranker.manual_deadline_ms) as deadline:
+        with deadline:
             try:
                 for pattern in parsed.like_patterns:
                     if deadline.expired() or len(like_rows) >= pool:
@@ -244,7 +254,9 @@ ORDER BY c.chunk_pk LIMIT ?"""
                         break
                     for row in _fetch(conn, like_sql, [*cte_params, pattern, pool - len(like_rows)]):
                         like_rows.setdefault(row["chunk_pk"], row)
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if not deadline.interrupted(exc):
+                    raise
                 like_truncated = True
         for pk, row in like_rows.items():
             rows.setdefault(pk, row)  # an FTS hit for the same chunk keeps its bm25_raw
@@ -314,7 +326,7 @@ ORDER BY c.chunk_pk LIMIT ?"""
     broader = None
     if scope == "default" and not results:
         broader = _broader_scope_matches(
-            conn, parsed, mode=mode, filters=filters, canonical_root_ids=canonical_root_ids, ranker=ranker
+            conn, parsed, mode=mode, filters=filters, canonical_root_ids=canonical_root_ids, deadline=deadline
         )
     return SearchResponse(
         results, freshness, project_context, scope, ranker_version(ranker), parsed, like_truncated, broader, now.isoformat()
