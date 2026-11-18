@@ -87,6 +87,10 @@ def build_parser() -> argparse.ArgumentParser:
     get_parser.add_argument("--lines", type=_line_range, default=None, metavar="A:B", help="Only segments overlapping lines A..B")
     get_parser.add_argument("--max-chars", type=int, default=_default_get_chars(), metavar="N", help="Character budget (default: %(default)s)")
 
+    mcp_parser = subparsers.add_parser("mcp", help="Serve search_context and get_context over stdio MCP (needs the mcp extra)")
+    mcp_parser.add_argument("--config-dir", type=Path, default=_default_config_dir())
+    mcp_parser.add_argument("--local-config", type=Path, default=_default_local_config_path())
+
     return parser
 
 
@@ -280,6 +284,25 @@ def _run_get_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_mcp_command(args: argparse.Namespace) -> int:
+    from agent_context.config.loader import load_config
+    from agent_context.query.ranker import load_ranker_config
+    from agent_context.runtime.statefiles import SYSTEM_CLOCK
+
+    config = load_config(args.config_dir, args.local_config)
+    ranker = load_ranker_config(args.config_dir)
+    try:
+        # The only place that imports the optional `mcp` SDK (spec 4.4).
+        from agent_context.mcp_server import build_server
+    except ModuleNotFoundError as exc:
+        if exc.name != "mcp" and not (exc.name or "").startswith("mcp."):
+            raise
+        print("agent-context: the mcp command needs the optional extra: pip install 'agent-context[mcp]'", file=sys.stderr)
+        return 1
+    build_server(config, ranker, clock=SYSTEM_CLOCK).run("stdio")
+    return 0
+
+
 def _exit_code(outcome: str, reason_code: str | None) -> int:
     if reason_code == "identity_collision":
         return 3
@@ -366,7 +389,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(arguments)
 
-    if args.command in ("inventory", "rebuild", "reconcile", "index", "doctor", "search", "get"):
+    if args.command in ("inventory", "rebuild", "reconcile", "index", "doctor", "search", "get", "mcp"):
         try:
             if args.command in ("search", "get"):
                 try:
@@ -377,6 +400,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     else:
                         print(f"agent-context: {exc.code}: {exc.message}", file=sys.stderr)
                     return 1
+            if args.command == "mcp":
+                return _run_mcp_command(args)
             if args.command == "inventory":
                 return _run_inventory_command(args)
             if args.command == "doctor":
