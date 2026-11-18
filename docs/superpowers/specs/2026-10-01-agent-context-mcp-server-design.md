@@ -1,6 +1,6 @@
 # agent-context-mcp-server 設計規格
 
-- 版本：v3.7（2026-10-08）
+- 版本：v3.8（2026-11-17）
 - 狀態：待使用者審閱（v1、v2 審閱未通過，修改內容見第 11 章）
 - 適用範圍：單機、本機使用；Claude Code 與 Codex 兩個 host
 
@@ -931,6 +931,8 @@ get(source_root_id, relative_path, range, max_chars, project_context, scope, mod
 
 `mode` 為 `auto` 或 `manual`。`project_context` 是 host adapter 解析出的目前專案（見 7.5），無法可信解析時為 `none`。CLI、MCP 與 hook 只透過這兩個函式查詢。
 
+`project_context` 是一組 `project_id`，不是單一 id：由 `cwd` 推導時，取 3.4 `session_context(cwd)` 的結果（cwd 與每一層上層目錄的 `project_id`，加上 slug alias 指向的 id），任何一層無法解析時整組作廢，等同 `none`。library 不接收 `cwd` 或 `project` 參數，也不自己解析路徑；7.5 的參數規則由 host adapter（CLI、MCP server、hook）處理後，只把結果交給 `search`／`get`。
+
 ### 7.2 Query 解析
 
 1. 正規化：NFKC、移除控制字元、合併連續空白。
@@ -981,24 +983,41 @@ get(source_root_id, relative_path, range, max_chars, project_context, scope, mod
 
 MCP server 是 user scope 的共用 stdio process，必須由各 host adapter 明確定義 `project_context` 的來源：
 
-| Host | MVP 來源 | 無法可信解析時 |
-|---|---|---|
-| Claude Code | MCP server process 啟動時的 cwd，套用 3.4 的歸屬流程 | 只搜尋 global |
-| Codex | 同上 | 只搜尋 global |
+`search_context` 與 `get_context` 都接受兩個決定專案範圍的參數，兩者**互斥**：
 
-- 「MCP server 的 cwd 等於 session 的專案目錄」是待驗證假設，列入 8.4；兩個 host 各自驗證，未通過的 host 一律視為無法可信解析。
+| 呼叫端提供 | `project_context` | 無法可信解析時 |
+|---|---|---|
+| `cwd`（絕對路徑） | 對該路徑套用 3.4 的 `session_context(cwd)` | 只搜尋 global |
+| `project`（`project_id`） | 只含該 `project_id`；屬於明確的跨專案查詢 | 不適用（不做路徑解析） |
+| 兩者都提供 | 不查詢，回傳結構化錯誤 `conflicting_project_arguments`，訊息要求擇一 | — |
+| 兩者都未提供 | MCP server process 啟動時的 cwd，套用 3.4 的歸屬流程 | 只搜尋 global |
+
+- 呼叫端提供的 `cwd` 優先於 process cwd。`cwd` 不是絕對路徑、不存在，或 `session_context` 回報 `trusted=False` 時，視為無法可信解析，只搜尋 global；不退回 process cwd。
+- `project` 與 `cwd` 同時提供時一律拒絕，不默默忽略其中一個，也不取兩者聯集擴大搜尋範圍。`project` 用於明確指定專案，`cwd` 用於推導 session 範圍。
+- 「MCP server 的 cwd 等於 session 的專案目錄」是待驗證假設，列入 8.4；兩個 host 各自驗證，未通過的 host 一律視為無法可信解析。驗證通過前，兩者都未提供時一律只搜尋 global。
 - 無法可信解析時**不得**退回 `all`。
-- Agent 可以透過 `project` 參數明確指定專案，這屬於明確的跨專案查詢。
+- 指定 `project` 時，該 project 取代目前專案；scope 的其他規則不變（預設仍加上 global）。
+- 回應的 provenance 標明 `project_context` 的來源（`cwd`、`project`、`process_cwd` 或 `none`）與解析出的 `project_id` 集合，讓呼叫端知道結果涵蓋哪些專案。
+
+範例：
+
+```
+search_context(query="資料同步", cwd="/Users/me/repo/sub")    # session_context 推導的專案集合 + global
+search_context(query="資料同步", project="repo-local:0123456789abcdef")   # 該專案 + global
+search_context(query="資料同步", cwd="/Users/me/repo", project="dir:fedcba9876543210")
+# → 錯誤 conflicting_project_arguments：「cwd 與 project 只能擇一」
+search_context(query="資料同步", cwd="relative/path")         # 無法可信解析 → 只搜尋 global
+```
 
 **`search_context`**
 
-- 參數：`query`；`scope`（預設為目前專案加 global，`all` 必須明確指定）；`project`；`source_kinds`；`limit`（上限 20）。
+- 參數：`query`；`scope`（預設為目前專案加 global，`all` 必須明確指定）；`cwd` 或 `project`（互斥，見上）；`source_kinds`；`limit`（上限 20）。
 - 每筆結果：`source_root_id`、`relative_path`、`source_kind`、四個 metadata 維度、configured／effective policy、`policy_adjustments`、`derived_signals`、`duplicate_count`、`score_breakdown`、snippet。
 - `broader_scope_matches`：只在目前 scope 結果為零時執行，只計算呼叫者原本可見的 source 與 policy 範圍內的數量，不回傳內容；超過同一個 deadline 就省略。
 
 **`get_context`**
 
-- 參數：`source_root_id`、`relative_path`（兩個獨立欄位，不使用合併編碼）、範圍、`max_chars`、`scope`、`project`。MCP 呼叫一律為 `mode=manual`。
+- 參數：`source_root_id`、`relative_path`（兩個獨立欄位，不使用合併編碼）、範圍、`max_chars`、`scope`、`cwd` 或 `project`（互斥，見上）。MCP 呼叫一律為 `mode=manual`。
 - 重新執行存取檢查：
   - `excluded` 永不回傳。
   - `manual-only` 只允許 `mode=manual`。
@@ -1258,6 +1277,9 @@ eval/
 
 ## 11. 修訂紀錄
 
+- v3.8（2026-11-17）：依使用者決定修正查詢介面（使用者授權範圍限 7.1、7.5）。
+  - 7.1：`project_context` 明定為一組 `project_id`（`session_context(cwd)` 的結果）；library 不接收 `cwd`／`project`，由 host adapter 處理。
+  - 7.5：`search_context`、`get_context` 新增 `cwd` 參數，呼叫端提供的 `cwd` 優先於 process cwd，解析失敗只搜尋 global、不退回 process cwd；`cwd` 與 `project` 互斥，同時提供時回傳 `conflicting_project_arguments`；新增 `project_context` 來源的 provenance 與介面範例。
 - v3.7（2026-10-08）：依 Plan 2b 跨程序同步協定的審查裁決修正（codex-reviewer，mailroom msg 1001、1004、1006、1008、1010；骨架於 msg 1012 通過審查）與使用者 2026-10-08 的決定。
   - 6.1：`reconcile`、`rebuild` 在退避期間回報 `deferred`／`backoff`；新增 `doctor` 的 exit code。
   - 6.2：PostToolUse 的 launcher 寫 marker、SessionStart 的 launcher 寫 request，`UserPromptSubmit` 的 launcher 不寫任何檔案、只做喚醒選舉；三者都依 DB 狀態與退避喚醒 worker，不取得 writer lock、不同步執行同步核心（使用者決定）；只有 DB 為 `missing`、`older` 時建立 request，`newer`、`unrecognized` 不建 request 也不喚醒；新增手動 `index --paths` 依 DB 狀態的行為表。

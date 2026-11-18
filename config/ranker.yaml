@@ -1,0 +1,7 @@
+# Starting values before calibration; from Plan 3 Part C on, change only to fit calibration cases.
+weights: {bm25: 1.0, coverage: 1.0, authority: 0.9, current_project: 0.3, weak_signal: 0.4, recency: 0.2, checkbox_progress: 0.0}
+bm25_like_only_neutral: 0.5
+recency_neutral: 0.5
+recency_half_life_days: 90
+candidate_pool: 200
+manual_deadline_ms: 1000
