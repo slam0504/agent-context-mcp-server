@@ -164,14 +164,21 @@ def freeze_dataset(
     ranker_cfg = load_ranker_config(repo_config_dir)
     created_at = clock.now().isoformat()
 
-    out_dir.mkdir(parents=True)
+    # umask 077 for the whole build: every directory (including a missing eval/local parent) and
+    # every file is created private from the start; the final chmod is only a safety net.
+    # umask is process-wide, which is acceptable for this one-shot CLI step.
+    previous_umask = os.umask(0o077)
     try:
-        manifest = _build(
-            config, repo_config_dir, local_config_path, cases, draft_sha, out_dir, created_at, ranker_version(ranker_cfg)
-        )
-    except BaseException:
-        shutil.rmtree(out_dir, ignore_errors=True)
-        raise
+        out_dir.mkdir(mode=0o700, parents=True)
+        try:
+            manifest = _build(
+                config, repo_config_dir, local_config_path, cases, draft_sha, out_dir, created_at, ranker_version(ranker_cfg)
+            )
+        except BaseException:
+            shutil.rmtree(out_dir, ignore_errors=True)
+            raise
+    finally:
+        os.umask(previous_umask)
     return manifest
 
 

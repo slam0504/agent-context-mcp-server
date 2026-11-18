@@ -176,3 +176,46 @@ def test_project_context_is_resolved_once_at_freeze(indexed_project, tmp_path, c
     assert context_a["project_ids"] == sorted(context_a["project_ids"])
     assert by_id["b"]["project_context"] == preset
     assert by_id["c"]["project_context"] == {"source": "none", "project_ids": [], "trusted": False}
+
+
+def test_nothing_is_group_or_world_accessible_during_the_build(indexed_project, tmp_path, clock, monkeypatch):
+    seen: list[tuple[str, int]] = []
+    real = freeze_module._copy_raw
+
+    def observe(conn, out_dir):
+        result = real(conn, out_dir)  # raw files and the index copy exist now, before any final chmod
+        for node in (out_dir.parent, out_dir, *out_dir.rglob("*")):
+            seen.append((str(node), stat.S_IMODE(os.stat(node).st_mode)))
+        return result
+
+    monkeypatch.setattr(freeze_module, "_copy_raw", observe)
+    old = os.umask(0o022)
+    try:
+        (tmp_path / "ds-parent").mkdir(mode=0o755)  # a pre-existing parent is left alone
+        _freeze(indexed_project, tmp_path, clock, out="fresh/eval-local/ds")
+    finally:
+        os.umask(old)
+    assert len(seen) > 5 and any(p.endswith("index.sqlite3") for p, _ in seen)
+    assert all(mode & 0o077 == 0 for _, mode in seen), [x for x in seen if x[1] & 0o077]
+    # parents freeze had to create end private too
+    assert stat.S_IMODE(os.stat(tmp_path / "fresh").st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(tmp_path / "fresh" / "eval-local").st_mode) == 0o700
+
+
+def test_cases_written_by_freeze_load_again(indexed_project, tmp_path, clock):
+    from agent_context.evalkit.cases import load_cases
+
+    active, active_group, _ = _row(indexed_project, "approved-memory", "deploy-active.md")
+    old, old_group, _ = _row(indexed_project, "approved-memory", "deploy-old.md")
+    style, style_group, _ = _row(indexed_project, "approved-memory", "global-style.md")
+    case = _case(
+        expected_paths=[active], must_not_return_paths=[style], cwd=str(indexed_project.repo_dirs["alpha"]),
+        rank_constraints=[{"before": active, "after": old}],
+    )
+    _freeze(indexed_project, tmp_path, clock, [case])
+    (loaded,) = load_cases(tmp_path / "ds" / "cases.yaml")
+    assert loaded.expected_content_groups == [active_group]
+    assert loaded.must_not_return == [style_group]
+    assert loaded.rank_constraints == [{"before": active_group, "after": old_group}]
+    assert loaded.project_context["source"] == "cwd" and loaded.project_context["trusted"] is True
+    assert loaded.expected_paths == [] and loaded.must_not_return_paths == []
