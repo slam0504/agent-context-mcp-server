@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta
 import os
 import shutil
 import stat
@@ -17,7 +18,7 @@ from agent_context.evalkit.baseline import rg_baseline
 from agent_context.evalkit.cases import load_cases
 from agent_context.evalkit.run import constraint_holds, run_eval
 from agent_context.query.context import ProjectContext
-from agent_context.query.engine import SearchFilters, run_search
+from agent_context.query.engine import SearchFilters, document_segments, run_search
 from agent_context.query.ranker import load_ranker_config
 from agent_context.query.snapshot import Freshness
 from agent_context.store import schema, sync
@@ -59,10 +60,13 @@ def _conn(ds: Path):
 
 
 def _search_groups(ds: Path, case: dict, limit: int = 20) -> tuple[list[str], bool]:
+    response = _search_response(ds, case, limit)
+    return [r.content_group_id for r in response.results], response.like_truncated
+
+
+def _search_response(ds: Path, case: dict, limit: int = 20, shift_days: int = 0):
     ctx = case.get("project_context") or {"source": "none", "project_ids": [], "trusted": False}
     manifest = yaml.safe_load((ds / "manifest.yaml").read_text())
-    from datetime import datetime
-
     conn = _conn(ds)
     try:
         conn.execute("BEGIN")
@@ -70,11 +74,11 @@ def _search_groups(ds: Path, case: dict, limit: int = 20) -> tuple[list[str], bo
             conn, query=case["prompt"], project_context=ProjectContext(ctx["source"], frozenset(ctx["project_ids"]), ctx["trusted"]),
             scope="default", filters=SearchFilters(), limit=limit, mode="manual", freshness=FROZEN,
             canonical_root_ids=frozenset(manifest["canonical_root_ids"]), ranker=load_ranker_config(ds / "config"),
-            now=datetime.fromisoformat(manifest["scored_at"]),
+            now=datetime.fromisoformat(manifest["scored_at"]) + timedelta(days=shift_days),
         )
     finally:
         conn.close()
-    return [r.content_group_id for r in response.results], response.like_truncated
+    return response
 
 
 def _frozen_case(ds: Path, case_id: str) -> dict:
@@ -188,24 +192,41 @@ def test_baseline_counts_per_chunk_and_aggregates_per_document(indexed_project, 
     heavy, light = _group(indexed_project, "chunk-heavy.md"), _group(indexed_project, "chunk-light.md")
     assert _baseline(ds, tmp_path, "m") == [heavy, light]  # 2 chunk hits beat 1; the lighter one is still found
     assert _baseline(ds, tmp_path, "m", limit=1) == [heavy]
-    files = sorted((tmp_path / "bwork-0").rglob("*.txt"))
     conn = _conn(ds)
     try:
-        eligible_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        by_texts = {
+            tuple(s.text for s in document_segments(conn, root, rel))
+            for root, rel in conn.execute("SELECT source_root_id, relative_path FROM documents")
+        }
     finally:
         conn.close()
-    assert 0 < len(files) <= eligible_chunks  # one file per chunk of the eligible representatives
-    assert len({p.parent for p in files}) > 1 and all(p.stem.isdigit() for p in files)
+    folders = sorted(p for p in (tmp_path / "bwork-0").iterdir() if p.is_dir())
+    layouts = []
+    for folder in folders:
+        files = sorted(folder.glob("*.txt"), key=lambda p: int(p.stem))
+        layouts.append(tuple(f.read_text(encoding="utf-8") for f in files))
+    # Every document folder holds exactly one file per chunk, with that chunk's text.
+    assert layouts and all(layout in by_texts for layout in layouts)
+    assert any(len(layout) == 2 and "marmalade is kept" in layout[0] for layout in layouts)
+
+
+def test_baseline_ties_break_by_source_root_and_relative_path(indexed_project, tmp_path, clock):
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="t", prompt="gooseberry", baseline_terms=["gooseberry"])])
+    a, b = _group(indexed_project, "tie-a.md"), _group(indexed_project, "tie-b.md")
+    assert _baseline(ds, tmp_path, "t") == [a, b]
+    assert _baseline(ds, tmp_path, "t", limit=1) == [a]
 
 
 def test_baseline_does_not_match_across_chunk_boundaries(indexed_project, tmp_path, clock):
     ds = _dataset(indexed_project, tmp_path, clock, [_case(id="b", prompt="quartz", baseline_terms=["quartz"])])
+    raw = list((ds / "raw").rglob("boundary.md"))
+    assert raw and b"quartz" in raw[0].read_bytes()  # contiguous in the source ...
     conn = _conn(ds)
     try:
         texts = [t for (t,) in conn.execute("SELECT text FROM chunks WHERE relative_path = 'boundary.md' ORDER BY ordinal")]
     finally:
         conn.close()
-    assert len(texts) == 2 and texts[0].endswith("quar") and texts[1].startswith("# Tail")  # split exactly inside the term
+    assert len(texts) == 2 and texts[0].endswith("qua") and texts[1].startswith("rtz")  # ... cut inside the word
     assert _baseline(ds, tmp_path, "b") == []
     assert _search_groups(ds, _frozen_case(ds, "b"))[0] == []
 
@@ -215,12 +236,18 @@ def test_scores_are_identical_across_runs_at_different_times(indexed_project, tm
              _case(id="b", prompt="marmalade", baseline_terms=["marmalade"])]
     ds = _dataset(indexed_project, tmp_path, clock, cases)
     first = _run(ds, tmp_path, clock=clock)
+    # Sensitivity: scoring at a later "now" really does change the scores, so a run that used the
+    # clock instead of manifest.scored_at could not produce identical results below.
+    frozen = _frozen_case(ds, "a")
+    now_scores = [r.score for r in _search_response(ds, frozen).results]
+    later_scores = [r.score for r in _search_response(ds, frozen, shift_days=400).results]
+    assert now_scores and now_scores != later_scores
     clock.advance(400 * 86400)
     second = _run(ds, tmp_path, clock=clock)
     assert first.json_path != second.json_path and first.run_at != second.run_at
     a, b = json.loads(first.json_path.read_text()), json.loads(second.json_path.read_text())
     assert a["cases"] == b["cases"] and a["metrics"] == b["metrics"] and a["scored_at"] == b["scored_at"]
-    assert a["cases"][0]["new_search"]["top5"]
+    assert a["cases"][0]["new_search"]["top5"] and a["cases"][0]["new_search"]["scores"] == now_scores[:5]
     assert not any(c["new_search"]["like_truncated"] for c in a["cases"])  # the deadline never cut the run short
     assert a["run_at"] != b["run_at"]  # the run time is only in the header ...
     assert second.md_path.name.startswith(clock.now().strftime("%Y%m%dT%H%M%S"))  # ... and the file name

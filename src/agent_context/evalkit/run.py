@@ -199,7 +199,7 @@ def _score_case(
     new_top = [r.content_group_id for r in response.results]
     with tempfile.TemporaryDirectory(dir=workdir) as chunk_dir:
         rg_top = rg_baseline(conn, case, Path(chunk_dir), TOP_K, canonical_root_ids=canonical)
-    new_score = {**_score(case, new_top), "like_truncated": response.like_truncated}
+    new_score = {**_score(case, new_top), "scores": [r.score for r in response.results], "like_truncated": response.like_truncated}
     return {
         "id": case.id, "prompt": case.prompt, "expected_total": len(case.expected_content_groups),
         "new_search": new_score, "rg_baseline": _score(case, rg_top), "top5_differs": new_top != rg_top,
