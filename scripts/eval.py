@@ -3,15 +3,17 @@ directory under eval/local/ (gitignored)."""
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
 from agent_context.cli import _default_config_dir, _default_local_config_path
-from agent_context.config.loader import load_config
+from agent_context.config.loader import ConfigError, load_config
 from agent_context.evalkit.freeze import freeze_dataset
 from agent_context.evalkit.run import run_eval
+from agent_context.query.errors import QueryError
 from agent_context.runtime.statefiles import SYSTEM_CLOCK
 
 
@@ -39,7 +41,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         manifest = freeze_dataset(
             config, args.config_dir, args.local_config, args.cases, args.out, clock=SYSTEM_CLOCK
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError, ConfigError, QueryError, sqlite3.Error) as exc:
         print(f"eval: {exc}", file=sys.stderr)
         return 1
     print(f"froze {manifest.case_count} cases, {manifest.documents} documents -> {args.out}")
@@ -49,13 +51,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 def _run_command(args: argparse.Namespace) -> int:
     try:
         if args.workdir is not None:
-            args.workdir.mkdir(parents=True, exist_ok=True)
+            args.workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
             report = run_eval(args.dataset, partition=args.partition, workdir=args.workdir)
         else:
             with tempfile.TemporaryDirectory() as scratch:
                 report = run_eval(args.dataset, partition=args.partition, workdir=Path(scratch))
-    except (ValueError, OSError, RuntimeError) as exc:
+    except (ValueError, OSError, RuntimeError, ConfigError, QueryError, sqlite3.Error) as exc:
         print(f"eval: {exc}", file=sys.stderr)
+        return 1
+    except KeyError as exc:
+        print(f"eval: dataset manifest is missing key {exc}", file=sys.stderr)
         return 1
     print(f"scored {len(report.cases)} cases -> {report.md_path}")
     return 0

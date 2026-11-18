@@ -41,3 +41,14 @@ python scripts/eval.py freeze --cases eval/local/drafts/<草稿>/cases.yaml --ou
 - 資料集分成三層：`raw/`（原始 bytes）、`index.sqlite3`（同一個 snapshot 的索引副本）、`config/`（評估設定副本），另有 `cases.yaml` 與 `manifest.yaml`。
 - `raw/` 中與索引 `content_hash` 不符的來源檔不會複製，改列入 `manifest.yaml` 的 `raw_mismatches`。
 - `manifest.yaml` 的 `scored_at` 等於 `created_at`，之後所有執行的 recency 都以此為準。
+
+## 執行
+
+```
+python scripts/eval.py run --dataset eval/local/<name> --partition calibration
+```
+
+- 執行前會重新計算 `manifest.yaml` 的 `files` 所列檔案的 sha256；任何檔案被改動或遺失都會拒絕執行。
+- rg 基線需要 PATH 上有真正的 ripgrep 執行檔（`rg`）；shell function 或 alias 不算，子行程看不到。找不到時會直接報錯。
+- 報告的「LIKE 逾時截斷」段落列出 LIKE 階段被 `manual_deadline_ms` 截斷的案例；這些案例的結果取決於執行速度，不可重現。
+

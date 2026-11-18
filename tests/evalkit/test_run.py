@@ -391,3 +391,149 @@ def test_cli_run_scores_a_dataset(indexed_project, tmp_path, clock, capsys):
     assert eval_cli.main(["run", "--dataset", str(ds), "--partition", "calibration"]) == 0
     assert "scored 1 cases" in capsys.readouterr().out
     assert len(list((ds / "results").glob("*-calibration.md"))) == 1
+
+
+def _eval_cli():
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "scripts"))
+    try:
+        import eval as eval_cli  # scripts/eval.py
+    finally:
+        sys.path.pop(0)
+    return eval_cli
+
+
+def test_like_truncation_is_counted_and_named_in_the_report(indexed_project, tmp_path, clock, monkeypatch):
+    from agent_context.query import engine
+
+    ds = _dataset(indexed_project, tmp_path, clock, [
+        _case(id="cjk", prompt="資料同步 資料", baseline_terms=["資料"]),
+        _case(id="plain", prompt="marmalade", baseline_terms=["marmalade"]),
+    ])
+    monkeypatch.setattr(engine._Deadline, "expired", lambda self: True)  # the LIKE pass is cut short
+    report = _run(ds, tmp_path)
+    assert report.metrics["new_search"]["like_truncated_cases"] == 1
+    data = json.loads(report.json_path.read_text())
+    assert data["metrics"]["new_search"]["like_truncated_cases"] == 1
+    md = report.md_path.read_text()
+    assert "LIKE" in md and "cjk" in md.split("LIKE", 1)[1]
+    assert "不可重現" in md
+
+
+def test_untruncated_run_reports_zero_truncated_cases(indexed_project, tmp_path, clock):
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="a", prompt="marmalade", baseline_terms=["marmalade"])])
+    report = _run(ds, tmp_path)
+    assert report.metrics["new_search"]["like_truncated_cases"] == 0
+
+
+def test_markdown_shows_relative_paths_and_yes_no_cells(indexed_project, tmp_path, clock):
+    proj = indexed_project
+    _prepare(proj)
+    heavy = _row(proj, "approved-memory", "chunk-heavy.md")
+    light = _row(proj, "approved-memory", "chunk-light.md")
+    old = _row(proj, "approved-memory", "deploy-old.md")
+    cases = [
+        _case(id="pos", prompt="marmalade", baseline_terms=["marmalade"], expected_paths=[heavy[0]], must_not_return_paths=[old[0]]),
+        _case(id="neg", prompt="marmalade", baseline_terms=["marmalade"]),
+    ]
+    _freeze(proj, tmp_path, clock, cases)
+    ds = tmp_path / "ds"
+    report = _run(ds, tmp_path)
+    md = report.md_path.read_text()
+    assert "approved-memory/chunk-heavy.md" in md and "approved-memory/chunk-light.md" in md
+    assert heavy[1] not in md and light[1] not in md  # eligible groups are shown by path, not hash
+    assert str(tmp_path) not in md  # never an absolute path
+    assert "True" not in md and "False" not in md and "None" not in md
+    row = next(line for line in md.splitlines() if line.startswith("| neg "))
+    assert "—" in row  # no expected group: hit is undefined
+    pos = next(line for line in md.splitlines() if line.startswith("| pos "))
+    assert "| 是 |" in pos
+
+
+def test_group_without_eligible_representative_falls_back_to_the_id(indexed_project, tmp_path, clock):
+    proj = indexed_project
+    _prepare(proj)
+    excluded = _row(proj, "approved-memory", "excluded-note.md")
+    cases = [_case(id="x", prompt="marmalade", baseline_terms=["marmalade"], must_not_return_paths=[excluded[0]])]
+    _freeze(proj, tmp_path, clock, cases)
+    md = _run(tmp_path / "ds", tmp_path).md_path.read_text()
+    assert excluded[1] in md and "excluded-note.md" not in md
+
+
+def _tamper(path: Path, extra: bytes = b"\n# edited\n") -> None:
+    path.write_bytes(path.read_bytes() + extra)
+
+
+@pytest.mark.parametrize("name", ["cases.yaml", "config/ranker.yaml", "config/source-policies.yaml", "index.sqlite3"])
+def test_run_refuses_a_dataset_that_changed_after_freeze(indexed_project, tmp_path, clock, name):
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="a", prompt="marmalade", baseline_terms=["marmalade"])])
+    _tamper(ds / name)
+    with pytest.raises(ValueError, match=name.replace(".", r"\.")):
+        _run(ds, tmp_path)
+    assert not (ds / "results").exists()
+
+
+def test_run_refuses_a_missing_frozen_file(indexed_project, tmp_path, clock):
+    ds = _dataset(indexed_project, tmp_path, clock, [_case()])
+    (ds / "config" / "ranker.yaml").unlink()
+    with pytest.raises(ValueError, match=r"config/ranker\.yaml"):
+        _run(ds, tmp_path)
+
+
+def test_ranker_version_comes_from_the_loaded_config(indexed_project, tmp_path, clock):
+    from agent_context.query.ranker import ranker_version
+
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="a", prompt="marmalade", baseline_terms=["marmalade"])])
+    report = _run(ds, tmp_path)
+    assert report.ranker_version == ranker_version(load_ranker_config(ds / "config"))
+
+
+def test_run_leaves_the_frozen_index_unchanged(indexed_project, tmp_path, clock):
+    import hashlib
+
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="a", prompt="marmalade", baseline_terms=["marmalade"])])
+    before = hashlib.sha256((ds / "index.sqlite3").read_bytes()).hexdigest()
+    _run(ds, tmp_path)
+    assert hashlib.sha256((ds / "index.sqlite3").read_bytes()).hexdigest() == before
+    manifest = yaml.safe_load((ds / "manifest.yaml").read_text())
+    assert manifest["files"]["index.sqlite3"] == before
+    _run(ds, tmp_path)  # a second run still passes verification (results/ and sidecars are not frozen files)
+
+
+def test_cli_reports_known_failures_on_one_line(indexed_project, tmp_path, clock, capsys):
+    cli = _eval_cli()
+    assert cli.main(["run", "--dataset", str(tmp_path / "nope"), "--partition", "calibration"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("eval: ") and len(err.strip().splitlines()) == 1
+    ds = _dataset(indexed_project, tmp_path, clock, [_case()])
+    manifest = yaml.safe_load((ds / "manifest.yaml").read_text())
+    del manifest["scored_at"]
+    (ds / "manifest.yaml").write_text(yaml.safe_dump(manifest))
+    assert cli.main(["run", "--dataset", str(ds), "--partition", "calibration"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("eval: ") and "Traceback" not in err and len(err.strip().splitlines()) == 1
+
+
+def test_cli_freeze_with_missing_index_is_a_one_line_error(indexed_project, tmp_path, clock, capsys):
+    proj = indexed_project
+    proj.db_path.unlink()
+    draft = tmp_path / "draft"
+    draft.mkdir()
+    (draft / "cases.yaml").write_text(yaml.safe_dump({"cases": [_case()]}))
+    code = _eval_cli().main([
+        "freeze", "--cases", str(draft / "cases.yaml"), "--out", str(tmp_path / "out"),
+        "--config-dir", str(proj.config_dir), "--local-config", str(proj.local_config),
+    ])
+    err = capsys.readouterr().err
+    assert code != 0 and err.startswith("eval: ") and len(err.strip().splitlines()) == 1
+    assert not (tmp_path / "out").exists()
+
+
+def test_cli_creates_the_workdir_private(indexed_project, tmp_path, clock):
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="a", prompt="marmalade", baseline_terms=["marmalade"])])
+    work = tmp_path / "scratch" / "deep"
+    old = os.umask(0o022)
+    try:
+        assert _eval_cli().main(["run", "--dataset", str(ds), "--partition", "calibration", "--workdir", str(work)]) == 0
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(os.stat(work).st_mode) == 0o700

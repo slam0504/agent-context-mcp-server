@@ -22,8 +22,8 @@ import yaml
 from agent_context.evalkit.baseline import rg_baseline
 from agent_context.evalkit.cases import Case, load_cases
 from agent_context.query.context import ProjectContext
-from agent_context.query.engine import SearchFilters, run_search
-from agent_context.query.ranker import load_ranker_config
+from agent_context.query.engine import SearchFilters, _rep_cte, run_search
+from agent_context.query.ranker import load_ranker_config, ranker_version
 from agent_context.query.snapshot import Freshness
 from agent_context.runtime.statefiles import SYSTEM_CLOCK, Clock
 from agent_context.store import schema
@@ -98,11 +98,22 @@ def _metrics(cases: list[dict[str, Any]], system: str) -> dict[str, Any]:
         "must_not_return_violations": sum(1 for s in scored if s["must_not_return_violations"]),
         "rank_constraints_total": len(constraints),
         "rank_constraints_held": sum(constraints),
+        # Only new_search has a LIKE pass; a truncated pass depends on timing, so its scores are not reproducible.
+        **({"like_truncated_cases": sum(1 for c in cases if c[system].get("like_truncated"))} if system == "new_search" else {}),
     }
 
 
 def _ratio(value: float | None, num: int, den: int) -> str:
     return "n/a (0/0)" if value is None else f"{value:.3f} ({num}/{den})"
+
+
+def _cell(value: bool | None) -> str:
+    return "—" if value is None else ("是" if value else "否")
+
+
+def _names(case: dict[str, Any], groups: list[str]) -> str:
+    labels = case["group_labels"]
+    return "<br>".join(labels.get(g, g) for g in groups) or "—"
 
 
 def _markdown(report: RunReport) -> str:
@@ -125,14 +136,22 @@ def _markdown(report: RunReport) -> str:
         f"{_ratio(rg['group_recall@5'], rg['expected_groups_found'], rg['expected_groups_total'])} |",
         f"| must_not_return_violations | {new['must_not_return_violations']}/{new['cases_scored']} | {rg['must_not_return_violations']}/{rg['cases_scored']} |",
         f"| rank_constraints 成立 | {new['rank_constraints_held']}/{new['rank_constraints_total']} | {rg['rank_constraints_held']}/{rg['rank_constraints_total']} |",
-        "", "## 逐案差異", "", "| 案例 | hit@5 new | hit@5 rg | top-5 不同 | new top-5 | rg top-5 |", "|---|---|---|---|---|---|",
+        "", "## 逐案差異", "", "| 案例 | hit@5 new | hit@5 rg | top-5 不同 | 預期 | 不得出現 | new top-5 | rg top-5 |", "|---|---|---|---|---|---|---|---|",
     ]
     for c in report.cases:
         new_s, rg_s = c["new_search"], c["rg_baseline"]
         lines.append(
-            f"| {c['id']} | {new_s['hit']} | {rg_s['hit']} | {'是' if c['top5_differs'] else '否'} | "
-            f"{', '.join(new_s['top5'])} | {', '.join(rg_s['top5'])} |"
+            f"| {c['id']} | {_cell(new_s['hit'])} | {_cell(rg_s['hit'])} | {_cell(c['top5_differs'])} | "
+            f"{_names(c, c['expected'])} | {_names(c, c['must_not_return'])} | "
+            f"{_names(c, new_s['top5'])} | {_names(c, rg_s['top5'])} |"
         )
+    truncated = [c["id"] for c in report.cases if c["new_search"]["like_truncated"]]
+    if truncated:
+        lines += [
+            "", "## LIKE 逾時截斷", "",
+            "下列案例的 LIKE 階段被 manual_deadline_ms 截斷，結果取決於執行時的速度，不可重現，不應拿來比較："
+            + ", ".join(truncated),
+        ]
     if report.not_evaluated:
         lines += ["", "## 未評估", "", "auto 案例本次不計分：" + ", ".join(report.not_evaluated)]
     return "\n".join(lines) + "\n"
@@ -148,9 +167,21 @@ def run_eval(
         os.umask(previous_umask)
 
 
+def _verify_frozen_files(dataset_dir: Path, manifest: dict[str, Any]) -> None:
+    """Every file the manifest lists must still hash to the frozen value (a missing file counts as changed)."""
+    changed = []
+    for name, expected in manifest["files"].items():
+        path = dataset_dir / name
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            changed.append(name)
+    if changed:
+        raise ValueError("dataset files changed since freeze: " + ", ".join(sorted(changed)))
+
+
 def _run(dataset_dir: Path, partition: str, workdir: Path, clock: Clock) -> RunReport:
     manifest_bytes = (dataset_dir / "manifest.yaml").read_bytes()
     manifest = yaml.safe_load(manifest_bytes)
+    _verify_frozen_files(dataset_dir, manifest)
     cases = [c for c in load_cases(dataset_dir / "cases.yaml") if c.partition == partition]
     scored_at = datetime.fromisoformat(manifest["scored_at"])
     canonical = frozenset(manifest["canonical_root_ids"])
@@ -172,7 +203,7 @@ def _run(dataset_dir: Path, partition: str, workdir: Path, clock: Clock) -> RunR
     run_at = clock.now()
     report = RunReport(
         partition=partition, run_at=run_at.isoformat(), manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
-        ranker_version=manifest["ranker_version"], scored_at=manifest["scored_at"], layers=LAYERS,
+        ranker_version=ranker_version(ranker), scored_at=manifest["scored_at"], layers=LAYERS,
         metrics={system: _metrics(records, system) for system in SYSTEMS}, cases=records,
         not_evaluated=[c.id for c in cases if c.mode != "manual"], json_path=Path(), md_path=Path(),
     )
@@ -197,10 +228,23 @@ def _score_case(
         mode="manual", freshness=freshness, canonical_root_ids=canonical, ranker=ranker, now=scored_at,
     )
     new_top = [r.content_group_id for r in response.results]
+    labels = _group_labels(conn, context, canonical)
     with tempfile.TemporaryDirectory(dir=workdir) as chunk_dir:
         rg_top = rg_baseline(conn, case, Path(chunk_dir), TOP_K, canonical_root_ids=canonical)
     new_score = {**_score(case, new_top), "scores": [r.score for r in response.results], "like_truncated": response.like_truncated}
     return {
         "id": case.id, "prompt": case.prompt, "expected_total": len(case.expected_content_groups),
+        "expected": list(case.expected_content_groups), "must_not_return": list(case.must_not_return),
+        "group_labels": labels,
         "new_search": new_score, "rg_baseline": _score(case, rg_top), "top5_differs": new_top != rg_top,
     }
+
+
+def _group_labels(conn: sqlite3.Connection, context: ProjectContext, canonical: frozenset[str]) -> dict[str, str]:
+    """content_group_id -> `source_root_id/relative_path` of its eligible representative for this case.
+    A group with no eligible representative is absent, so the report falls back to the id."""
+    cte, params = _rep_cte(
+        scope="default", mode="manual", source_kinds=None, project_ids=context.project_ids, canonical_root_ids=canonical
+    )
+    rows = conn.execute(f"{cte} SELECT content_group_id, source_root_id, relative_path FROM rep WHERE rn = 1", params)
+    return {group: f"{root}/{relative}" for group, root, relative in rows}
