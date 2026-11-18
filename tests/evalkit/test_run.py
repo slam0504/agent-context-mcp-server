@@ -1,0 +1,366 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+import yaml
+
+from agent_context.evalkit import baseline as baseline_module
+from agent_context.evalkit.baseline import rg_baseline
+from agent_context.evalkit.cases import load_cases
+from agent_context.evalkit.run import constraint_holds, run_eval
+from agent_context.query.context import ProjectContext
+from agent_context.query.engine import SearchFilters, run_search
+from agent_context.query.ranker import load_ranker_config
+from agent_context.query.snapshot import Freshness
+from agent_context.store import schema, sync
+from tests.evalkit.test_freeze import _case, _freeze, _row
+from tests.query.conftest import SHIPPED_CONFIG, IndexedProject, clock, indexed_project  # noqa: F401  (fixtures reused)
+
+CORPUS = Path(__file__).resolve().parent.parent.parent / "eval" / "synthetic" / "corpus"
+FROZEN = Freshness("frozen_snapshot", None, 1, 1, None, None, False)
+
+
+def _prepare(proj: IndexedProject) -> None:
+    """Synthetic corpus into the approved root, a ranker whose deadline cannot truncate, one real reconcile."""
+    for source in CORPUS.glob("*.md"):
+        shutil.copy(source, proj.approved_dir / source.name)
+    ranker = (SHIPPED_CONFIG / "ranker.yaml").read_text().replace("manual_deadline_ms: 1000", "manual_deadline_ms: 600000")
+    assert "600000" in ranker
+    (proj.config_dir / "ranker.yaml").write_text(ranker)
+    assert sync.reconcile(proj.config).outcome == "succeeded"
+
+
+def _group(proj: IndexedProject, name: str) -> str:
+    return _row(proj, "approved-memory", name)[1]
+
+
+def _dataset(proj, tmp_path, clock, cases, out="ds") -> Path:
+    _prepare(proj)
+    _freeze(proj, tmp_path, clock, cases, out=out)
+    return tmp_path / out
+
+
+def _run(ds: Path, tmp_path: Path, partition="calibration", **kw):
+    work = tmp_path / "work"
+    work.mkdir(exist_ok=True)
+    return run_eval(ds, partition=partition, workdir=work, **kw)
+
+
+def _conn(ds: Path):
+    return schema.open_reader(ds / "index.sqlite3")
+
+
+def _search_groups(ds: Path, case: dict, limit: int = 20) -> tuple[list[str], bool]:
+    ctx = case.get("project_context") or {"source": "none", "project_ids": [], "trusted": False}
+    manifest = yaml.safe_load((ds / "manifest.yaml").read_text())
+    from datetime import datetime
+
+    conn = _conn(ds)
+    try:
+        conn.execute("BEGIN")
+        response = run_search(
+            conn, query=case["prompt"], project_context=ProjectContext(ctx["source"], frozenset(ctx["project_ids"]), ctx["trusted"]),
+            scope="default", filters=SearchFilters(), limit=limit, mode="manual", freshness=FROZEN,
+            canonical_root_ids=frozenset(manifest["canonical_root_ids"]), ranker=load_ranker_config(ds / "config"),
+            now=datetime.fromisoformat(manifest["scored_at"]),
+        )
+    finally:
+        conn.close()
+    return [r.content_group_id for r in response.results], response.like_truncated
+
+
+def _frozen_case(ds: Path, case_id: str) -> dict:
+    return next(c for c in yaml.safe_load((ds / "cases.yaml").read_text())["cases"] if c["id"] == case_id)
+
+
+def _baseline(ds: Path, tmp_path: Path, case_id: str, limit: int = 20) -> list[str]:
+    case = next(c for c in load_cases(ds / "cases.yaml") if c.id == case_id)
+    work = tmp_path / f"bwork-{len(list(tmp_path.glob('bwork-*')))}"
+    work.mkdir()
+    canonical = frozenset(yaml.safe_load((ds / "manifest.yaml").read_text())["canonical_root_ids"])
+    conn = _conn(ds)
+    try:
+        conn.execute("BEGIN")
+        return rg_baseline(conn, case, work, limit, canonical_root_ids=canonical)
+    finally:
+        conn.close()
+
+
+def test_run_reports_both_systems_metrics_and_layers(indexed_project, tmp_path, clock):
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="a", prompt="deployment procedure", baseline_terms=["deployment"])])
+    report = _run(ds, tmp_path)
+    assert set(report.metrics) == {"new_search", "rg_baseline"}
+    assert {"hit_rate@5", "group_recall@5", "must_not_return_violations"} <= set(report.metrics["new_search"])
+    data = json.loads(report.json_path.read_text())
+    manifest_bytes = (ds / "manifest.yaml").read_bytes()
+    import hashlib
+
+    assert data["manifest_sha256"] == hashlib.sha256(manifest_bytes).hexdigest()
+    manifest = yaml.safe_load(manifest_bytes)
+    assert data["ranker_version"] == manifest["ranker_version"] and data["scored_at"] == manifest["scored_at"]
+    layers = {row["layer"]: row["verified"] for row in data["layers"]}
+    assert len(layers) == 4 and sum(layers.values()) == 1  # only the query-core layer is verified
+    text = report.md_path.read_text()
+    assert "涵蓋的層" in text and "ownership resolver" in text and "hit@5" in text and manifest["ranker_version"] in text
+    assert data["cases"][0]["id"] == "a" and "new_search" in data["cases"][0] and "rg_baseline" in data["cases"][0]
+
+
+def test_hit_rate_and_group_recall_use_stated_denominators(indexed_project, tmp_path, clock):
+    proj = indexed_project
+    _prepare(proj)
+    cases = [
+        _case(id="two", prompt="deployment procedure", baseline_terms=["deployment"],
+              expected_paths=[_row(proj, "approved-memory", "deploy-active.md")[0], _row(proj, "approved-memory", "sync-cjk.md")[0]]),
+        _case(id="miss", prompt="reviewable commits", baseline_terms=["reviewable"],
+              expected_paths=[_row(proj, "approved-memory", "deploy-old.md")[0]]),
+        _case(id="negative", prompt="reviewable commits", baseline_terms=["reviewable"]),
+    ]
+    _freeze(proj, tmp_path, clock, cases)
+    report = _run(tmp_path / "ds", tmp_path)
+    for system in ("new_search", "rg_baseline"):
+        m = report.metrics[system]
+        assert m["positives"] == 2 and m["hits"] == 1
+        assert m["hit_rate@5"] == 0.5
+        assert (m["expected_groups_found"], m["expected_groups_total"]) == (1, 3)
+        assert m["group_recall@5"] == pytest.approx(1 / 3)
+    md = report.md_path.read_text()
+    assert "1/2" in md and "1/3" in md
+
+
+def test_baseline_searches_short_terms_the_parser_skips(indexed_project, tmp_path, clock):
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="q", prompt="QZ", baseline_terms=["QZ"])])
+    short = _group(indexed_project, "short-term.md")
+    assert _baseline(ds, tmp_path, "q") == [short]
+    found, _ = _search_groups(ds, _frozen_case(ds, "q"))
+    assert found == []
+
+
+def test_baseline_and_search_see_the_same_eligible_documents(indexed_project, tmp_path, clock):
+    proj = indexed_project
+    beta = {"source": "project", "project_ids": [proj.project_ids["beta"]], "trusted": True}
+    cases = [
+        _case(id="roll", prompt="rollout", baseline_terms=["rollout"], project_context=beta),
+        _case(id="scratch", prompt="scratch", baseline_terms=["scratch"], project_context=beta),
+    ]
+    ds = _dataset(proj, tmp_path, clock, cases)
+    alpha_group = _group_alpha(ds)
+    roll_search, truncated = _search_groups(ds, _frozen_case(ds, "roll"))
+    assert not truncated
+    roll_baseline = _baseline(ds, tmp_path, "roll")
+    assert roll_search and set(roll_search) == set(roll_baseline)
+    assert alpha_group not in roll_baseline  # other project's memory: out of scope for both
+    # excluded by retrieval policy: present in the index, absent from both
+    excluded = _row(proj, "approved-memory", "excluded-note.md")[1]
+    assert _search_groups(ds, _frozen_case(ds, "scratch"))[0] == [] == _baseline(ds, tmp_path, "scratch")
+    conn = _conn(ds)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM documents WHERE content_group_id = ?", (excluded,)).fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def _group_alpha(ds: Path) -> str:
+    conn = _conn(ds)
+    try:
+        return conn.execute("SELECT content_group_id FROM documents WHERE relative_path LIKE '%alpha-hint.md'").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def test_baseline_reads_index_text_not_raw(indexed_project, tmp_path, clock):
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="fm", prompt="xylophone", baseline_terms=["xylophone"])])
+    raw = [p for p in (ds / "raw").rglob("frontmatter-only.md")]
+    assert raw and b"xylophone" in raw[0].read_bytes()  # the raw layer has the term ...
+    assert _baseline(ds, tmp_path, "fm") == []  # ... the index text does not, for either system
+    assert _search_groups(ds, _frozen_case(ds, "fm"))[0] == []
+
+
+def test_baseline_counts_per_chunk_and_aggregates_per_document(indexed_project, tmp_path, clock):
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="m", prompt="marmalade", baseline_terms=["marmalade"])])
+    heavy, light = _group(indexed_project, "chunk-heavy.md"), _group(indexed_project, "chunk-light.md")
+    assert _baseline(ds, tmp_path, "m") == [heavy, light]  # 2 chunk hits beat 1; the lighter one is still found
+    assert _baseline(ds, tmp_path, "m", limit=1) == [heavy]
+    files = sorted((tmp_path / "bwork-0").rglob("*.txt"))
+    conn = _conn(ds)
+    try:
+        eligible_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+    finally:
+        conn.close()
+    assert 0 < len(files) <= eligible_chunks  # one file per chunk of the eligible representatives
+    assert len({p.parent for p in files}) > 1 and all(p.stem.isdigit() for p in files)
+
+
+def test_baseline_does_not_match_across_chunk_boundaries(indexed_project, tmp_path, clock):
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="b", prompt="quartz", baseline_terms=["quartz"])])
+    conn = _conn(ds)
+    try:
+        texts = [t for (t,) in conn.execute("SELECT text FROM chunks WHERE relative_path = 'boundary.md' ORDER BY ordinal")]
+    finally:
+        conn.close()
+    assert len(texts) == 2 and texts[0].endswith("quar") and texts[1].startswith("# Tail")  # split exactly inside the term
+    assert _baseline(ds, tmp_path, "b") == []
+    assert _search_groups(ds, _frozen_case(ds, "b"))[0] == []
+
+
+def test_scores_are_identical_across_runs_at_different_times(indexed_project, tmp_path, clock):
+    cases = [_case(id="a", prompt="deployment procedure", baseline_terms=["deployment"]),
+             _case(id="b", prompt="marmalade", baseline_terms=["marmalade"])]
+    ds = _dataset(indexed_project, tmp_path, clock, cases)
+    first = _run(ds, tmp_path, clock=clock)
+    clock.advance(400 * 86400)
+    second = _run(ds, tmp_path, clock=clock)
+    assert first.json_path != second.json_path and first.run_at != second.run_at
+    a, b = json.loads(first.json_path.read_text()), json.loads(second.json_path.read_text())
+    assert a["cases"] == b["cases"] and a["metrics"] == b["metrics"] and a["scored_at"] == b["scored_at"]
+    assert a["cases"][0]["new_search"]["top5"]
+    assert not any(c["new_search"]["like_truncated"] for c in a["cases"])  # the deadline never cut the run short
+    assert a["run_at"] != b["run_at"]  # the run time is only in the header ...
+    assert second.md_path.name.startswith(clock.now().strftime("%Y%m%dT%H%M%S"))  # ... and the file name
+
+
+def test_holdout_and_calibration_are_reported_separately(indexed_project, tmp_path, clock):
+    cases = [
+        _case(id="cal", partition="calibration", prompt="marmalade", baseline_terms=["marmalade"]),
+        _case(id="hold", partition="holdout", prompt="deployment", baseline_terms=["deployment"]),
+        _case(id="auto1", partition="calibration", prompt="marmalade", baseline_terms=["marmalade"], mode="auto"),
+    ]
+    ds = _dataset(indexed_project, tmp_path, clock, cases)
+    cal = _run(ds, tmp_path, "calibration", clock=clock)
+    clock.advance(1)
+    hold = _run(ds, tmp_path, "holdout", clock=clock)
+    assert [c["id"] for c in json.loads(cal.json_path.read_text())["cases"]] == ["cal"]
+    assert [c["id"] for c in json.loads(hold.json_path.read_text())["cases"]] == ["hold"]
+    assert json.loads(cal.json_path.read_text())["not_evaluated"] == ["auto1"]
+    assert cal.json_path.name.endswith("-calibration.json") and hold.md_path.name.endswith("-holdout.md")
+    assert cal.partition == "calibration" and hold.partition == "holdout"
+
+
+def test_must_not_return_violation_is_counted(indexed_project, tmp_path, clock):
+    proj = indexed_project
+    _prepare(proj)
+    old = _row(proj, "approved-memory", "deploy-old.md")[0]
+    heavy = _row(proj, "approved-memory", "chunk-heavy.md")[0]
+    cases = [
+        _case(id="bad", prompt="deployment procedure", baseline_terms=["deployment"], must_not_return_paths=[old]),
+        _case(id="fine", prompt="deployment procedure", baseline_terms=["deployment"], must_not_return_paths=[heavy]),
+    ]
+    _freeze(proj, tmp_path, clock, cases)
+    report = _run(tmp_path / "ds", tmp_path)
+    for system in ("new_search", "rg_baseline"):
+        assert report.metrics[system]["must_not_return_violations"] == 1
+    by_id = {c["id"]: c for c in json.loads(report.json_path.read_text())["cases"]}
+    assert by_id["bad"]["new_search"]["must_not_return_violations"] == [_group(proj, "deploy-old.md")]
+    assert by_id["fine"]["rg_baseline"]["must_not_return_violations"] == []
+
+
+def test_rank_constraints_are_checked_on_the_top5():
+    assert constraint_holds(["a", "b"], {"before": "a", "after": "b"})
+    assert constraint_holds(["a"], {"before": "a", "after": "b"})  # the later one is not in the top 5
+    assert not constraint_holds(["b", "a"], {"before": "a", "after": "b"})
+    assert not constraint_holds(["b"], {"before": "a", "after": "b"})  # the required earlier one is missing
+
+
+def test_missing_rg_fails_loudly(indexed_project, tmp_path, clock, monkeypatch):
+    ds = _dataset(indexed_project, tmp_path, clock, [_case()])
+    monkeypatch.setattr(baseline_module.shutil, "which", lambda name: None)
+    with pytest.raises(RuntimeError, match="rg"):
+        _run(ds, tmp_path)
+
+
+def test_results_and_sidecars_are_private(indexed_project, tmp_path, clock):
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="a", prompt="marmalade", baseline_terms=["marmalade"])])
+    old = os.umask(0o022)
+    try:
+        report = _run(ds, tmp_path)
+        assert os.umask(0o022) == 0o022  # restored after the run
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(os.stat(ds / "results").st_mode) == 0o700
+    for path in (report.json_path, report.md_path):
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    loose = [str(p) for p in (ds, *ds.rglob("*")) if stat.S_IMODE(os.stat(p).st_mode) & 0o077]
+    assert loose == []
+
+
+_AUDIT_SCRIPT = textwrap.dedent(
+    """
+    import json, os, sys
+    dataset, workdir, src, repo = sys.argv[1:5]
+    sys.path[:] = [src] + [p for p in sys.path[1:] if p not in ("", src)]
+    allowed = [os.path.realpath(p) for p in (dataset, workdir, sys.prefix, sys.base_prefix, src)]
+    seen, bad, popen = [], [], []
+
+    def under(path):
+        real = os.path.realpath(path)
+        return any(real == a or real.startswith(a + os.sep) for a in allowed)
+
+    def hook(event, args):
+        if event == "subprocess.Popen":
+            popen.append([os.path.basename(str(args[0])), *map(str, args[1][1:2])])
+            if os.path.basename(str(args[0])) != "rg":
+                bad.append((event, str(args[0])))
+            return
+        if event not in ("open", "sqlite3.connect", "os.listdir", "os.scandir"):
+            return
+        target = args[0]
+        if isinstance(target, int):
+            return
+        target = os.fsdecode(target) if target is not None else os.getcwd()
+        if event == "sqlite3.connect" and target.startswith("file:"):
+            target = target[len("file:"):].split("?")[0]
+            target = target[2:] if target.startswith("//") else target
+        seen.append((event, target))
+        if not under(target):
+            bad.append((event, target))
+
+    sys.addaudithook(hook)
+    from pathlib import Path
+    from agent_context.evalkit.run import run_eval
+    run_eval(Path(dataset), partition="calibration", workdir=Path(workdir))
+    print(json.dumps({"bad": bad, "popen": popen, "connects": [t for e, t in seen if e == "sqlite3.connect"], "count": len(seen)}))
+    """
+)
+
+
+def test_run_touches_nothing_outside_dataset_and_workdir(indexed_project, tmp_path, clock):
+    proj = indexed_project
+    ds = _dataset(proj, tmp_path, clock, [_case(id="a", prompt="marmalade deployment", baseline_terms=["marmalade"])])
+    work = tmp_path / "work"
+    work.mkdir()
+    # Second guard: the original sources and state directory are gone before the run.
+    for name in ("approved", "mirror", "review", "auto-memory", "scan", "auto-plain", "auto-canon", "state", "config"):
+        shutil.rmtree(tmp_path / name)
+    script = tmp_path / "scripts" / "audit.py"
+    script.parent.mkdir()
+    script.write_text(_AUDIT_SCRIPT)
+    src = Path(__file__).resolve().parent.parent.parent / "src"
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    done = subprocess.run(
+        [sys.executable, str(script), str(ds), str(work), str(src), str(src.parent)],
+        capture_output=True, text=True, cwd=tmp_path / "work", env=env, check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    result = json.loads(done.stdout.strip().splitlines()[-1])
+    assert result["bad"] == []
+    assert result["connects"] and all(Path(c).resolve().is_relative_to(ds.resolve()) for c in result["connects"])
+    assert result["popen"] and all(p[0] == "rg" for p in result["popen"])
+
+
+def test_cli_run_scores_a_dataset(indexed_project, tmp_path, clock, capsys):
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="a", prompt="marmalade", baseline_terms=["marmalade"])])
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "scripts"))
+    try:
+        import eval as eval_cli  # scripts/eval.py
+    finally:
+        sys.path.pop(0)
+    assert eval_cli.main(["run", "--dataset", str(ds), "--partition", "calibration"]) == 0
+    assert "scored 1 cases" in capsys.readouterr().out
+    assert len(list((ds / "results").glob("*-calibration.md"))) == 1

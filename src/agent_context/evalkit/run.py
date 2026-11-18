@@ -1,0 +1,206 @@
+"""Offline comparison of manual search and the rg baseline on a frozen dataset (Plan 3 Task 11).
+
+Scoring depends only on the dataset (manifest.scored_at, the frozen index, config and cases). The
+run time appears in the result file name and header only. Everything this module creates is
+private: it runs under umask 077, because opening the WAL-mode index copy creates -wal/-shm
+files beside it.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import tempfile
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+
+from agent_context.evalkit.baseline import rg_baseline
+from agent_context.evalkit.cases import Case, load_cases
+from agent_context.query.context import ProjectContext
+from agent_context.query.engine import SearchFilters, run_search
+from agent_context.query.ranker import load_ranker_config
+from agent_context.query.snapshot import Freshness
+from agent_context.runtime.statefiles import SYSTEM_CLOCK, Clock
+from agent_context.store import schema
+
+TOP_K = 5
+SYSTEMS = ("new_search", "rg_baseline")
+LAYERS = [
+    {"layer": "query parser、policy／scope 過濾、代表文件、ranker", "verified": True, "note": "在索引快照上以 run_search 直接查詢"},
+    {"layer": "ingest／frontmatter／chunker", "verified": False, "note": "原始 bytes 已保存供日後重新 ingest 比對；本次比較不使用 raw"},
+    {"layer": "ownership resolver", "verified": False, "note": "使用快照內的 OwnershipResult 與案例保存的 project_context"},
+    {"layer": "freshness、狀態目錄、MCP 傳輸", "verified": False, "note": "離線執行使用固定的 Freshness"},
+]
+
+
+@dataclass(frozen=True)
+class RunReport:
+    partition: str
+    run_at: str
+    manifest_sha256: str
+    ranker_version: str
+    scored_at: str
+    layers: list[dict[str, Any]]
+    metrics: dict[str, dict[str, Any]]
+    cases: list[dict[str, Any]]
+    not_evaluated: list[str]
+    json_path: Path
+    md_path: Path
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "partition": self.partition, "run_at": self.run_at, "manifest_sha256": self.manifest_sha256,
+            "ranker_version": self.ranker_version, "scored_at": self.scored_at, "layers": self.layers,
+            "metrics": self.metrics, "cases": self.cases, "not_evaluated": self.not_evaluated,
+        }
+
+
+def constraint_holds(top5: list[str], constraint: dict[str, str]) -> bool:
+    """`before` must be in the top 5 and ahead of `after` (an `after` outside the top 5 is behind it)."""
+    if constraint["before"] not in top5:
+        return False
+    if constraint["after"] not in top5:
+        return True
+    return top5.index(constraint["before"]) < top5.index(constraint["after"])
+
+
+def _score(case: Case, top5: list[str]) -> dict[str, Any]:
+    expected = list(case.expected_content_groups)
+    return {
+        "top5": top5,
+        "hit": any(g in top5 for g in expected) if expected else None,
+        "expected_found": [g for g in expected if g in top5],
+        "must_not_return_violations": [g for g in case.must_not_return if g in top5],
+        "rank_constraints_held": [constraint_holds(top5, c) for c in case.rank_constraints],
+    }
+
+
+def _metrics(cases: list[dict[str, Any]], system: str) -> dict[str, Any]:
+    scored = [c[system] for c in cases]
+    positives = [(c, c[system]) for c in cases if c["expected_total"] > 0]
+    hits = sum(1 for _, s in positives if s["hit"])
+    expected_total = sum(c["expected_total"] for c, _ in positives)
+    found = sum(len(s["expected_found"]) for _, s in positives)
+    constraints = [held for s in scored for held in s["rank_constraints_held"]]
+    return {
+        "cases_scored": len(cases),
+        "positives": len(positives),
+        "hits": hits,
+        "hit_rate@5": hits / len(positives) if positives else None,
+        "expected_groups_total": expected_total,
+        "expected_groups_found": found,
+        "group_recall@5": found / expected_total if expected_total else None,
+        "must_not_return_violations": sum(1 for s in scored if s["must_not_return_violations"]),
+        "rank_constraints_total": len(constraints),
+        "rank_constraints_held": sum(constraints),
+    }
+
+
+def _ratio(value: float | None, num: int, den: int) -> str:
+    return "n/a (0/0)" if value is None else f"{value:.3f} ({num}/{den})"
+
+
+def _markdown(report: RunReport) -> str:
+    lines = [
+        f"# 離線評估報告：{report.partition}", "",
+        f"- 執行時間（只影響檔名與本標頭）：{report.run_at}",
+        f"- manifest sha256：{report.manifest_sha256}",
+        f"- ranker_version：{report.ranker_version}",
+        f"- scored_at：{report.scored_at}", "",
+        "## 涵蓋的層", "", "| 層 | 本次是否驗證 | 說明 |", "|---|---|---|",
+        *(f"| {r['layer']} | {'是' if r['verified'] else '否'} | {r['note']} |" for r in report.layers), "",
+        "## 指標", "", "分母：`hit_rate@5` 為計分的正例數；`group_recall@5` 為所有正例的預期 group 數總和；"
+        "`must_not_return_violations` 為案例數。", "",
+        "| 指標 | new_search | rg_baseline |", "|---|---|---|",
+    ]
+    new, rg = report.metrics["new_search"], report.metrics["rg_baseline"]
+    lines += [
+        f"| hit_rate@5 | {_ratio(new['hit_rate@5'], new['hits'], new['positives'])} | {_ratio(rg['hit_rate@5'], rg['hits'], rg['positives'])} |",
+        f"| group_recall@5 | {_ratio(new['group_recall@5'], new['expected_groups_found'], new['expected_groups_total'])} | "
+        f"{_ratio(rg['group_recall@5'], rg['expected_groups_found'], rg['expected_groups_total'])} |",
+        f"| must_not_return_violations | {new['must_not_return_violations']}/{new['cases_scored']} | {rg['must_not_return_violations']}/{rg['cases_scored']} |",
+        f"| rank_constraints 成立 | {new['rank_constraints_held']}/{new['rank_constraints_total']} | {rg['rank_constraints_held']}/{rg['rank_constraints_total']} |",
+        "", "## 逐案差異", "", "| 案例 | hit@5 new | hit@5 rg | top-5 不同 | new top-5 | rg top-5 |", "|---|---|---|---|---|---|",
+    ]
+    for c in report.cases:
+        new_s, rg_s = c["new_search"], c["rg_baseline"]
+        lines.append(
+            f"| {c['id']} | {new_s['hit']} | {rg_s['hit']} | {'是' if c['top5_differs'] else '否'} | "
+            f"{', '.join(new_s['top5'])} | {', '.join(rg_s['top5'])} |"
+        )
+    if report.not_evaluated:
+        lines += ["", "## 未評估", "", "auto 案例本次不計分：" + ", ".join(report.not_evaluated)]
+    return "\n".join(lines) + "\n"
+
+
+def run_eval(
+    dataset_dir: Path, *, partition: Literal["calibration", "holdout"], workdir: Path, clock: Clock = SYSTEM_CLOCK
+) -> RunReport:
+    previous_umask = os.umask(0o077)
+    try:
+        return _run(dataset_dir, partition, workdir, clock)
+    finally:
+        os.umask(previous_umask)
+
+
+def _run(dataset_dir: Path, partition: str, workdir: Path, clock: Clock) -> RunReport:
+    manifest_bytes = (dataset_dir / "manifest.yaml").read_bytes()
+    manifest = yaml.safe_load(manifest_bytes)
+    cases = [c for c in load_cases(dataset_dir / "cases.yaml") if c.partition == partition]
+    scored_at = datetime.fromisoformat(manifest["scored_at"])
+    canonical = frozenset(manifest["canonical_root_ids"])
+    freshness = Freshness(
+        observed_state="frozen_snapshot", reason=None, index_generation=manifest["index_generation"],
+        last_clean_generation=manifest["last_clean_generation"], last_reconcile_completed_at=None,
+        pending_work=None, stale=False,
+    )
+    ranker = load_ranker_config(dataset_dir / "config")
+    records: list[dict[str, Any]] = []
+    conn = schema.open_reader(dataset_dir / "index.sqlite3")
+    try:
+        conn.execute("BEGIN")
+        for case in (c for c in cases if c.mode == "manual"):
+            records.append(_score_case(conn, case, workdir, freshness, canonical, ranker, scored_at))
+    finally:
+        conn.close()
+
+    run_at = clock.now()
+    report = RunReport(
+        partition=partition, run_at=run_at.isoformat(), manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+        ranker_version=manifest["ranker_version"], scored_at=manifest["scored_at"], layers=LAYERS,
+        metrics={system: _metrics(records, system) for system in SYSTEMS}, cases=records,
+        not_evaluated=[c.id for c in cases if c.mode != "manual"], json_path=Path(), md_path=Path(),
+    )
+    results = dataset_dir / "results"
+    results.mkdir(mode=0o700, exist_ok=True)
+    stamp = run_at.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    json_path, md_path = results / f"{stamp}-{partition}.json", results / f"{stamp}-{partition}.md"
+    report = RunReport(**{**report.__dict__, "json_path": json_path, "md_path": md_path})
+    json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    md_path.write_text(_markdown(report), encoding="utf-8")
+    return report
+
+
+def _score_case(
+    conn: sqlite3.Connection, case: Case, workdir: Path, freshness: Freshness, canonical: frozenset[str],
+    ranker: Any, scored_at: datetime,
+) -> dict[str, Any]:
+    raw = case.project_context or {"source": "none", "project_ids": [], "trusted": False}
+    context = ProjectContext(raw["source"], frozenset(raw["project_ids"]), raw["trusted"])
+    response = run_search(
+        conn, query=case.prompt, project_context=context, scope="default", filters=SearchFilters(), limit=TOP_K,
+        mode="manual", freshness=freshness, canonical_root_ids=canonical, ranker=ranker, now=scored_at,
+    )
+    new_top = [r.content_group_id for r in response.results]
+    with tempfile.TemporaryDirectory(dir=workdir) as chunk_dir:
+        rg_top = rg_baseline(conn, case, Path(chunk_dir), TOP_K, canonical_root_ids=canonical)
+    new_score = {**_score(case, new_top), "like_truncated": response.like_truncated}
+    return {
+        "id": case.id, "prompt": case.prompt, "expected_total": len(case.expected_content_groups),
+        "new_search": new_score, "rg_baseline": _score(case, rg_top), "top5_differs": new_top != rg_top,
+    }
