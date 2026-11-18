@@ -52,6 +52,8 @@ def read_snapshot(db_path: Path) -> Iterator[tuple[sqlite3.Connection, Mapping[s
     except schema.JournalModeError:
         raise _unavailable("schema_mismatch") from None
     except sqlite3.Error:
+        # Intentional: any other unreadable or corrupt database maps to no_index, because spec 7.5
+        # defines only no_index, schema_mismatch and schema_newer.
         raise _unavailable("no_index") from None
     try:
         conn.execute("BEGIN")
