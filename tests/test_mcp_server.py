@@ -127,7 +127,8 @@ def test_response_contains_no_absolute_path(server, indexed_project, tmp_path):
         "source_root_id": rel["source_root_id"], "relative_path": rel["relative_path"], "cwd": alpha,
     })
     assert got["segments"]
-    _, missing = _call(server, "get_context", {"source_root_id": "approved-memory", "relative_path": "nope.md"})
+    result, missing = _call(server, "get_context", {"source_root_id": "approved-memory", "relative_path": "nope.md"})
+    assert result.is_error is True and missing["error"]["code"] == "not_found"
     for payload in (found, got, missing):
         text = json.dumps(payload)
         assert str(tmp_path) not in text
@@ -206,3 +207,40 @@ def test_missing_index_is_structured_error_not_traceback(server, indexed_project
     assert "Traceback" not in json.dumps(payload)
     result, payload = _call(server, "get_context", {"source_root_id": "approved-memory", "relative_path": "global-style.md"})
     assert result.is_error and payload["error"]["code"] == "index_unavailable"
+
+
+def test_unresolvable_cwd_searches_global_only(server, tmp_path):
+    async def steps(client):
+        return [
+            await client.call_tool("search_context", {"query": "rollout commits", "cwd": cwd})
+            for cwd in ("relative/path", str(tmp_path / "does-not-exist"))
+        ]
+
+    for result in _session(server, steps):
+        assert not result.is_error
+        payload = _decode(result)
+        assert payload["project_context"] == {"source": "cwd", "project_ids": [], "trusted": False}
+        assert payload["results"]
+        assert all(r["scope"] == "global" for r in payload["results"])
+        assert not any("hint" in k for k in _keys(payload))
+
+
+def test_get_context_hides_copies_and_missing_documents_alike(server, indexed_project):
+    beta_rel = f"{claude_slug(indexed_project.repo_dirs['beta'].resolve())}/memory/beta-hint.md"
+
+    async def steps(client):
+        mirror = await client.call_tool("get_context", {"source_root_id": "a-mirror", "relative_path": "identical.md"})
+        missing = await client.call_tool("get_context", {"source_root_id": "approved-memory", "relative_path": "nope.md"})
+        out_of_scope = await client.call_tool(
+            "get_context", {"source_root_id": "claude-auto-memory", "relative_path": beta_rel},
+        )
+        return mirror, missing, out_of_scope
+
+    mirror, missing, out_of_scope = _session(server, steps)
+    for result in (mirror, missing, out_of_scope):
+        assert result.is_error is True
+        assert set(_decode(result)) == {"error"}  # no document or segments
+    assert _decode(mirror)["error"]["code"] == "not_representative"
+    assert "approved-memory:identical.md" in _decode(mirror)["error"]["message"]
+    assert _decode(missing)["error"]["code"] == "not_found"
+    assert _decode(missing)["error"] == _decode(out_of_scope)["error"]  # same code and message: no existence leak

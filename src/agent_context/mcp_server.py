@@ -8,7 +8,6 @@ Responses are built from an explicit allowlist and never contain an absolute pat
 """
 from __future__ import annotations
 
-import dataclasses
 import json
 import sys
 import traceback
