@@ -679,7 +679,8 @@ def test_must_not_return_violation_is_counted(...)
 - [ ] **Step 2–4:** 跑 `tests/evalkit/`，先 FAIL 後 PASS。
 - [ ] **Step 5:** 完整測試兩個 venv 通過。
 - [ ] **Step 6:** Commit：`Compare manual search with an rg baseline offline on a frozen dataset`
-- [ ] **Step 7（等待中，需 DB 與使用者授權）：** 本機預設的 `state_dir`（`~/.local/state/agent-context`）目前不存在，沒有可凍結的 index。建立 index 需要執行首次建置（`reconcile`／`rebuild`），這仍未授權，本計畫**不**自行執行。取得授權並建好 DB 後，以 Task 0 的草稿執行 `scripts/eval.py freeze` 與 `run --partition calibration`，結果交使用者驗收。在此之前，真實資料評估列為「待驗證：等待 DB」。holdout 只在 calibration 調參結束後建立並執行一次。
+- [x] **Step 7：** 本機預設的 `state_dir`（`~/.local/state/agent-context`）目前不存在，沒有可凍結的 index。建立 index 需要執行首次建置（`reconcile`／`rebuild`），這仍未授權，本計畫**不**自行執行。取得授權並建好 DB 後，以 Task 0 的草稿執行 `scripts/eval.py freeze` 與 `run --partition calibration`，結果交使用者驗收。在此之前，真實資料評估列為「待驗證：等待 DB」。holdout 只在 calibration 調參結束後建立並執行一次。
+  - 結果（2026-11-19，dac32b9，使用者驗收通過）：經授權執行首次 `reconcile`（未執行 `rebuild`），結果為 `completed_with_errors`、`clean=true`、generation 1、989 份文件，含 1 筆預期內的 `too_large`（Plan 2b 計畫超過 1 MiB）。草稿 `FROZEN.sha256` 核對通過，freeze 到 `eval/local/2026-11-calibration-20261119/`，`raw_mismatches=[]`。calibration 指標：new_search hit_rate@5 0.600（6/10）、group_recall@5 0.529（9/17）；rg baseline 1.000（10/10）、1.000（17/17）；兩邊 must_not_return 違規皆 0/12，`like_truncated` 0 案。new_search 落後 rg 的案例為 cal-004、005、006、010。驗收範圍只到「取得真實資料評估結果」，new_search 檢索品質**未**通過驗收；短詞規則、中文解析、同分排序與案例結構的影響尚未建立因果證據。報告在 `results/20261119T041702846298Z-calibration.{md,json}`，執行證據在 `eval/local/step7-2026-11-19/`。
 
 ---
 
@@ -691,7 +692,7 @@ def test_must_not_return_violation_is_counted(...)
 | 審查 | 每個 Task 由獨立 reviewer 審查；**另外**每個 PR 合併前對整個 Part 的 diff 做一次整體審查（逐 Task 審查不取代 PR 審查） | 每個 Task、每個 PR |
 | SDK 整合 | Task 0 的 (a) 安裝與 import、(b) SDK client stdio 往返分開記錄；Part B 的測試只證明 (b) 層級 | Task 0、Part B |
 | 真實 host | MCP 在 Claude Code／Codex 的註冊、呼叫與 cwd 行為（spec 8.4 第 1、8、9 項的 host 部分） | 未驗證，Plan 4 |
-| 真實資料 | 本機 DB 目前不存在；對真實 index 的 `search`／`get`／`mcp` 手動檢查與 Part C Step 7 都等待 DB，不自行 rebuild | 待驗證：等待 DB 與授權 |
+| 真實資料 | Part C Step 7 已於 2026-11-19 完成 calibration（見 Step 7 結果）；new_search 品質未通過，待診斷。對真實 index 的 `search`／`get`／`mcp` 手動檢查仍未執行 | Step 7 已驗收；其餘待驗證 |
 | 使用者驗收 | Task 0 的草稿案例；Part C Step 7 的 calibration 報告 | Task 0、Part C |
 | 未涵蓋 | 延遲門檻（Plan 5）；ingest 與 ownership resolver 在評估中的重現；全 index 錯誤數等延後的回應欄位（D8） | 列為待驗證或延後 |
 
