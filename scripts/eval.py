@@ -48,6 +48,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+def _print_notes(exc: BaseException) -> None:
+    for note in getattr(exc, "__notes__", ()):
+        print(f"eval: {note}", file=sys.stderr)
+
+
 def _run_command(args: argparse.Namespace) -> int:
     try:
         if args.workdir is not None:
@@ -58,9 +63,11 @@ def _run_command(args: argparse.Namespace) -> int:
                 report = run_eval(args.dataset, partition=args.partition, workdir=Path(scratch))
     except (ValueError, OSError, RuntimeError, ConfigError, QueryError, sqlite3.Error) as exc:
         print(f"eval: {exc}", file=sys.stderr)
+        _print_notes(exc)
         return 1
     except KeyError as exc:
         print(f"eval: dataset manifest is missing key {exc}", file=sys.stderr)
+        _print_notes(exc)
         return 1
     print(f"scored {len(report.cases)} cases -> {report.md_path}")
     return 0

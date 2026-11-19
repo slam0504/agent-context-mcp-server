@@ -56,7 +56,12 @@ def _run(ds: Path, tmp_path: Path, partition="calibration", **kw):
 
 
 def _conn(ds: Path):
-    return schema.open_reader(ds / "index.sqlite3")
+    """Open a copy: opening the frozen index in place would leave -wal/-shm that a later run rejects."""
+    import tempfile
+
+    copy_dir = Path(tempfile.mkdtemp(prefix="inspect-", dir=ds.parent))
+    shutil.copyfile(ds / "index.sqlite3", copy_dir / "index.sqlite3")
+    return schema.open_reader(copy_dir / "index.sqlite3")
 
 
 def _search_groups(ds: Path, case: dict, limit: int = 20) -> tuple[list[str], bool]:
@@ -377,7 +382,7 @@ def test_run_touches_nothing_outside_dataset_and_workdir(indexed_project, tmp_pa
     assert done.returncode == 0, done.stderr
     result = json.loads(done.stdout.strip().splitlines()[-1])
     assert result["bad"] == []
-    assert result["connects"] and all(Path(c).resolve().is_relative_to(ds.resolve()) for c in result["connects"])
+    assert result["connects"] and all(Path(c).resolve().is_relative_to(work.resolve()) for c in result["connects"])
     assert result["popen"] and all(p[0] == "rg" for p in result["popen"])
 
 
@@ -513,6 +518,19 @@ def test_cli_reports_known_failures_on_one_line(indexed_project, tmp_path, clock
     assert err.startswith("eval: ") and "Traceback" not in err and len(err.strip().splitlines()) == 1
 
 
+def test_cli_prints_a_failed_cleanup_after_the_original_error(indexed_project, tmp_path, clock, capsys, monkeypatch):
+    from agent_context.evalkit import run as run_module
+
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="a", prompt="marmalade", baseline_terms=["marmalade"])])
+    monkeypatch.setattr(run_module, "_score_case", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("scoring failed")))
+    _failing_rmtree(monkeypatch)
+    work = tmp_path / "cli-work"
+    assert _eval_cli().main(["run", "--dataset", str(ds), "--partition", "calibration", "--workdir", str(work)]) == 1
+    lines = capsys.readouterr().err.strip().splitlines()
+    assert lines[0] == "eval: scoring failed"
+    assert len(lines) == 2 and lines[1].startswith("eval: could not remove the temporary index copy")
+
+
 def test_cli_freeze_with_missing_index_is_a_one_line_error(indexed_project, tmp_path, clock, capsys):
     proj = indexed_project
     proj.db_path.unlink()
@@ -537,3 +555,156 @@ def test_cli_creates_the_workdir_private(indexed_project, tmp_path, clock):
     finally:
         os.umask(old)
     assert stat.S_IMODE(os.stat(work).st_mode) == 0o700
+
+
+def _tree(root: Path) -> set[str]:
+    return {str(p.relative_to(root)) for p in root.rglob("*") if "results" not in p.relative_to(root).parts}
+
+
+def _hashes(root: Path) -> dict[str, str]:
+    import hashlib
+
+    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(root.rglob("*")) if p.is_file() and "results" not in p.relative_to(root).parts}
+
+
+def test_runs_leave_the_dataset_directory_exactly_as_frozen(indexed_project, tmp_path, clock):
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="a", prompt="marmalade", baseline_terms=["marmalade"])])
+    tree, hashes = _tree(ds), _hashes(ds)
+    _run(ds, tmp_path)
+    _run(ds, tmp_path)
+    assert _tree(ds) == tree
+    assert not [n for n in _tree(ds) if n.endswith(("-wal", "-shm", "-journal"))]
+    assert _hashes(ds) == hashes
+
+
+@pytest.mark.parametrize("extra", ["index.sqlite3-wal", "index.sqlite3-shm", "index.sqlite3-journal", "stray.txt", "config/stray.yaml"])
+def test_run_refuses_an_unlisted_file_in_the_dataset(indexed_project, tmp_path, clock, extra):
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="a", prompt="marmalade", baseline_terms=["marmalade"])])
+    (ds / extra).write_bytes(b"not frozen")
+    with pytest.raises(ValueError, match="dataset files changed since freeze") as err:
+        _run(ds, tmp_path)
+    assert extra in str(err.value)
+    assert not (ds / "results").exists()
+
+
+def test_run_ignores_results_and_raw_subtrees_when_checking_the_file_list(indexed_project, tmp_path, clock):
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="a", prompt="marmalade", baseline_terms=["marmalade"])])
+    _run(ds, tmp_path)
+    _run(ds, tmp_path)  # results/ from the first run is not an unlisted file
+    assert (ds / "raw").is_dir()
+
+
+def _spy_index_copy(monkeypatch, seen: dict) -> None:
+    from agent_context.evalkit import run as run_module
+
+    real = run_module._score_case
+
+    def spy(conn, *args, **kwargs):
+        main = Path(conn.execute("PRAGMA database_list").fetchone()[2])
+        seen["dir"] = main.parent
+        seen["modes"] = {p.name: stat.S_IMODE(os.stat(p).st_mode) for p in main.parent.iterdir()}
+        seen["dir_mode"] = stat.S_IMODE(os.stat(main.parent).st_mode)
+        seen["main"] = main
+        return real(conn, *args, **kwargs)
+
+    monkeypatch.setattr(run_module, "_score_case", spy)
+
+
+def test_run_scores_a_private_copy_and_removes_it_afterwards(indexed_project, tmp_path, clock, monkeypatch):
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="a", prompt="marmalade", baseline_terms=["marmalade"])])
+    seen: dict = {}
+    _spy_index_copy(monkeypatch, seen)
+    old = os.umask(0o022)
+    try:
+        _run(ds, tmp_path)
+    finally:
+        os.umask(old)
+    work = (tmp_path / "work").resolve()
+    assert seen["dir"].resolve().is_relative_to(work) and seen["dir"].resolve() != ds.resolve()
+    assert seen["dir_mode"] == 0o700
+    assert seen["main"].name == "index.sqlite3"
+    print("observed modes during run:", seen["modes"])
+    assert seen["modes"] and all(mode == 0o600 for mode in seen["modes"].values()), seen["modes"]
+    assert not seen["dir"].exists()
+    assert list(work.iterdir()) == []
+
+
+def test_private_copy_is_removed_when_scoring_raises(indexed_project, tmp_path, clock, monkeypatch):
+    from agent_context.evalkit import run as run_module
+
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="a", prompt="marmalade", baseline_terms=["marmalade"])])
+    seen: dict = {}
+
+    def boom(conn, *args, **kwargs):
+        seen["dir"] = Path(conn.execute("PRAGMA database_list").fetchone()[2]).parent
+        raise RuntimeError("scoring failed")
+
+    monkeypatch.setattr(run_module, "_score_case", boom)
+    with pytest.raises(RuntimeError, match="scoring failed"):
+        _run(ds, tmp_path)
+    assert seen["dir"].resolve().is_relative_to((tmp_path / "work").resolve())
+    assert not seen["dir"].exists()
+    assert not [n for n in _tree(ds) if n.endswith(("-wal", "-shm"))]
+
+
+def _failing_rmtree(monkeypatch):
+    from agent_context.evalkit import run as run_module
+
+    attempts: list[Path] = []
+    real_rmtree = shutil.rmtree
+
+    def refuse(path, *args, **kwargs):
+        # shutil is shared with the rg baseline's temp dirs; only the index copy's removal fails.
+        if not Path(path).name.startswith("index-"):
+            return real_rmtree(path, *args, **kwargs)
+        attempts.append(Path(path))
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(run_module.shutil, "rmtree", refuse)
+    return attempts
+
+
+def test_run_reports_a_failed_cleanup_of_the_private_copy(indexed_project, tmp_path, clock, monkeypatch):
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="a", prompt="marmalade", baseline_terms=["marmalade"])])
+    attempts = _failing_rmtree(monkeypatch)
+    with pytest.raises(OSError, match="could not remove the temporary index copy") as raised:
+        _run(ds, tmp_path)
+    assert len(attempts) == 1
+    assert str(attempts[0]) in str(raised.value)
+    assert (attempts[0] / "index.sqlite3").is_file()  # the copy really is still there, and the error says where
+
+
+def test_failed_cleanup_after_a_scoring_error_keeps_the_original_error(indexed_project, tmp_path, clock, monkeypatch):
+    from agent_context.evalkit import run as run_module
+
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="a", prompt="marmalade", baseline_terms=["marmalade"])])
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("scoring failed")
+
+    monkeypatch.setattr(run_module, "_score_case", boom)
+    attempts = _failing_rmtree(monkeypatch)
+    with pytest.raises(RuntimeError, match="scoring failed") as raised:
+        _run(ds, tmp_path)
+    notes = getattr(raised.value, "__notes__", [])
+    assert len(notes) == 1
+    assert "could not remove the temporary index copy" in notes[0] and str(attempts[0]) in notes[0]
+
+
+def test_run_refuses_a_copy_whose_hash_differs_from_the_manifest(indexed_project, tmp_path, clock, monkeypatch):
+    from agent_context.evalkit import run as run_module
+
+    ds = _dataset(indexed_project, tmp_path, clock, [_case(id="a", prompt="marmalade", baseline_terms=["marmalade"])])
+    real_copy = shutil.copyfile
+
+    def corrupting_copy(src, dst, *a, **kw):
+        out = real_copy(src, dst, *a, **kw)
+        if Path(src).name == "index.sqlite3":
+            with open(dst, "ab") as f:
+                f.write(b"x")
+        return out
+
+    monkeypatch.setattr(run_module.shutil, "copyfile", corrupting_copy)
+    with pytest.raises(ValueError, match=r"index\.sqlite3"):
+        _run(ds, tmp_path)
+    assert list((tmp_path / "work").iterdir()) == []

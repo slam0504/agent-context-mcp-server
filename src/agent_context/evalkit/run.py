@@ -2,14 +2,17 @@
 
 Scoring depends only on the dataset (manifest.scored_at, the frozen index, config and cases). The
 run time appears in the result file name and header only. Everything this module creates is
-private: it runs under umask 077, because opening the WAL-mode index copy creates -wal/-shm
-files beside it.
+private: it runs under umask 077. The frozen dataset is never opened directly: opening a WAL-mode
+database creates -wal/-shm files beside it, so each run copies the verified index into its own
+private temporary directory under workdir and opens that copy. The dataset directory gains only
+results/.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import tempfile
 from dataclasses import dataclass
@@ -167,15 +170,45 @@ def run_eval(
         os.umask(previous_umask)
 
 
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def _verify_frozen_files(dataset_dir: Path, manifest: dict[str, Any]) -> None:
-    """Every file the manifest lists must still hash to the frozen value (a missing file counts as changed)."""
+    """The dataset must hold exactly the files the manifest lists, each still at its frozen hash.
+
+    A missing or modified file counts as changed. A file the manifest does not list counts as changed
+    too (a stale -wal could otherwise be replayed into the index); manifest.yaml itself and the raw/
+    and results/ subtrees are not frozen files and are skipped."""
     changed = []
     for name, expected in manifest["files"].items():
         path = dataset_dir / name
-        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+        if not path.is_file() or _sha256_file(path) != expected:
             changed.append(name)
+    for path in dataset_dir.rglob("*"):
+        relative = path.relative_to(dataset_dir)
+        if relative.parts[0] in ("raw", "results") or relative == Path("manifest.yaml") or not path.is_file():
+            continue
+        if relative.as_posix() not in manifest["files"]:
+            changed.append(relative.as_posix())
     if changed:
         raise ValueError("dataset files changed since freeze: " + ", ".join(sorted(changed)))
+
+
+def _copy_verified_index(dataset_dir: Path, manifest: dict[str, Any], target_dir: Path) -> Path:
+    copy = target_dir / "index.sqlite3"
+    shutil.copyfile(dataset_dir / "index.sqlite3", copy)
+    if _sha256_file(copy) != manifest["files"]["index.sqlite3"]:
+        raise ValueError("dataset files changed since freeze: index.sqlite3")
+    return copy
+
+
+def _remove_index_copy(index_dir: Path) -> None:
+    """The copy holds the whole index, so a cleanup failure is raised, never ignored."""
+    try:
+        shutil.rmtree(index_dir)
+    except OSError as exc:
+        raise OSError(f"could not remove the temporary index copy at {index_dir}; remove it manually: {exc}") from exc
 
 
 def _run(dataset_dir: Path, partition: str, workdir: Path, clock: Clock) -> RunReport:
@@ -192,13 +225,24 @@ def _run(dataset_dir: Path, partition: str, workdir: Path, clock: Clock) -> RunR
     )
     ranker = load_ranker_config(dataset_dir / "config")
     records: list[dict[str, Any]] = []
-    conn = schema.open_reader(dataset_dir / "index.sqlite3")
+    # mkdtemp creates the directory 0700; the copy and its -wal/-shm sidecars are 0600 under run_eval's umask.
+    index_dir = Path(tempfile.mkdtemp(prefix="index-", dir=workdir))
     try:
-        conn.execute("BEGIN")
-        for case in (c for c in cases if c.mode == "manual"):
-            records.append(_score_case(conn, case, workdir, freshness, canonical, ranker, scored_at))
-    finally:
-        conn.close()
+        conn = schema.open_reader(_copy_verified_index(dataset_dir, manifest, index_dir))
+        try:
+            conn.execute("BEGIN")
+            for case in (c for c in cases if c.mode == "manual"):
+                records.append(_score_case(conn, case, workdir, freshness, canonical, ranker, scored_at))
+        finally:
+            conn.close()
+    except BaseException as error:
+        # Keep the original error; a failed cleanup is reported as a note on it.
+        try:
+            _remove_index_copy(index_dir)
+        except OSError as cleanup_error:
+            error.add_note(str(cleanup_error))
+        raise
+    _remove_index_copy(index_dir)
 
     run_at = clock.now()
     report = RunReport(
