@@ -117,6 +117,8 @@ def _group_map(conn: sqlite3.Connection) -> dict[str, str]:
 
 
 def _to_groups(case: Case, groups: dict[str, str], unmapped: list[str]) -> dict[str, Any]:
+    known_groups = set(groups.values())
+
     def convert(paths: list[str]) -> list[str]:
         result = []
         for path in paths:
@@ -126,14 +128,20 @@ def _to_groups(case: Case, groups: dict[str, str], unmapped: list[str]) -> dict[
                 unmapped.append(f"{case.id}: {path}")
         return result
 
+    def check_groups(ids: list[str]) -> list[str]:
+        unknown = [g for g in ids if g not in known_groups]
+        unmapped.extend(f"{case.id}: {g}" for g in unknown)
+        return [g for g in ids if g in known_groups]
+
+    def side(value: str) -> str:
+        # An absolute path maps to its group; anything else must already be a known content group id.
+        converted = convert([value]) if value.startswith("/") else check_groups([value])
+        return converted[0] if converted else value
+
     record = asdict(case)
-    expected = list(case.expected_content_groups) + convert(case.expected_paths)
-    banned = list(case.must_not_return) + convert(case.must_not_return_paths)
-    # A constraint side that is not an absolute path is already a content group id.
-    constraints = [
-        {side: (convert([c[side]]) or [c[side]])[0] if c[side].startswith("/") else c[side] for side in ("before", "after")}
-        for c in case.rank_constraints
-    ]
+    expected = check_groups(list(case.expected_content_groups)) + convert(case.expected_paths)
+    banned = check_groups(list(case.must_not_return)) + convert(case.must_not_return_paths)
+    constraints = [{key: side(c[key]) for key in ("before", "after")} for c in case.rank_constraints]
     record.pop("expected_paths")
     record.pop("must_not_return_paths")
     record.update(expected_content_groups=expected, must_not_return=banned, rank_constraints=constraints)

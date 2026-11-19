@@ -155,6 +155,36 @@ def test_draft_paths_become_content_groups_and_unknown_paths_are_rejected(indexe
     assert not (tmp_path / "ds-bad").exists()
 
 
+def test_unknown_content_group_ids_and_relative_constraint_sides_are_rejected(indexed_project, tmp_path, clock):
+    _, group, _ = _row(indexed_project, "approved-memory", "deploy-active.md")
+    bad = [
+        _case(id="e1", expected_content_groups=["no-such-group"]),
+        _case(id="m1", must_not_return=["typo-group"]),
+        _case(id="r1", rank_constraints=[{"before": "relative/path.md", "after": group}]),
+        _case(id="r2", rank_constraints=[{"before": group, "after": "also-unknown"}]),
+    ]
+    with pytest.raises(ValueError, match="draft paths not found") as err:
+        _freeze(indexed_project, tmp_path, clock, bad, out="ds-bad")
+    message = str(err.value)
+    for expected in ("e1: no-such-group", "m1: typo-group", "r1: relative/path.md", "r2: also-unknown"):
+        assert expected in message
+    assert not (tmp_path / "ds-bad").exists()
+
+
+def test_valid_content_group_ids_still_freeze(indexed_project, tmp_path, clock):
+    _, active_group, _ = _row(indexed_project, "approved-memory", "deploy-active.md")
+    _, old_group, _ = _row(indexed_project, "approved-memory", "deploy-old.md")
+    case = _case(
+        expected_content_groups=[active_group], must_not_return=[old_group],
+        rank_constraints=[{"before": active_group, "after": old_group}],
+    )
+    _freeze(indexed_project, tmp_path, clock, [case])
+    (frozen,) = yaml.safe_load((tmp_path / "ds" / "cases.yaml").read_text())["cases"]
+    assert frozen["expected_content_groups"] == [active_group]
+    assert frozen["must_not_return"] == [old_group]
+    assert frozen["rank_constraints"] == [{"before": active_group, "after": old_group}]
+
+
 def test_project_context_is_resolved_once_at_freeze(indexed_project, tmp_path, clock, monkeypatch):
     calls: list[str | None] = []
     real = freeze_module.resolve_project_context
