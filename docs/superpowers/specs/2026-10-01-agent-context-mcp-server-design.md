@@ -1,6 +1,6 @@
 # agent-context-mcp-server 設計規格
 
-- 版本：v3.8（2026-11-17）
+- 版本：v3.9（2026-11-20）
 - 狀態：待使用者審閱（v1、v2 審閱未通過，修改內容見第 11 章）
 - 適用範圍：單機、本機使用；Claude Code 與 Codex 兩個 host
 
@@ -577,7 +577,7 @@ DB 為 fatal（6.3）時，手動 `reconcile`／`rebuild` 不執行，以 `outco
    - `newer`、`unrecognized`（合稱 fatal）：不建立任何 request，也不喚醒 worker，只留下 marker，由人工依 `doctor` 的指示處理。
 
    若 `requests/pending/` 已有涵蓋相同 operation 與 `scope: all` 的 request，可略過建立（重複建立也無害，認領時會合併）。
-5. 非 fatal 時，依對應 track 的退避期限（`missing`／`older` 看 `full_sync`，`ok` 看 `incremental`）與 6.4 的 wake token 規則啟動 detached worker，然後立刻以 exit 0 結束，不擋工具執行，也不輸出任何內容到 stdout（6.9）。launcher 不記錄任何失敗。`SessionStart` launcher（6.9）同樣只寫 request 並做喚醒；`UserPromptSubmit` launcher（7.6）不寫 marker 或 request，只在已有到期的 pending work 時（6.3 的到期判定）做喚醒。兩者都不取得 writer lock，也不同步執行同步核心。
+5. 非 fatal 時，依對應 track 的退避期限（`missing`／`older` 看 `full_sync`，`ok` 看 `incremental`）與 6.4 的 wake token 規則啟動 detached worker，然後立刻以 exit 0 結束，不擋工具執行，也不輸出任何內容到 stdout（6.9）。launcher 不記錄任何失敗。`SessionStart` launcher（6.9）同樣只寫 request 並做喚醒；`UserPromptSubmit` launcher（7.6）不寫 marker 或 request，只在已有到期的 pending work 時（6.3 的到期判定）做喚醒；這一步不受 `auto_hint.mode` 影響，模式為 `off` 時同樣執行。兩者都不取得 writer lock，也不同步執行同步核心。
 6. 處理 marker 只發生在持有 writer lock 的程序：detached worker，或手動 CLI（見下方）。取得 lock 後處理**所有**可處理的 marker，不只自己這一個；DB 為 `missing` 或 `older` 時，先在同一次持有 lock 的期間完成首次建置或升級（5.5 第 5 步），再處理保留下來的 marker。完成後依 6.4 的釋放流程結束。
 
 `--paths` 指向的檔案已不存在時，只有在所屬 root 本身能正常列舉的情況下，才刪除對應文件。
@@ -1051,9 +1051,8 @@ hook payload 的 `cwd` 套用 3.4 的歸屬流程；無法解析時只看 global
 
 **流程**
 
-1. 略過條件：模式為 `off`、slash command、過短的 prompt。slash command 另有 `UserPromptExpansion` 事件，`UserPromptSubmit` 在 slash command 時收到的 payload 需以真實環境確認（8.4）。
+1. 先依 6.2 第 5 步做喚醒（任何模式，不等待 worker 完成）。之後的略過條件：模式為 `off`、slash command、過短的 prompt；略過時不查詢、不輸出任何內容，模式為 `off` 時也不寫入 shadow log。slash command 另有 `UserPromptExpansion` 事件，`UserPromptSubmit` 在 slash command 時收到的 payload 需以真實環境確認（8.4）。
 2. 依 6.7 判定 observed state。不是 `clean` 時：
-   - 若有 pending work 且退避期限已過，依 6.4 啟動 worker，但不等待它完成。
    - 不加入任何檢索提示。
    - 模式為 `on` 時，若此 session 尚未對同一個 `notice_key` 顯示過，stdout 只輸出以下 JSON，以 exit 0 結束；不得同時輸出純文字或 `additionalContext`：
 
@@ -1277,6 +1276,7 @@ eval/
 
 ## 11. 修訂紀錄
 
+- v3.9（2026-11-20）：6.2 第 5 步與 7.6 流程第 1、2 步的一致性校正：UserPromptSubmit 在任何 `auto_hint.mode` 都先喚醒到期的 pending work，`off` 只略過查詢與注入（使用者決定）。
 - v3.8（2026-11-17）：依使用者決定修正查詢介面（使用者授權範圍限 7.1、7.5）。
   - 7.1：`project_context` 明定為一組 `project_id`（`session_context(cwd)` 的結果）；library 不接收 `cwd`／`project`，由 host adapter 處理。
   - 7.5：`search_context`、`get_context` 新增 `cwd` 參數，呼叫端提供的 `cwd` 優先於 process cwd，解析失敗只搜尋 global、不退回 process cwd；`cwd` 與 `project` 互斥，同時提供時回傳 `conflicting_project_arguments`；新增 `project_context` 來源的 provenance 與介面範例。
