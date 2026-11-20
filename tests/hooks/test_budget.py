@@ -441,3 +441,17 @@ def test_finish_waits_for_a_watchdog_that_is_mid_exit(tmp_path, pipe):
     finisher.join(5)
 
     assert not finisher.is_alive() and exits == [0] and claim.closed
+
+
+def test_commit_with_unencodable_text_raises_while_the_gate_is_still_open(tmp_path, pipe):
+    layout, (claim,) = _claims(tmp_path)
+    gate, *_ = _gate(pipe)
+    gate.adopt(claim)
+
+    with pytest.raises(UnicodeEncodeError):
+        gate.commit("lone surrogate \ud800")
+
+    assert gate.state == "open" and not claim.closed
+    gate.abort("encode_failed")
+    assert claim.closed and not _marker(layout, claim).exists()
+    assert _drain(pipe[0]) == b""

@@ -123,6 +123,7 @@ class OutputGate:
     def commit(self, text: str) -> bool:
         if text == "":
             raise ValueError("an empty output must go through abort()")
+        data = text.encode("utf-8")  # before the lock: an encode error must leave the gate open
         late = False
         with self._lock:
             if self._state != "open":
@@ -140,7 +141,6 @@ class OutputGate:
 
         _before_write()
         lateness_ms = -self._budget.remaining_ms()
-        data = text.encode("utf-8")
         written = 0
         try:
             while written < len(data):
