@@ -102,6 +102,7 @@ def test_event_name_mismatch_is_rejected():
         b'{"hook_event_name":"UserPromptSubmit"}',
         b'{"hook_event_name":"UserPromptSubmit","session_id":""}',
         b'{"hook_event_name":"UserPromptSubmit","session_id":7}',
+        b"[" * 100000,
     ],
 )
 def test_malformed_payload_is_rejected(raw):

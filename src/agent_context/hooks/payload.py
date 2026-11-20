@@ -83,7 +83,7 @@ def parse_payload(event: HookEvent, raw: bytes) -> PostToolUse | SessionStart | 
         raise HookPayloadError("payload exceeds the size limit")
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise HookPayloadError(f"payload is not UTF-8 JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise HookPayloadError("payload is not a JSON object")
