@@ -361,6 +361,54 @@ def test_pause_between_decision_and_write_still_yields_complete_output(tmp_path,
     assert lateness and lateness[0] > 0
 
 
+COMMIT_OFFSETS_MS = (20, 10, 5, 2, 1)
+
+
+def test_commit_start_lateness_under_normal_load_stays_within_tolerance(tmp_path, pipe):
+    """D7 (c): no injected pause. Each sample uses a fresh gate, budget and claim, sleeps until
+    `offset` ms before a 150 ms deadline, then commits. Every committed sample must start writing
+    within WATCHDOG_TOLERANCE_MS of the deadline; a commit that reached the lock after the deadline
+    is a scheduling refusal, counted and checked for a clean release, not a lateness violation."""
+    committed = []  # (offset_ms, lateness_ms)
+    refused = 0
+    sample = 0
+    for _ in range(12):
+        for offset in COMMIT_OFFSETS_MS:
+            sample += 1
+            layout = StateLayout(tmp_path / f"state{sample}")
+            claim = claim_hint(layout, "session", "key")
+            assert claim is not None
+            gate, budget, exits, logs = _gate(pipe, deadline_ms=150)
+            assert gate.adopt(claim) is True
+            gate.arm()
+            time.sleep(max(0.0, budget.remaining_ms() - offset) / 1000)
+            text = '{"additionalContext": "normal load"}'
+
+            ok = gate.commit(text)
+            gate.finish()
+            written = _drain(pipe[0])
+
+            if ok:
+                lateness = [float(l.split("=")[1]) for l in logs if l.startswith("commit_start_lateness_ms=")]
+                assert len(lateness) == 1
+                print(f"TIMING commit_start_lateness_normal_load {offset} {lateness[0]:.2f}")
+                assert lateness[0] <= WATCHDOG_TOLERANCE_MS
+                assert written.decode() == text
+                assert _marker(layout, claim).exists() and claim.closed
+                assert gate.state == "done" and exits == []
+                committed.append((offset, lateness[0]))
+            else:
+                refused += 1
+                assert written == b""
+                assert claim.closed and not _marker(layout, claim).exists()
+                assert gate.state == "abandoned"
+
+    values = sorted(lateness for _, lateness in committed)
+    print(f"TIMING_SUMMARY commit_start_lateness_normal_load committed={len(committed)} refused={refused} "
+          + (f"min={values[0]:.2f} median={values[len(values) // 2]:.2f} max={values[-1]:.2f}" if values else "no commits"))
+    assert committed
+
+
 def test_watchdog_and_commit_race_has_exactly_one_owner_of_the_claims(tmp_path):
     layout = StateLayout(tmp_path / "state")
     outcomes = {"committed": 0, "exited": 0, "refused_late": 0}
