@@ -1,0 +1,41 @@
+{
+  "session_id": "11111111-1111-4111-8111-000000000001",
+  "transcript_path": "/Users/example/.claude/projects/example/11111111-1111-4111-8111-000000000001.jsonl",
+  "cwd": "/tmp/example-repo",
+  "scratchpad_dir": "/tmp/claude-example/project/11111111-1111-4111-8111-000000000001/scratchpad",
+  "prompt_id": "11111111-1111-4111-8111-000000000003",
+  "permission_mode": "acceptEdits",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Edit",
+  "tool_input": {
+    "file_path": "/tmp/example-repo/notes.txt",
+    "old_string": "alpha",
+    "new_string": "beta",
+    "replace_all": false
+  },
+  "tool_response": {
+    "filePath": "/tmp/example-repo/notes.txt",
+    "oldString": "alpha",
+    "newString": "beta",
+    "originalFile": "alpha\n",
+    "structuredPatch": [
+      {
+        "oldStart": 1,
+        "oldLines": 1,
+        "newStart": 1,
+        "newLines": 1,
+        "lines": [
+          "-alpha",
+          "+beta"
+        ]
+      }
+    ],
+    "userModified": false,
+    "replaceAll": false
+  },
+  "tool_use_id": "toolu_example0002",
+  "duration_ms": 16
+}
