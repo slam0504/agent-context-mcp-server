@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Literal
 
 from agent_context.config.models import AppConfig
+from agent_context.hooks.sessions import prune_sessions
 from agent_context.ownership.identity import RepoIdentityCollisionError
 from agent_context.pipeline import DuplicateSourceRootIdError, plan_run
 from agent_context.runtime.observe import DbState, classify_db, is_fatal
@@ -657,6 +658,14 @@ def _branch_c(
         dispositions = decide(claimed, full_sync=verdict, completed_marker_keys=completed_keys)
     finally:
         heartbeat.stop()
+
+    if full_result is not None and full_result.outcome in _FINISHED:
+        # Expired hook session markers go with a finished full sync (Plan 4 Task 2); a failure
+        # here is only logged and must not change the outcome or any track.
+        try:
+            prune_sessions(layout, now=clock.now())
+        except Exception as exc:
+            log(f"pruning session markers failed: {exc!r}")
 
     final = replace(
         running, state="idle", heartbeat_at=None, full_sync=full_track, incremental=incremental_track,
