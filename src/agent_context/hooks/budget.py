@@ -109,7 +109,8 @@ class OutputGate:
     def finish(self) -> None:
         """Call before the main thread returns: the watchdog may be mid-way through its release,
         log and exit(0), and an interpreter that shuts down under it can abort (non-zero exit).
-        The watchdog always ends once the gate left `open`, so this returns promptly."""
+        The watchdog always ends once the gate left `open`, so this returns promptly unless the
+        watchdog's release I/O hangs; the wait is then left to the host timeout (D7 (d))."""
         if self._watchdog is not None and self._watchdog is not threading.current_thread():
             self._watchdog.join()
 
@@ -139,19 +140,21 @@ class OutputGate:
             self._log("deadline: commit refused after the deadline")
             return False
 
-        _before_write()
-        lateness_ms = -self._budget.remaining_ms()
         written = 0
         try:
+            _before_write()
+            lateness_ms = -self._budget.remaining_ms()
             while written < len(data):
                 count = os.write(self._stdout_fd, data[written:])
                 if count <= 0:
                     raise OSError(errno.EIO, "write made no progress")
                 written += count
-        except OSError as exc:
+        except BaseException as exc:
             with self._lock:
                 self._state = "done"
             self._release_all(claims)
+            if not isinstance(exc, OSError):
+                raise
             self._log(f"stdout_write_failed written={written}/{len(data)} error={exc!r}")
             return False
         with self._lock:

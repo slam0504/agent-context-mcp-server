@@ -19,6 +19,10 @@ import json, os, sys
 
 forbidden = json.loads(sys.argv[1])
 from agent_context.cli import main
+import agent_context.hooks.entry as entry
+
+# No real detached worker: it would outlive the test. The rest of the path stays production's.
+entry.spawn_detached = lambda args, layout: (lambda token_id: None)
 
 code = main(sys.argv[2:])
 loaded = sorted(

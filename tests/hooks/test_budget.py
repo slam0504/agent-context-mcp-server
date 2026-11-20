@@ -388,7 +388,7 @@ def test_watchdog_and_commit_race_has_exactly_one_owner_of_the_claims(tmp_path):
                 time.sleep(0)
             committed = gate.commit("text")
             arming.join()
-            time.sleep(0.015)  # let a late watchdog finish
+            gate.finish()  # let a late watchdog finish
             marker = (session_dir(layout, "session") / "hints" / claim.name).exists()
             assert counts["release"] + counts["keep"] == 1
             if committed:
@@ -455,3 +455,19 @@ def test_commit_with_unencodable_text_raises_while_the_gate_is_still_open(tmp_pa
     gate.abort("encode_failed")
     assert claim.closed and not _marker(layout, claim).exists()
     assert _drain(pipe[0]) == b""
+
+
+def test_a_non_oserror_raised_while_writing_releases_the_claims_and_reraises(tmp_path, pipe, monkeypatch):
+    layout, (claim,) = _claims(tmp_path)
+    gate, _, exits, _ = _gate(pipe)
+    gate.adopt(claim)
+    monkeypatch.setattr(budget_module, "_before_write", lambda: (_ for _ in ()).throw(RuntimeError("signal")))
+
+    with pytest.raises(RuntimeError):
+        gate.commit("text")
+
+    assert gate.state == "done"
+    assert not _marker(layout, claim).exists()
+    assert claim.closed
+    assert _drain(pipe[0]) == b"" and exits == []
+    assert gate.commit("more") is False and _drain(pipe[0]) == b""

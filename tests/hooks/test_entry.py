@@ -192,7 +192,8 @@ def _run_in_process(argv, stdin_bytes, *, spawner, stderr=None, clock=SYSTEM_CLO
         os.close(out_r)
 
 
-def test_user_prompt_submit_in_part_a_prints_nothing_and_wakes_when_due(project):
+def test_user_prompt_submit_in_part_a_prints_nothing_and_wakes_when_due(project, monkeypatch):
+    monkeypatch.setattr(entry, "PROMPT_DEADLINE_MS", 10_000)  # a slow config load must not skip the wake
     project.write_doc("a.md")
     project.layout.ensure_dirs()
     write_marker(project.layout, new_marker(project.canonical("a.md"), reason="test", tool=None, clock=SYSTEM_CLOCK))

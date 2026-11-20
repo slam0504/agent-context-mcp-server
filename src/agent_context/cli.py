@@ -383,9 +383,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if arguments[:1] == ["hook"]:
         # Before argparse: its error exit code (2) would block a UserPromptSubmit (Plan 4 D2).
-        from agent_context.hooks.entry import run_hook
+        # A hook exits 0 under any failure, including one before run_hook's own guard.
+        try:
+            from agent_context.hooks.entry import run_hook
 
-        return run_hook(arguments[1:], stdin_fd=0, stdout_fd=1, stderr=sys.stderr, env=os.environ)
+            return run_hook(arguments[1:], stdin_fd=0, stdout_fd=1, stderr=sys.stderr, env=os.environ)
+        except SystemExit:
+            raise
+        except BaseException as exc:
+            try:
+                sys.stderr.write(f"hook failed before dispatch: {exc!r}\n")
+            except BaseException:
+                pass
+            return 0
 
     from agent_context.config.loader import ConfigError
     from agent_context.pipeline import DuplicateSourceRootIdError
