@@ -371,6 +371,7 @@ def test_commit_start_lateness_under_normal_load_stays_within_tolerance(tmp_path
     is a scheduling refusal, counted and checked for a clean release, not a lateness violation."""
     committed = []  # (offset_ms, lateness_ms)
     refused = 0
+    watchdog_won = 0
     sample = 0
     for _ in range(12):
         for offset in COMMIT_OFFSETS_MS:
@@ -398,13 +399,20 @@ def test_commit_start_lateness_under_normal_load_stays_within_tolerance(tmp_path
                 assert gate.state == "done" and exits == []
                 committed.append((offset, lateness[0]))
             else:
-                refused += 1
+                kind = "watchdog_won" if exits else "commit_refused"
+                if kind == "watchdog_won":
+                    watchdog_won += 1
+                    assert exits == [(exits[0][0], 0)]
+                else:
+                    refused += 1
+                    assert exits == [] and "deadline: commit refused after the deadline" in logs
+                print(f"TIMING commit_refused_normal_load {offset} {kind}")
                 assert written == b""
                 assert claim.closed and not _marker(layout, claim).exists()
                 assert gate.state == "abandoned"
 
     values = sorted(lateness for _, lateness in committed)
-    print(f"TIMING_SUMMARY commit_start_lateness_normal_load committed={len(committed)} refused={refused} "
+    print(f"TIMING_SUMMARY commit_start_lateness_normal_load committed={len(committed)} commit_refused={refused} watchdog_won={watchdog_won} "
           + (f"min={values[0]:.2f} median={values[len(values) // 2]:.2f} max={values[-1]:.2f}" if values else "no commits"))
     assert committed
 
