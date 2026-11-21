@@ -6,6 +6,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Literal
 
 from agent_context.metadata.enums import Authority, Lifecycle, RetrievalPolicy, Scope
 
@@ -94,6 +95,14 @@ class WakeSettings:
 
 
 @dataclass(frozen=True)
+class AutoHintSettings:
+    """auto_hint 的本機設定（sources.local.yaml 的 auto_hint 區段）。預設關閉、不記錄 prompt 原文。"""
+
+    mode: Literal["off", "shadow", "on"] = "off"
+    log_prompt_text: bool = False
+
+
+@dataclass(frozen=True)
 class LocalConfig:
     roots: tuple[SourceRoot, ...]
     scan_roots: tuple[ScanRoot, ...]
@@ -101,6 +110,7 @@ class LocalConfig:
     wake: WakeSettings
     state_dir: Path
     db_path: Path
+    auto_hint: AutoHintSettings = AutoHintSettings()
 
 
 def _to_jsonable(value: object) -> object:

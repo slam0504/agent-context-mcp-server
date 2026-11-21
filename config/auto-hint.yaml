@@ -1,0 +1,13 @@
+# auto-hint 門檻：未校準的起始值，只供機制測試；mode 預設 off；校準屬於 Plan 5。
+hint_version: h0-uncalibrated
+min_score: 2.0
+min_coverage: 0.6
+min_authority: auto-memory
+excluded_lifecycles: [superseded]
+max_gap_from_top: 0.5
+max_hints: 3
+max_total_chars: 1500
+max_excerpt_chars: 300
+max_summary_chars: 200
+min_prompt_chars: 4
+search_limit: 20
