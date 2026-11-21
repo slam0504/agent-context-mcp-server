@@ -20,6 +20,7 @@ from typing import Literal
 
 from agent_context.config.models import AppConfig
 from agent_context.hooks.sessions import prune_sessions
+from agent_context.hooks.shadowlog import prune_shadow_logs
 from agent_context.ownership.identity import RepoIdentityCollisionError
 from agent_context.pipeline import DuplicateSourceRootIdError, plan_run
 from agent_context.runtime.observe import DbState, classify_db, is_fatal
@@ -666,6 +667,10 @@ def _branch_c(
             prune_sessions(layout, now=clock.now())
         except Exception as exc:
             log(f"pruning session markers failed: {exc!r}")
+        try:
+            prune_shadow_logs(layout, now=clock.now())
+        except Exception as exc:
+            log(f"pruning shadow logs failed: {exc!r}")
 
     final = replace(
         running, state="idle", heartbeat_at=None, full_sync=full_track, incremental=incremental_track,
