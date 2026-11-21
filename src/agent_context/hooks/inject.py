@@ -25,7 +25,8 @@ BOUNDARY_CLOSE = "</agent-context-hints>"
 FOOTER = "正文可用 get_context（source_root_id、relative_path）取得。"
 
 _AUTO_POLICIES = frozenset({"auto-body", "auto-hint"})
-_BOUNDARY_RE = re.compile("|".join(re.escape(tag) for tag in (BOUNDARY_OPEN, BOUNDARY_CLOSE)), re.IGNORECASE)
+# 開頭或結尾的邊界標籤，容許 `<`、`/`、名稱、`>` 之間出現空白（模型可能仍視為邊界）。
+_BOUNDARY_RE = re.compile(r"<(?=\s*/?\s*agent-context-hints\s*>)", re.IGNORECASE)
 _VERIFIED_ON_SOURCE = "frontmatter.verified_on"
 _UNMARKED = "未標示"
 
@@ -78,7 +79,7 @@ def _clean(value: str | None, limit: int | None = None) -> str:
     中和放在移除之後，後續步驟不可能再組出完整標籤（截斷只會縮短）。"""
     text = " ".join((value or "").split())
     text = "".join(ch for ch in text if not unicodedata.category(ch).startswith("C"))
-    text = _BOUNDARY_RE.sub(lambda m: "‹" + m.group(0)[1:], text)
+    text = _BOUNDARY_RE.sub("‹", text)
     return text if limit is None else text[:limit]
 
 

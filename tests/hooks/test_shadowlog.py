@@ -271,3 +271,65 @@ def test_prune_removes_only_files_past_retention(tmp_path, layout):
         names[k] for k in ("boundary", "recent", "bad_date", "bad_shape", "suffix", "other")
     )
     assert prune_shadow_logs(StateLayout(tmp_path / "missing"), now=now) == 0
+
+
+def _mixed(accepted_at, total=60, pad=100):
+    return [
+        {"path": f"doc-{i}.md", "accepted": i in accepted_at, "pad": "c" * pad} for i in range(total)
+    ]
+
+
+def test_truncation_drops_rejected_candidates_before_accepted_ones(tmp_path, layout):
+    accepted_at = {0, 3, 45, 58}  # accepted entries ranked far beyond what 4096 bytes would keep by tail order
+    candidates = _mixed(accepted_at)
+    record = {"record_type": "decision", "invocation_id": "mix", "candidates": candidates}
+    append_shadow_record(layout, record, day=DAY)
+
+    (stored,) = read_shadow_records(shadow_log_path(layout, DAY)).records
+    assert stored["truncated"] is True
+    kept = stored["candidates"]
+    assert [c["path"] for c in kept if c["accepted"]] == [candidates[i]["path"] for i in sorted(accepted_at)]
+    assert len(kept) < len(candidates)
+    # rejected ones are dropped from the tail: the survivors are the first rejected entries, in order
+    rejected_kept = [c["path"] for c in kept if not c["accepted"]]
+    assert rejected_kept == [c["path"] for c in candidates if not c["accepted"]][: len(rejected_kept)]
+    assert shadow_log_path(layout, DAY).stat().st_size <= SHADOW_RECORD_MAX_BYTES
+
+
+def test_truncation_removes_prompt_text_before_any_accepted_candidate(tmp_path, layout):
+    accepted_at = set(range(0, 60, 6))
+    record = {
+        "record_type": "decision", "invocation_id": "txt", "candidates": _mixed(accepted_at, pad=40),
+        "prompt_text": "p" * 3600,
+    }
+    append_shadow_record(layout, record, day=DAY)
+
+    (stored,) = read_shadow_records(shadow_log_path(layout, DAY)).records
+    assert stored["truncated"] is True and "prompt_text" not in stored
+    assert [c["accepted"] for c in stored["candidates"]].count(True) == len(accepted_at)
+
+
+def test_accepted_candidates_are_dropped_last_from_the_tail(tmp_path, layout):
+    candidates = _mixed(set(range(60)))  # everything accepted: only the final stage can shrink
+    append_shadow_record(layout, {"record_type": "decision", "invocation_id": "acc", "candidates": candidates}, day=DAY)
+
+    (stored,) = read_shadow_records(shadow_log_path(layout, DAY)).records
+    assert stored["truncated"] is True
+    assert 0 < len(stored["candidates"]) < 60
+    assert stored["candidates"] == candidates[: len(stored["candidates"])]
+
+
+def test_write_that_makes_no_progress_is_logged_instead_of_hanging(tmp_path, layout, monkeypatch):
+    real_write = os.write
+    calls: list[int] = []
+
+    def stuck(fd, data):
+        calls.append(1)
+        return 0 if len(calls) == 1 else real_write(fd, data)  # only the shadow write stalls; the log_event write works
+
+    monkeypatch.setattr(shadowlog.os, "write", stuck)
+    append_shadow_record(layout, {"record_type": "begin", "invocation_id": "z"}, day=DAY)
+    monkeypatch.undo()
+
+    assert "append failed" in _log_text(layout) and "no progress" in _log_text(layout)
+    assert len(calls) >= 2 and read_shadow_records(shadow_log_path(layout, DAY)).records == ()

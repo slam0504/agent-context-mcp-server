@@ -204,6 +204,7 @@ def _flow(
     if skip is not None:
         raise _Skip(skip)
     if call.mode == "on" and not session_id:
+        # Payload parsing already rejects an empty session_id, so this is a defensive guard.
         raise _Skip("no_session_id")  # never invent an id for a marker
     _checkpoint(budget, "observe", OBSERVE_MIN_MS)
     obs = observe(config, call.layout, clock=call.clock)

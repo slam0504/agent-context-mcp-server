@@ -62,23 +62,44 @@ def _encode(record: Mapping[str, Any]) -> bytes:
 
 
 def _fit(record: Mapping[str, Any]) -> bytes | None:
+    """Shrink order (R14): drop rejected candidates from the tail, then `prompt_text`, then accepted
+    candidates from the tail. Candidates are dicts; `accepted` is the key prompt.py writes, and an
+    entry without a truthy `accepted` counts as rejected. Never returns a partial record."""
     data = _encode(record)
     if len(data) <= SHADOW_RECORD_MAX_BYTES:
         return data
     shrunk = dict(record)
     shrunk["truncated"] = True
-    candidates = shrunk.get("candidates")
-    if isinstance(candidates, list):
-        candidates = list(candidates)
+    raw = shrunk.get("candidates")
+    candidates = list(raw) if isinstance(raw, list) else None
+
+    def fits() -> bytes | None:
+        if candidates is not None:
+            shrunk["candidates"] = candidates
+        data = _encode(shrunk)
+        return data if len(data) <= SHADOW_RECORD_MAX_BYTES else None
+
+    def is_accepted(item: Any) -> bool:
+        return isinstance(item, Mapping) and bool(item.get("accepted"))
+
+    if candidates is not None:
+        while True:
+            last = next((i for i in range(len(candidates) - 1, -1, -1) if not is_accepted(candidates[i])), None)
+            if last is None:
+                break
+            del candidates[last]
+            if (data := fits()) is not None:
+                return data
+    if "prompt_text" in shrunk:
+        del shrunk["prompt_text"]
+        if (data := fits()) is not None:
+            return data
+    if candidates is not None:
         while candidates:
             candidates.pop()
-            shrunk["candidates"] = candidates
-            data = _encode(shrunk)
-            if len(data) <= SHADOW_RECORD_MAX_BYTES:
+            if (data := fits()) is not None:
                 return data
-    shrunk.pop("prompt_text", None)
-    data = _encode(shrunk)
-    return data if len(data) <= SHADOW_RECORD_MAX_BYTES else None
+    return None
 
 
 def append_shadow_record(
@@ -99,6 +120,8 @@ def append_shadow_record(
             view = memoryview(data)
             while view:
                 written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError(errno.EIO, "write made no progress")
                 view = view[written:]
         finally:
             os.close(fd)
@@ -108,6 +131,8 @@ def append_shadow_record(
 
 @dataclass(frozen=True)
 class ShadowReadResult:
+    """Counters are signals, not disjoint counts and not record counts: one lost or interleaved
+    record can add 1-2 to `corrupt_lines`, and a split `decision` also raises `unmatched_begins`."""
     records: tuple[dict[str, Any], ...]
     corrupt_lines: int
     unmatched_begins: int

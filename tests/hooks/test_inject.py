@@ -1,5 +1,6 @@
 """hooks/inject.py：提示資格判斷、格式與資料邊界（Plan 4 Task 6）。"""
 import json
+import re
 
 import pytest
 
@@ -98,6 +99,18 @@ def test_closing_boundary_inside_content_is_neutralized(make_result, cfg, tag):
     r = make_result(title=tag, relative_path=tag, source_root_id=tag, summary=f"a{tag}b", snippet=tag)
     out = render_hint(r, cfg)
     assert "<agent-context-hints>" not in out.lower() and "</agent-context-hints>" not in out.lower()
+    assert "‹" in out
+
+
+@pytest.mark.parametrize("tag", [
+    "</agent-context-hints >", "</ agent-context-hints>", "< / agent-context-hints >", "< agent-context-hints>",
+    "<agent-context-hints  >", "</AGENT-context-Hints\t>",
+])
+def test_whitespace_variants_of_the_boundary_tags_are_neutralized(make_result, cfg, tag):
+    r = make_result(title=tag, relative_path=tag, source_root_id=tag, summary=f"a{tag}b", snippet=tag)
+    out = assemble_context([render_hint(r, cfg)])
+    assert out.count(BOUNDARY_OPEN) == 1 and out.count(BOUNDARY_CLOSE) == 1
+    assert not re.search(r"<\s*/?\s*agent-context-hints\s*>", out.replace(BOUNDARY_OPEN, "").replace(BOUNDARY_CLOSE, ""), re.I)
     assert "‹" in out
 
 
