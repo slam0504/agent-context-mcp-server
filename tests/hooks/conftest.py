@@ -32,3 +32,6 @@ def make_result():
         return SearchResult(**(base | overrides))
 
     return make
+
+
+from tests.query.conftest import indexed_project  # noqa: E402,F401  (fixture reused by the prompt tests)

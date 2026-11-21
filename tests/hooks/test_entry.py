@@ -308,3 +308,76 @@ def test_stray_print_during_handling_does_not_reach_stdout(project, monkeypatch)
     assert result == 0 and stdout == b""
     assert "stray output from a dependency" in stderr.getvalue()
     assert sys.stdout is not stderr  # redirect_stdout restored the real stdout
+
+
+# --- the logger is never muted (R11) ---------------------------------------------------------
+
+def _worker_log(project) -> str:
+    path = project.layout.logs_dir / "worker.log"
+    return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+class _FakeClaim:
+    """Duck-types sessions.Claim for the gate: only name, release and keep are used."""
+
+    name = "fake.seen"
+
+    def __init__(self, release):
+        self.release = release
+
+    def keep(self):
+        pass
+
+
+def test_marker_release_failure_during_the_final_abort_is_logged(project, monkeypatch):
+    monkeypatch.setattr(entry, "PROMPT_DEADLINE_MS", 10_000)
+
+    def failing_release():
+        raise OSError("disk went away")
+
+    def handler(event, config, config_dir, cwd, env, clock, spawner, budget, gate):
+        assert gate.adopt(_FakeClaim(failing_release))
+        raise RuntimeError("handler blew up")
+
+    monkeypatch.setattr(entry, "prompt_handler", handler)
+
+    result, stdout, _ = _run_in_process(
+        hook_args(project, "user-prompt-submit"), payload("user_prompt_submit_plain.json"), spawner=RecordingSpawner(),
+    )
+
+    log = _worker_log(project)
+    assert result == 0 and stdout == b""
+    assert "releasing marker fake.seen failed" in log and "disk went away" in log
+    assert log.count("handler blew up") == 1  # the failure itself is reported once, not once per path
+
+
+def test_watchdog_exit_while_the_main_thread_is_in_the_finally_path_is_logged(project, monkeypatch):
+    import threading
+    import time
+
+    monkeypatch.setattr(entry, "PROMPT_DEADLINE_MS", 500)
+    proceed = threading.Event()
+    release_started = threading.Event()
+
+    def blocked_release():
+        release_started.set()
+        proceed.wait(10)
+
+    def handler(event, config, config_dir, cwd, env, clock, spawner, budget, gate):
+        assert gate.adopt(_FakeClaim(blocked_release)), "the deadline passed before the handler even started"
+        while gate.state == "open":
+            time.sleep(0.005)  # the watchdog fires, takes the claim and blocks in its release
+        assert release_started.wait(5)
+        threading.Timer(0.2, proceed.set).start()  # lets the watchdog go on once main waits in finish()
+        raise RuntimeError("late failure")
+
+    monkeypatch.setattr(entry, "prompt_handler", handler)
+
+    result, stdout, _ = _run_in_process(
+        hook_args(project, "user-prompt-submit"), payload("user_prompt_submit_plain.json"), spawner=RecordingSpawner(),
+    )
+
+    log = _worker_log(project)
+    assert result == 0 and stdout == b""
+    assert "deadline: watchdog exit" in log  # written while main sat in gate.finish()
+    assert log.count("late failure") == 1

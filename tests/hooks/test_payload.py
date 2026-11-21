@@ -131,3 +131,25 @@ def test_fixtures_contain_no_real_home():
     home = str(Path.home())
     for path in FIXTURE_DIR.glob("*.json"):
         assert home not in path.read_text(), path.name
+
+
+def _event_payload(event_name, **fields) -> bytes:
+    return json.dumps({"session_id": "s1", "cwd": "/tmp/example-repo", "hook_event_name": event_name, **fields}).encode()
+
+
+@pytest.mark.parametrize("fields", [{}, {"prompt": None}, {"prompt": 7}, {"prompt": ["x"]}])
+def test_missing_or_non_string_prompt_becomes_an_empty_string(fields):
+    event = parse_payload("user-prompt-submit", _event_payload("UserPromptSubmit", **fields))
+    assert isinstance(event, UserPromptSubmit) and event.prompt == ""
+
+
+@pytest.mark.parametrize("fields", [{}, {"source": None}, {"source": 3}, {"source": {"a": 1}}])
+def test_missing_or_non_string_source_becomes_an_empty_string(fields):
+    event = parse_payload("session-start", _event_payload("SessionStart", **fields))
+    assert isinstance(event, SessionStart) and event.source == ""
+
+
+@pytest.mark.parametrize("fields", [{}, {"tool_name": None}, {"tool_name": 3}])
+def test_missing_or_non_string_tool_name_becomes_an_empty_string_without_paths(fields):
+    event = parse_payload("post-tool-use", _event_payload("PostToolUse", tool_input={"file_path": "/x"}, **fields))
+    assert isinstance(event, PostToolUse) and event.tool == "" and event.paths == ()
