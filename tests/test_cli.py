@@ -234,3 +234,32 @@ def test_cli_inventory_repo_identity_hash_collision_exits_3_naming_both_location
     assert not output_path.exists()
     err = capsys.readouterr().err
     assert "/r/a/.git" in err and "/r/b/.git" in err
+
+
+def test_hook_exits_zero_with_empty_stdout_when_the_entry_cannot_be_imported(monkeypatch, capfd):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def failing_import(name, *args, **kwargs):
+        if name == "agent_context.hooks.entry":
+            raise ImportError("boom")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", failing_import)
+
+    assert main(["hook", "user-prompt-submit"]) == 0
+    captured = capfd.readouterr()
+    assert captured.out == "" and "boom" in captured.err
+
+
+def test_hook_exits_zero_with_empty_stdout_when_run_hook_raises_before_its_own_guard(monkeypatch, capfd):
+    from agent_context.hooks import entry
+
+    def exploding(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(entry, "run_hook", exploding)
+
+    assert main(["hook", "user-prompt-submit"]) == 0
+    assert capfd.readouterr().out == ""
