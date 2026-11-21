@@ -8,6 +8,7 @@ INVALID_ARGUMENTS = "invalid_arguments"
 NOT_FOUND = "not_found"
 NOT_REPRESENTATIVE = "not_representative"
 INDEX_UNAVAILABLE = "index_unavailable"
+DEADLINE_EXCEEDED = "deadline_exceeded"
 
 
 class QueryError(Exception):

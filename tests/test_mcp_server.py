@@ -244,3 +244,13 @@ def test_get_context_hides_copies_and_missing_documents_alike(server, indexed_pr
     assert "approved-memory:identical.md" in _decode(mirror)["error"]["message"]
     assert _decode(missing)["error"]["code"] == "not_found"
     assert _decode(missing)["error"] == _decode(out_of_scope)["error"]  # same code and message: no existence leak
+
+
+def test_mcp_search_response_keys_are_unchanged(server):
+    """Plan 4 D8: SearchResult gained hint fields, but the MCP result allowlist must not."""
+    from agent_context.mcp_server import _RESULT_FIELDS
+
+    _, payload = _call(server, "search_context", {"query": "small reviewable commits", "scope": "all"})
+    assert payload["results"]
+    for result in payload["results"]:
+        assert set(result) == set(_RESULT_FIELDS)

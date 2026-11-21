@@ -19,7 +19,9 @@ from typing import Any, Literal
 from agent_context.config.models import AppConfig
 from agent_context.metadata.enums import AUTHORITY_TRUST
 from agent_context.query.context import ProjectContext
-from agent_context.query.errors import INDEX_UNAVAILABLE, INVALID_ARGUMENTS, NOT_FOUND, NOT_REPRESENTATIVE, QueryError
+from agent_context.query.errors import (
+    DEADLINE_EXCEEDED, INDEX_UNAVAILABLE, INVALID_ARGUMENTS, NOT_FOUND, NOT_REPRESENTATIVE, QueryError,
+)
 from agent_context.query.parser import ParsedQuery, parse_query
 from agent_context.query.ranker import Candidate, RankerConfig, ranker_version, score_documents
 from agent_context.query.snapshot import Freshness, observe_freshness, read_snapshot
@@ -68,6 +70,12 @@ class SearchResult:
     start_line: int
     end_line: int
     canonical_path: str  # CLI only; the MCP serializer drops it
+    # Hint fields (Plan 4 D8): the MCP serializer's allowlist does not include them.
+    title: str | None
+    summary: str | None
+    content_hash: str
+    doc_timestamp: str | None
+    doc_timestamp_source: str | None
 
 
 @dataclass(frozen=True)
@@ -105,6 +113,7 @@ def _rep_cte(
   SELECT d.source_root_id, d.relative_path, d.canonical_path, d.source_kind, d.content_group_id, d.project_id,
          d.ownership_status, d.authority, d.lifecycle, d.scope, d.configured_retrieval_policy,
          d.effective_retrieval_policy, d.metadata_basis, d.doc_timestamp,
+         d.doc_timestamp_source, d.title, d.summary, d.content_hash,
          (d.source_root_id IN (SELECT value FROM json_each(?))) AS is_canonical,
          EXISTS (SELECT 1 FROM repos r WHERE r.status = 'ok'
                  AND d.source_root_id = d.source_kind || ':repo:' || r.repo_identity) AS is_main_checkout,
@@ -125,7 +134,7 @@ def _rep_cte(
 _CANDIDATE_COLUMNS = """c.chunk_pk, c.source_root_id, c.relative_path, c.heading_path, c.text, c.start_line, c.end_line,
        r.canonical_path, r.source_kind, r.content_group_id, r.project_id, r.ownership_status, r.authority, r.lifecycle,
        r.scope, r.configured_retrieval_policy, r.effective_retrieval_policy, r.metadata_basis, r.doc_timestamp,
-       r.duplicate_count"""
+       r.doc_timestamp_source, r.title, r.summary, r.content_hash, r.duplicate_count"""
 _REP_JOIN = "JOIN rep r ON r.source_root_id = c.source_root_id AND r.relative_path = c.relative_path AND r.rn = 1"
 
 
@@ -133,9 +142,15 @@ class _Deadline:
     """One end time per run_search, shared by every phase that can run long (spec 7.5 "同一個 deadline").
     Entering installs the abort handler for one statement phase; leaving always uninstalls it."""
 
-    def __init__(self, conn: sqlite3.Connection, budget_ms: int) -> None:
+    def __init__(self, conn: sqlite3.Connection, budget_ms: int, deadline_at: float | None = None) -> None:
         self._conn = conn
-        self._end = time.monotonic() + budget_ms / 1000
+        self._deadline_at = deadline_at
+        end = time.monotonic() + budget_ms / 1000
+        self._end = end if deadline_at is None else min(end, deadline_at)  # the earlier end time wins
+
+    def absolute_expired(self) -> bool:
+        """True once the caller's absolute deadline (not merely the relative budget) has passed."""
+        return self._deadline_at is not None and time.monotonic() >= self._deadline_at
 
     def expired(self) -> bool:
         return time.monotonic() >= self._end
@@ -238,6 +253,8 @@ def _build_result(
         content_group_id=r["content_group_id"], duplicate_count=r["duplicate_count"], score=score,
         score_breakdown=score_breakdown, snippet=snippet, heading_path=heading_path,
         start_line=start_line, end_line=end_line, canonical_path=r["canonical_path"],
+        title=r["title"], summary=r["summary"], content_hash=r["content_hash"],
+        doc_timestamp=r["doc_timestamp"], doc_timestamp_source=r["doc_timestamp_source"],
     )
 
 
@@ -262,17 +279,20 @@ def run_search(
     canonical_root_ids: frozenset[str],
     ranker: RankerConfig,
     now: datetime,
+    deadline_at: float | None = None,
 ) -> SearchResponse:
     _validate_scope_mode(scope, mode)
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_LIMIT:
         raise QueryError(INVALID_ARGUMENTS, f"limit must be between 1 and {MAX_LIMIT}")
+    if deadline_at is not None and time.monotonic() >= deadline_at:
+        raise QueryError(DEADLINE_EXCEEDED, "query deadline exceeded")
     parsed = parse_query(query, mode)
     if (parsed.fts_match is None and not parsed.like_patterns) or (mode == "auto" and freshness.stale):
         return SearchResponse(
             [], freshness, project_context, scope, ranker_version(ranker), parsed, False, None, now.isoformat()
         )
 
-    deadline = _Deadline(conn, ranker.manual_deadline_ms)
+    deadline = _Deadline(conn, ranker.manual_deadline_ms, deadline_at)
     cte, cte_params = _rep_cte(
         scope=scope, mode=mode, source_kinds=filters.source_kinds,
         project_ids=project_context.project_ids, canonical_root_ids=canonical_root_ids,
@@ -285,7 +305,17 @@ SELECT {_CANDIDATE_COLUMNS}, bm25(chunks_fts) AS bm25_raw
 FROM chunks_fts JOIN chunks c ON c.chunk_pk = chunks_fts.rowid {_REP_JOIN}
 WHERE chunks_fts MATCH ?
 ORDER BY bm25(chunks_fts), c.chunk_pk LIMIT ?"""
-        for row in _fetch(conn, fts_sql, [*cte_params, parsed.fts_match, pool]):
+        if deadline_at is None:
+            fts_rows = _fetch(conn, fts_sql, [*cte_params, parsed.fts_match, pool])
+        else:
+            try:
+                with deadline:
+                    fts_rows = _fetch(conn, fts_sql, [*cte_params, parsed.fts_match, pool])
+            except sqlite3.OperationalError as exc:
+                if not deadline.interrupted(exc):
+                    raise
+                raise QueryError(DEADLINE_EXCEEDED, "query deadline exceeded") from exc
+        for row in fts_rows:
             rows[row["chunk_pk"]] = row
 
     like_truncated = False
@@ -308,6 +338,8 @@ ORDER BY c.chunk_pk LIMIT ?"""
                 if not deadline.interrupted(exc):
                     raise
                 like_truncated = True
+        if deadline.absolute_expired():
+            raise QueryError(DEADLINE_EXCEEDED, "query deadline exceeded")
         for pk, row in like_rows.items():
             rows.setdefault(pk, row)  # an FTS hit for the same chunk keeps its bm25_raw
 
@@ -372,6 +404,7 @@ def search(
     layout: StateLayout,
     ranker: RankerConfig,
     clock: Clock,
+    deadline_at: float | None = None,
 ) -> SearchResponse:
     with read_snapshot(config.local.db_path) as (conn, meta):
         freshness = observe_freshness(config, layout, meta, clock=clock)
@@ -381,6 +414,7 @@ def search(
             conn, query=query, project_context=project_context, scope=scope, filters=filters, limit=limit, mode=mode,
             freshness=freshness, canonical_root_ids=frozenset(r.source_root_id for r in config.local.roots if r.canonical),
             ranker=ranker, now=clock.now(),
+            deadline_at=deadline_at,
         )
 
 
