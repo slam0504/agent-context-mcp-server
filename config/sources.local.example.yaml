@@ -51,5 +51,11 @@ wake:
   spawn_timeout_seconds: 5
   safety_margin_seconds: 30
 
+# auto_hint：UserPromptSubmit 檢索提示。mode 必須加引號："off"（預設）、"shadow"（只記錄、不輸出）、"on"。
+# 未加引號的 on / yes 會被 YAML 讀成布林而報錯。環境變數 AGENT_CONTEXT_AUTO_HINT=off 可臨時強制關閉。
+auto_hint:
+  mode: "off"
+  log_prompt_text: false
+
 state_dir: /ABSOLUTE/PATH/TO/.local/state/agent-context
 db_path: /ABSOLUTE/PATH/TO/.local/state/agent-context/index.db

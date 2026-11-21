@@ -8,6 +8,7 @@ from typing import Any
 import yaml
 
 from agent_context.config.models import (
+    AutoHintSettings,
     KNOWN_KINDS,
     AppConfig,
     DiscoveredSource,
@@ -455,11 +456,39 @@ def _wake_int(wake_raw: Mapping[str, Any], key: str, default: int) -> int:
     return _require_int(_required_field(wake_raw, key, f"wake.{key}"), f"wake.{key}", minimum=1)
 
 
-_KNOWN_LOCAL_TOP_LEVEL_FIELDS = frozenset({"roots", "scan_roots", "discovered_sources", "wake", "state_dir", "db_path"})
+_KNOWN_LOCAL_TOP_LEVEL_FIELDS = frozenset({"roots", "scan_roots", "discovered_sources", "wake", "state_dir", "db_path", "auto_hint"})
 _KNOWN_ROOT_ENTRY_FIELDS = frozenset({"source_root_id", "kind", "path", "canonical", "required"})
 _KNOWN_SCAN_ROOT_ENTRY_FIELDS = frozenset({"scan_root_id", "path", "max_depth", "exclude_dirs", "follow_symlinks"})
 _KNOWN_DISCOVERED_SOURCE_ENTRY_FIELDS = frozenset({"kind", "scan_root_id"})
 _KNOWN_WAKE_FIELDS = frozenset({"lock_wait_seconds", "stale_seconds", "guard_wait_ms", "spawn_timeout_seconds", "safety_margin_seconds"})
+
+
+_KNOWN_AUTO_HINT_FIELDS = frozenset({"mode", "log_prompt_text"})
+_AUTO_HINT_MODES = ("off", "shadow", "on")
+
+
+def _parse_auto_hint_mode(value: Any, context: str) -> str:
+    # D6：只有 auto_hint.mode 做布林轉換。YAML 1.1 會把未加引號的 off/no 讀成 False、on/yes 讀成 True；
+    # False 明確表示關閉，True 則無法分辨使用者要 on 還是手誤，直接要求寫成 "on"。
+    if value is False:
+        return "off"
+    if value is True:
+        raise ConfigError(f'{context}: YAML 把未加引號的 on/yes/true 讀成布林；請明確寫成 mode: "on"')
+    if not isinstance(value, str) or value not in _AUTO_HINT_MODES:
+        raise ConfigError(f'{context}: must be one of "off", "shadow", "on" (quoted), got {value!r}')
+    return value
+
+
+def _parse_auto_hint(raw: Any, source_name: str) -> AutoHintSettings:
+    section = _optional_mapping(raw, f"{source_name}: auto_hint")
+    _reject_unknown_keys(section, _KNOWN_AUTO_HINT_FIELDS, f"{source_name}: auto_hint")
+    mode = "off"
+    if "mode" in section:
+        mode = _parse_auto_hint_mode(section["mode"], f"{source_name}: auto_hint.mode")
+    log_prompt_text = False
+    if "log_prompt_text" in section:
+        log_prompt_text = _require_bool(section["log_prompt_text"], f"{source_name}: auto_hint.log_prompt_text")
+    return AutoHintSettings(mode=mode, log_prompt_text=log_prompt_text)  # type: ignore[arg-type]
 
 
 def _parse_local_config(data: Mapping[str, Any], policies: Mapping[str, SourceKindPolicy], source_name: str) -> LocalConfig:
@@ -613,6 +642,7 @@ def _parse_local_config(data: Mapping[str, Any], policies: Mapping[str, SourceKi
         db_path=_require_absolute_path(
             _required_field(data, "db_path", f"{source_name}: db_path"), f"{source_name}: db_path"
         ),
+        auto_hint=_parse_auto_hint(data.get("auto_hint"), source_name),
     )
 
 
