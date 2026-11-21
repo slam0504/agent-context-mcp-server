@@ -263,4 +263,3 @@ def handle_user_prompt_submit(
         if reason != "shadow":
             call.decision(skip_reason=reason)  # a no-op outside shadow mode
         gate.abort(reason)  # a no-op after commit; otherwise releases every marker claimed so far
-
