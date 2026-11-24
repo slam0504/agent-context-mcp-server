@@ -15,7 +15,7 @@
 | 設定 | host、介面、版本 | 真實 host 驗證狀態 |
 |---|---|---|
 | MCP 工具呼叫（`search_context`、`get_context`） | Claude Code 2.1.329，`claude -p`，`--mcp-config` | 已驗證（repo 根目錄一個情境） |
-| MCP 工具呼叫 | codex-cli 0.170.0，`codex exec`，`-c` 定義 server | 已驗證，限加上工具層級 `approval_mode="approve"` 的設定 |
+| MCP 工具呼叫 | codex-cli 0.170.0，`codex exec`，`-c` 定義 server | 已驗證；範例沿用驗證時 runner 的工具層級 `approval_mode="approve"` 設定，不帶這項設定的情況沒有可靠的對照紀錄 |
 | process cwd 等於 session 啟動目錄 | codex-cli 0.170.0，`codex exec`，`-c` 定義 server，未設定 `cwd` 欄位 | 已驗證四個子情境（根目錄、子目錄、worktree、兩個專案同時） |
 | process cwd 等於 session 啟動目錄 | Claude Code（任何註冊方式、任何介面） | 未執行 |
 | 產品 hooks（四個事件） | Claude Code | 未以產品 hook 在真實 host 上執行；只有 Part 0 以擷取用的 hook 確認過 payload 格式 |
@@ -130,7 +130,7 @@ codex exec --ignore-user-config \
 - **不得設定 `cwd` 欄位。** 設定中不可以出現 `mcp_servers.<名稱>.cwd`，命令列也不要用 `-C`／`--cd` 改變工作目錄；要在哪個專案執行，就先 `cd` 到那個目錄再啟動 `codex exec`。process cwd 的驗證前提就是沒有任何固定 cwd 的設定；一旦設定了 `cwd`，server 的 process cwd 就不再代表 session 的專案目錄，這時必須拿掉 `--trust-process-cwd-for`。
 - **`--trust-process-cwd-for codex-mcp-client@0.170.0`** 只能用在這個組合：codex-cli 0.170.0、`codex exec`、以 `-c` 定義 server、沒有 `cwd` 設定。名稱與版本取自驗證時 Codex 送出的 `clientInfo`，比對時必須完全相符。名稱或版本不相符時回退 global；升級後須先移除信任旗標，重新驗證後才能恢復。server 只比對 client 自己回報的值，不能保證升級後這個值一定改變。
 - **旗標只比對 `clientInfo` 的名稱與版本，分不出介面。** Codex 互動介面的 process cwd 沒有驗證過，所以不要把帶有這個旗標的設定寫進會被互動 session 讀到的地方（例如 `~/.codex/config.toml`）；只放在 `codex exec` 的命令列。
-- **工具層級的 `approval_mode="approve"`：** 驗證時的設定是 `approval_policy=never`、sandbox `read-only`。在這組設定下，不加工具層級的核准，Codex 會擋下 MCP 工具呼叫；加上之後兩個工具都能呼叫。這是 codex-cli 0.170.0 在這組設定下的觀察，其他核准設定沒有試過。
+- **工具層級的 `approval_mode="approve"`：** 驗證時的設定是 `approval_policy=never`、sandbox `read-only`。保存了 argv 的執行中，有一次（2026-11-23）帶有這兩項工具層級的設定，`search_context` 與 `get_context` 都沒有被擋下。較早有一次執行的呼叫失敗，錯誤訊息是「MCP tool call requires approval, but approval policy is never」，但那次的 argv 沒有保存，不能確定當時有沒有這項設定，所以這裡不寫成「不加就會被擋下」。這是 codex-cli 0.170.0 的觀察，其他核准設定沒有試過。
 - **已驗證的範圍：** `search_context`、`get_context` 的呼叫與回傳內容；從 repo 根目錄、repo 子目錄、git worktree 啟動，以及兩個不同專案同時執行時，server 的 process cwd 都等於各自的啟動目錄，兩個同時存活的 server 是不同的程序。驗證時都加了 `--ignore-user-config`（不載入使用者的 `config.toml`），所以範例也帶這個旗標；不加的情況沒有驗證。
 - **`--trust-process-cwd-for` 本身沒有在真實 host 上執行過。** process cwd 的驗證是在這個旗標實作之前完成的，驗證的是「process cwd 等於啟動目錄」這個前提；旗標的行為（比對 `clientInfo`、不相符時退回 global）由程式測試涵蓋。
 - **未驗證：** Codex 互動介面、`~/.codex/config.toml` 中的 `[mcp_servers.<名稱>]`（使用者 scope）、Codex hooks。

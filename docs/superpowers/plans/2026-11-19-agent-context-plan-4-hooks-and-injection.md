@@ -757,7 +757,7 @@ def test_conflicting_arguments_still_rejected_with_the_flag(...): ...
 | Claude Code | 2.1.329（Part 0 擷取 payload 時是 2.1.326） | `partc-authorization-request.md` 第 1 節、`payload-report.md` |
 | Codex | codex-cli 0.170.0；`clientInfo` 為 `codex-mcp-client`／`0.170.0` | 同上、各次執行的 `s1/clientinfo.tsv` |
 | MCP server 的直譯器 | repo `.venv` 的 Python 3.14；進入點 `agent-context` 的 shebang 與 `sys.executable` 都指向 `.venv` | `common/snapshots/round4-interpreter.txt`（第三、四輪 preflight 記錄；第二輪當時沒有這份紀錄） |
-| `mcp` SDK | 2.3.0 | 各次程式測試的版本紀錄 |
+| `mcp` SDK | 2.3.0（程式測試環境的版本） | `eval/local/plan4-task10-full-run2-py314-20261124/sdk-version.txt`、`eval/local/plan4-task10-full-run2-py313-20261124/sdk-version.txt`（這兩個路徑相對於 repo 根目錄，不在 `plan4-host/` 下）。真實 host 執行當下的 SDK 版本沒有留下紀錄 |
 | 實際型號 | `claude -p`：`claude-haiku-5-5`；`codex exec`：`gpt-6.2-sol`（reasoning effort `low`）；每次都與核定的固定型號相同 | `common/usage-ledger.tsv`、`common/models.env` |
 
 ### 逐列結果
@@ -786,12 +786,12 @@ def test_conflicting_arguments_still_rejected_with_the_flag(...): ...
 | 8 | Codex `exec` × repo 根目錄（E01） | 確認 | `codex/runs/20261123T174413Z-E01/s1/`：`mcp-spawn.log` 一行，`pwd` 等於 `launch-cwd.txt`；argv 沒有 `-C`／`--cd`，沒有 `mcp_servers.<名稱>.cwd` |
 | 8 | Codex `exec` × repo 子目錄（E02） | 確認 | `codex/runs/20261123T174520Z-E02/s1/`，條件同上 |
 | 8 | Codex `exec` × git worktree（E03） | 確認 | `codex/runs/20261123T174603Z-E03/s1/`，條件同上 |
-| 8 | Codex `exec` × 兩個專案同時（E04＋E05） | 確認 | `codex/runs/20261124T025039Z-E04/`：`s1`、`s2` 的 spawn pid 不同，各自的 `pwd` 等於自己的啟動目錄；以請求時間推得兩個 server 同時存活約 7.68 秒（`overlap-evidence.json`，兩種時鐘的交集都是正值） |
+| 8 | Codex `exec` × 兩個專案同時（E04＋E05） | 確認 | `codex/runs/20261124T025039Z-E04/`：`s1`、`s2` 的 spawn pid 不同，各自的 `pwd` 等於自己的啟動目錄；以請求時間推得兩個 server 同時存活約 7.68 秒（`overlap-evidence.json`，兩種時鐘的交集都是正值）。E05 沒有獨立的目錄：`s1` 是 E04、`s2` 是 E05 |
 | 8 | Codex 互動（四個子情境） | 未執行 | — |
 | 8 | Codex × 設定 `cwd` 的對照組（E06） | 未執行 | 對照組本來就不作為 session cwd 的證據 |
 | 8 | Codex × 使用者 scope | 未執行 | Q8 核定 |
-| 9 | Codex `exec` × `search_context` | 確認 | 第二輪 `codex/runs/20261122T122732Z-E01/s1/`（使用者 2026-11-22 驗收），限加上工具層級 `approval_mode="approve"` 的設定。第一輪（`20261122T084729Z-E01`）沒有這項設定，呼叫被核准政策擋下，該次為「未通過」，結論只適用於那組設定 |
-| 9 | Codex `exec` × `get_context` | 確認 | 同上；第一輪因 search 被擋下而「未執行」 |
+| 9 | Codex `exec` × `search_context` | 確認 | 第二輪 `codex/runs/20261122T122732Z-E01/s1/`（使用者 2026-11-22 驗收）：呼叫完成、沒有錯誤。第一輪（`20261122T084729Z-E01`）的呼叫失敗，錯誤訊息為「MCP tool call requires approval, but approval policy is never」，該次為「未通過」。這兩輪都沒有保存實際 argv，是否帶有工具層級 `approval_mode="approve"` 只能依 runner（`codex/run.sh`）推定；兩輪之間的差異不能寫成由這項設定造成。這兩輪另以 `-C` 指定目錄，與 `docs/hosts/claude-code-and-codex.md` 的範例不同 |
+| 9 | Codex `exec` × `get_context` | 確認 | 同上（第二輪呼叫完成、沒有錯誤）；第一輪在 search 失敗後「未執行」 |
 | 9 | Codex 互動 | 未執行 | — |
 | 附加 | Task 8 Step 8：UserPromptSubmit hook 逾時時的 host 行為 | 未執行 | `docs/hosts/claude-code-and-codex.md` 因此不提供 `timeout` 建議值 |
 
@@ -801,7 +801,7 @@ def test_conflicting_arguments_still_rejected_with_the_flag(...): ...
 - **第 2、3、7 項：** 全部未執行，不列為通過。第 3 項即使執行，在沒有擷取 request、Agent SDK 未執行的前提下，最多也只能是「證據不足」。
 - **第 4、5、6 項：** Part 0 以擷取用的 hook 取得 payload 格式的證據；Part C 以產品 hook 重跑的步驟沒有執行，所以這三項不列為通過。Part 0 的版本是 2.1.326，Part C 開始時已是 2.1.329，Part 0 的觀察沒有在新版本上重新確認。
 - **第 8 項：** 整體不寫「通過」或「完成」（使用者 scope 未執行，Claude Code 全部未執行）。只有「Codex、codex-cli 0.170.0、`codex exec`、以 `-c` 定義 server、未設定 `cwd` 欄位」這一個組合的四個子情境全部「確認」且沒有重用 process。
-- **第 9 項：** `codex exec` 的兩列「確認」，互動介面未執行。
+- **第 9 項：** `codex exec` 的兩列「確認」，互動介面未執行。「確認」的範圍是第二輪兩個工具呼叫成功這項觀察；當輪 argv 未保存，設定內容為推定。
 
 ### Task 10 的進場與結果
 
@@ -823,7 +823,7 @@ def test_conflicting_arguments_still_rejected_with_the_flag(...): ...
 
 ### 使用者設定的執行前後比對
 
-四輪執行的 preflight 與 postflight 快照都相同（`common/snapshots/round1`–`round4` 的 `-pre.txt`、`-post.txt`）：`~/.claude/settings.json` 的雜湊、`~/.claude.json` 的 `mcpServers`、`codex mcp list` 的輸出、`~/.codex/config.toml` 的雜湊。Part 0 的比對結果在 `payload-report.md`。各次執行的 `leftover-pids.txt` 都是 `none`。
+四輪執行的 preflight 與 postflight 快照都相同（`common/snapshots/round1`–`round4` 的 `-pre.txt`、`-post.txt`）。快照有五個雜湊：`~/.claude/settings.json`、`~/.claude.json` 的 `mcpServers`、`codex mcp list` 的輸出、`~/.codex/config.toml`、agent-context 的 `sources.local.yaml`；另有一行預設 index DB 的檔案大小與 mtime。大小與 mtime 前後相同不能證明 DB 的內容沒有改變。Part 0 的比對結果在 `payload-report.md`。各次執行的 `leftover-pids.txt` 都是 `none`。
 
 ### 限制與未驗證事項
 
@@ -831,6 +831,8 @@ def test_conflicting_arguments_still_rejected_with_the_flag(...): ...
 - 「兩個專案同時」的「確認」只代表那一次執行中，兩個同時存活的 server 是不同的程序、各自的 cwd 等於自己的啟動目錄；不證明所有並行情況都不會重用。
 - 第 8 項 Codex `exec` 四列的複核依據：`common/snapshots/round4-20261124T024934Z/user-review.json`（使用者轉達的複核結果，重算與查核由 Codex 複核執行；內容含「兩個專案同時」的重疊時間重算，以及 E01–E03 的原始 cwd、argv 與清理紀錄），加上使用者 2026-11-24 的對話核定。該紀錄載明通過範圍限 codex-cli 0.170.0、`exec`、該次 `-c` 註冊方式、未設定固定 cwd，且不代表第 8 項整體完成、Part C 完成或使用者驗收完成。
 - 兩次 `claude -p`（P01）都加了 `--strict-mcp-config`；不加的情況沒有驗證。
+- E05 的紀錄在 `codex/runs/20261124T025039Z-E04/s2/`，`leftover-pids.txt` 只有 E04 目錄一份。`common/usage-ledger.tsv` 中 E05 的 `subscenario` 欄寫成 repo A，實際是 repo B（runner 成對執行時沿用了主步驟的說明文字）；原始帳本保留不改，對應關係記錄在 `common/snapshots/round4-20261124T024934Z/session-review.json` 與 `user-review.json`。
+- 第三輪 E01（`codex/runs/20261123T174413Z-E01/s1/`）保存了 argv：帶有兩個工具的 `approval_mode="approve"`、沒有 `-C`，`search_context` 與 `get_context` 各有一筆 `isError=false` 的回應。這一輪的回傳內容沒有與當輪的測試文件比對，所以沒有用來取代第 9 項的證據。
 - E01–E03 與 E04＋E05 使用的 wrapper 不同（後者多記錄請求與回應的時間）；server 的啟動方式相同。
 - Codex 的驗證都加了 `--ignore-user-config`，並且在 `approval_policy=never`、sandbox `read-only` 下執行；其他設定沒有試過。
 - Claude Code 2.1.329 在第二輪沒有送 `initialize`，改用 `server/discover`，`clientInfo` 放在不同的位置。Claude Code 的 `clientInfo` 取得方式只做過離線重新解析，沒有以修改後的流程在真實 host 上驗證。
@@ -903,3 +905,4 @@ def test_conflicting_arguments_still_rejected_with_the_flag(...): ...
   5. `commit` 在非 `open` 狀態直接拒絕、不改寫狀態；只有 `open` 且逾時才轉 `abandoned`，補測試（D7、Task 3）。
 - r3 核定（2026-11-20）：局部複審通過；附錄 A 已套用到 spec（v3.9），計畫中的狀態文字隨之更新，計畫內容未變更。
 - Part C 驗證結果（2026-11-24）：新增「Part C 驗證結果」一節與 `docs/hosts/claude-code-and-codex.md`（Task 11）。Part C 只執行了 P01 與 E01–E05，其餘步驟以「未執行」照實列出；計畫的其他內容未變更。
+- Part C 驗證結果修訂（2026-11-24，整體審查後）：只修正證據敘述，判定不變。第 9 項移除「第一輪未加、第二輪加上設定」的確定敘述與因果暗示，註明 argv 未保存；`mcp` SDK 版本標為程式測試環境並更正路徑；設定比對補列第五個雜湊與 index 的大小、mtime；補上 E05 對應 `E04/s2` 與帳本標示的說明。
