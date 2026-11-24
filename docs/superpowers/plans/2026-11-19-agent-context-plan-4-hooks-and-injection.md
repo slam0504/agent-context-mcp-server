@@ -744,6 +744,100 @@ def test_conflicting_arguments_still_rejected_with_the_flag(...): ...
 9. **不得宣稱的事項**：本計畫完成不代表 auto hint 達到 8.6 門檻，也不代表可以開啟。Plan 3 的 manual calibration（hit@5 6/10、group_recall@5 9/17）不是自動注入的證據；`config/auto-hint.yaml` 與階段時間常數為未校準的起始值。PR 描述與完成回報都必須寫出這一點。
 10. shadow log 的遺失可偵測：短寫入、短寫入交錯、超過每日容量、`begin` 未配對、跨 UTC 午夜仍正確配對的測試通過，`read_shadow_records` 回報的計數與測試注入的遺失一致；文件與 PR 描述都不宣稱 shadow log 不遺失，並列出 D14 的無法偵測情形。
 
+## Part C 驗證結果（2026-11-24）
+
+判定只用 D15 的五種：確認／未觀察到／證據不足／未通過／未執行。證據路徑都相對於 `eval/local/plan4-host/`（gitignore，不 commit）。Part C 期間只申請並核定了 `claude -p` 的 P01（兩次）與 `codex exec` 的 E01–E05（共七次）；下表標「未執行」而沒有另外說明原因的列，都是因為沒有申請執行。
+
+**整體結論：8.4 第 1–9 項沒有任何一項可以寫成整體「通過」或「完成」。** 有正向證據的只有：第 1 項的 `claude -p` 列、第 9 項的 `codex exec` 列、第 8 項的 Codex `exec` 四個子情境，以及 Part 0 對第 4、5、6 項的 payload 擷取。
+
+### host 版本與型號
+
+| 項目 | 值 | 證據 |
+|---|---|---|
+| Claude Code | 2.1.329（Part 0 擷取 payload 時是 2.1.326） | `partc-authorization-request.md` 第 1 節、`payload-report.md` |
+| Codex | codex-cli 0.170.0；`clientInfo` 為 `codex-mcp-client`／`0.170.0` | 同上、各次執行的 `s1/clientinfo.tsv` |
+| MCP server 的直譯器 | repo `.venv` 的 Python 3.14；進入點 `agent-context` 的 shebang 與 `sys.executable` 都指向 `.venv` | `common/snapshots/round4-interpreter.txt`（第三、四輪 preflight 記錄；第二輪當時沒有這份紀錄） |
+| `mcp` SDK | 2.3.0 | 各次程式測試的版本紀錄 |
+| 實際型號 | `claude -p`：`claude-haiku-5-5`；`codex exec`：`gpt-6.2-sol`（reasoning effort `low`）；每次都與核定的固定型號相同 | `common/usage-ledger.tsv`、`common/models.env` |
+
+### 逐列結果
+
+| 項目 | 介面 × 子情境 | 判定 | 證據與說明 |
+|---|---|---|---|
+| 1 | Claude Code `-p` × `--mcp-config` × repo 根目錄 × `search_context` | 確認 | 第二輪 `claude-code/runs/20261122T122656Z-P01/s1/mcp-logs/`：請求與回應配對、`isError=false`、結果 1 筆。第一輪（`20261122T084633Z-P01`）當時沒有記錄 server 回應，該次為「證據不足」 |
+| 1 | Claude Code `-p` × `--mcp-config` × repo 根目錄 × `get_context` | 確認 | 同上；回傳文字與測試文件第 5–12 行完全相同 |
+| 1 | Claude Code 互動 | 未執行 | — |
+| 2 | Claude Code × worker 在 hook 結束後完成 reconcile、hook 返回時間 | 未執行 | — |
+| 3 | Claude Code 互動 × `systemMessage` | 未執行 | — |
+| 3 | Claude Code `-p --output-format stream-json` × `systemMessage` | 未執行 | — |
+| 3 | Agent SDK | 未執行 | Q5 核定不做 |
+| 4 | Part 0 × `Write`、`Edit`、`NotebookEdit` 的 PostToolUse 路徑欄位 | 確認（各一列） | `payload-report.md`「第 4 項」；Claude Code 2.1.326，擷取用的 hook，不是產品 hook |
+| 4 | Part 0 × `MultiEdit` | 證據不足 | 模型回覆沒有這個工具，沒有對應的 payload；不能確認該版本一定沒有 |
+| 4 | Part C × 產品 hook 在每次編輯後留下 dirty marker | 未執行 | — |
+| 5 | Part 0 × SessionStart `source`：`startup`、`resume`、`fork`、`compact`、`clear` | 確認（各一列） | `payload-report.md`「第 5 項」；Claude Code 2.1.326 |
+| 5 | Part C × 產品 hook 在 `/compact` 後重設 session 目錄 | 未執行 | — |
+| 6 | Part 0 × 內建 slash command（`/context`）的 UserPromptExpansion、UserPromptSubmit | 未觀察到 | `payload-report.md`「第 6 項」；只代表列出的兩個觀察面都沒看到 |
+| 6 | Part 0 × 自訂 slash command | 確認 | 兩個事件都觸發，`prompt` 是原始指令，不是展開後的內容 |
+| 6 | Part C × 產品 hook 的略過規則 | 未執行 | — |
+| 7 | `on` × 互動、`on` × `-p`、`shadow` × 互動、`shadow` × `-p` | 未執行（四列） | — |
+| 8 | Claude Code × `--mcp-config` × `-p`、互動（各四個子情境） | 未執行 | — |
+| 8 | Claude Code × 專案 `.mcp.json` × `-p`、互動 | 未執行 | — |
+| 8 | Claude Code × 使用者 scope | 未執行 | Q8 核定不驗證使用者 scope、不寫入使用者設定檔 |
+| 8 | Codex `exec` × repo 根目錄（E01） | 確認 | `codex/runs/20261123T174413Z-E01/s1/`：`mcp-spawn.log` 一行，`pwd` 等於 `launch-cwd.txt`；argv 沒有 `-C`／`--cd`，沒有 `mcp_servers.<名稱>.cwd` |
+| 8 | Codex `exec` × repo 子目錄（E02） | 確認 | `codex/runs/20261123T174520Z-E02/s1/`，條件同上 |
+| 8 | Codex `exec` × git worktree（E03） | 確認 | `codex/runs/20261123T174603Z-E03/s1/`，條件同上 |
+| 8 | Codex `exec` × 兩個專案同時（E04＋E05） | 確認 | `codex/runs/20261124T025039Z-E04/`：`s1`、`s2` 的 spawn pid 不同，各自的 `pwd` 等於自己的啟動目錄；以請求時間推得兩個 server 同時存活約 7.68 秒（`overlap-evidence.json`，兩種時鐘的交集都是正值） |
+| 8 | Codex 互動（四個子情境） | 未執行 | — |
+| 8 | Codex × 設定 `cwd` 的對照組（E06） | 未執行 | 對照組本來就不作為 session cwd 的證據 |
+| 8 | Codex × 使用者 scope | 未執行 | Q8 核定 |
+| 9 | Codex `exec` × `search_context` | 確認 | 第二輪 `codex/runs/20261122T122732Z-E01/s1/`（使用者 2026-11-22 驗收），限加上工具層級 `approval_mode="approve"` 的設定。第一輪（`20261122T084729Z-E01`）沒有這項設定，呼叫被核准政策擋下，該次為「未通過」，結論只適用於那組設定 |
+| 9 | Codex `exec` × `get_context` | 確認 | 同上；第一輪因 search 被擋下而「未執行」 |
+| 9 | Codex 互動 | 未執行 | — |
+| 附加 | Task 8 Step 8：UserPromptSubmit hook 逾時時的 host 行為 | 未執行 | `docs/hosts/claude-code-and-codex.md` 因此不提供 `timeout` 建議值 |
+
+### 各項目的整體判定
+
+- **第 1 項：** `claude -p` 的兩列都是「確認」；互動介面未執行。直譯器紀錄是第三、四輪才加入的，第二輪執行時沒有同一份紀錄。
+- **第 2、3、7 項：** 全部未執行，不列為通過。第 3 項即使執行，在沒有擷取 request、Agent SDK 未執行的前提下，最多也只能是「證據不足」。
+- **第 4、5、6 項：** Part 0 以擷取用的 hook 取得 payload 格式的證據；Part C 以產品 hook 重跑的步驟沒有執行，所以這三項不列為通過。Part 0 的版本是 2.1.326，Part C 開始時已是 2.1.329，Part 0 的觀察沒有在新版本上重新確認。
+- **第 8 項：** 整體不寫「通過」或「完成」（使用者 scope 未執行，Claude Code 全部未執行）。只有「Codex、codex-cli 0.170.0、`codex exec`、以 `-c` 定義 server、未設定 `cwd` 欄位」這一個組合的四個子情境全部「確認」且沒有重用 process。
+- **第 9 項：** `codex exec` 的兩列「確認」，互動介面未執行。
+
+### Task 10 的進場與結果
+
+- 進場條件成立：上述 Codex `exec` 組合的四個子情境全部「確認」。允許清單的來源是 `clientinfo.tsv`：`codex-mcp-client@0.170.0`。
+- Task 10 已實作並提交（`f55028b`）；完整測試在 3.14 與 3.13 兩個 venv 各 2626 passed（`-W error`，沒有 skip）。
+- `--trust-process-cwd-for` 只建議用在上述組合（驗收條件 7）。**這個旗標本身沒有在真實 host 上執行過**：真實 host 驗證的是「process cwd 等於啟動目錄」這個前提，旗標的行為只有程式測試。
+
+### 用量（依類別分列，不合計成整體費用）
+
+| 類別 | 上限 | 實際 | 證據 |
+|---|---|---|---|
+| Part 0 Claude Code 互動 | 4 個 session、25 個 prompt | 3 個 session、12 個 prompt | `payload-report.md` |
+| Task 8 `claude -p` | 20 次、每次 US$0.20、累計 US$4 | 2 次（P01 兩輪）；`total_cost_usd` 累計 US$0.0034 | `common/usage-ledger.tsv` |
+| Task 8 Claude Code 互動 | 8 個 session、30 個 prompt | 0 | 同上 |
+| Task 9 `codex exec` | 10 次 | 7 次（E01 三次、E02、E03、E04、E05 各一次）；Codex 列的金額記為 0，不作為實際費用證據；token 用量另存在各次的 `token-usage.json` | 同上 |
+| Task 9 Codex 互動 | 4 個 session | 0 | 同上 |
+
+每一類都沒有超過該類上限。
+
+### 使用者設定的執行前後比對
+
+四輪執行的 preflight 與 postflight 快照都相同（`common/snapshots/round1`–`round4` 的 `-pre.txt`、`-post.txt`）：`~/.claude/settings.json` 的雜湊、`~/.claude.json` 的 `mcpServers`、`codex mcp list` 的輸出、`~/.codex/config.toml` 的雜湊。Part 0 的比對結果在 `payload-report.md`。各次執行的 `leftover-pids.txt` 都是 `none`。
+
+### 限制與未驗證事項
+
+- Part C 的大部分步驟沒有執行（Task 8 的 Step 2–8、Task 9 的互動介面與對照組）。這是範圍上的缺口，不是失敗的結果；之後要補，需要另行申請授權。
+- 「兩個專案同時」的「確認」只代表那一次執行中，兩個同時存活的 server 是不同的程序、各自的 cwd 等於自己的啟動目錄；不證明所有並行情況都不會重用。
+- 第 8 項 Codex `exec` 四列的複核依據：`common/snapshots/round4-20261124T024934Z/user-review.json`（使用者轉達的複核結果，重算與查核由 Codex 複核執行；內容含「兩個專案同時」的重疊時間重算，以及 E01–E03 的原始 cwd、argv 與清理紀錄），加上使用者 2026-11-24 的對話核定。該紀錄載明通過範圍限 codex-cli 0.170.0、`exec`、該次 `-c` 註冊方式、未設定固定 cwd，且不代表第 8 項整體完成、Part C 完成或使用者驗收完成。
+- 兩次 `claude -p`（P01）都加了 `--strict-mcp-config`；不加的情況沒有驗證。
+- E01–E03 與 E04＋E05 使用的 wrapper 不同（後者多記錄請求與回應的時間）；server 的啟動方式相同。
+- Codex 的驗證都加了 `--ignore-user-config`，並且在 `approval_policy=never`、sandbox `read-only` 下執行；其他設定沒有試過。
+- Claude Code 2.1.329 在第二輪沒有送 `initialize`，改用 `server/discover`，`clientInfo` 放在不同的位置。Claude Code 的 `clientInfo` 取得方式只做過離線重新解析，沒有以修改後的流程在真實 host 上驗證。
+- Task 10 測試中「逾時取消後回收程序」的路徑沒有實測。
+- 殘留檔案：Part 0 與 Part C 在 `~/.claude/projects/`、`~/.codex/sessions/` 留下的 transcript 與 rollout，是否刪除由使用者決定。
+- 本計畫完成不代表 auto hint 達到 8.6 門檻，也不代表可以開啟（驗收條件 9）。
+
 ## 不在本計畫範圍
 
 - 注入門檻與階段時間常數的校準、holdout、shadow 負例累積與 8.6 判定（Plan 5）。
@@ -808,3 +902,4 @@ def test_conflicting_arguments_still_rejected_with_the_flag(...): ...
   4. `search_limit` 範圍改為 1–20，對齊 `query.engine.MAX_LIMIT`，補邊界測試（Task 4）。
   5. `commit` 在非 `open` 狀態直接拒絕、不改寫狀態；只有 `open` 且逾時才轉 `abandoned`，補測試（D7、Task 3）。
 - r3 核定（2026-11-20）：局部複審通過；附錄 A 已套用到 spec（v3.9），計畫中的狀態文字隨之更新，計畫內容未變更。
+- Part C 驗證結果（2026-11-24）：新增「Part C 驗證結果」一節與 `docs/hosts/claude-code-and-codex.md`（Task 11）。Part C 只執行了 P01 與 E01–E05，其餘步驟以「未執行」照實列出；計畫的其他內容未變更。
