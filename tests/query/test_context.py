@@ -114,3 +114,77 @@ def test_cwd_with_embedded_null_is_untrusted_and_empty(tmp_path, suffix):
 
 def test_empty_cwd_is_untrusted_and_empty():
     assert resolve_project_context(cwd="", project=None, overrides=EMPTY) == ProjectContext("cwd", frozenset(), False)
+
+
+# --- Plan 4 Task 10 (D20): the server's process cwd as an opt-in fallback -------------------------
+# The caller (mcp_server) decides whether process_cwd may be passed at all; these tests pin what
+# resolve_project_context does once it is.
+
+
+def test_process_cwd_is_used_only_when_neither_argument_is_given(tmp_path, gitutil):
+    repo = tmp_path / "repo"
+    gitutil.init_repo(repo)
+    explicit = resolve_project_context(cwd=str(repo), project=None, overrides=EMPTY)
+    ctx = resolve_project_context(cwd=None, project=None, overrides=EMPTY, process_cwd=str(repo))
+    assert ctx == ProjectContext("process_cwd", explicit.project_ids, True)
+    assert repo_project_id(git_info(repo)) in ctx.project_ids
+
+
+def test_process_cwd_none_keeps_the_global_only_default(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    assert resolve_project_context(cwd=None, project=None, overrides=EMPTY, process_cwd=None) is ProjectContext.NONE
+
+
+@pytest.mark.parametrize("bad", ["rel/x", "", "{tmp}/nope", "{tmp}/a\x00b"])
+def test_unresolvable_process_cwd_is_untrusted_and_empty(tmp_path, bad):
+    process_cwd = bad.replace("{tmp}", str(tmp_path))
+    assert resolve_project_context(
+        cwd=None, project=None, overrides=EMPTY, process_cwd=process_cwd
+    ) == ProjectContext("process_cwd", frozenset(), False)
+
+
+def test_untrusted_process_cwd_never_yields_partial_set(tmp_path, monkeypatch):
+    def fake(self, cwd):
+        return SessionContext(project_ids=frozenset({"dir:partial"}), trusted=False, error="boom")
+
+    monkeypatch.setattr(ProjectResolver, "session_context", fake)
+    ctx = resolve_project_context(cwd=None, project=None, overrides=EMPTY, process_cwd=str(tmp_path))
+    assert ctx == ProjectContext("process_cwd", frozenset(), False)
+
+
+def test_explicit_cwd_wins_over_process_cwd(tmp_path, gitutil):
+    repo, other = tmp_path / "repo", tmp_path / "other"
+    gitutil.init_repo(repo)
+    gitutil.init_repo(other)
+    ctx = resolve_project_context(cwd=str(other), project=None, overrides=EMPTY, process_cwd=str(repo))
+    assert ctx == resolve_project_context(cwd=str(other), project=None, overrides=EMPTY)
+    assert ctx.source == "cwd" and repo_project_id(git_info(repo)) not in ctx.project_ids
+
+
+def test_untrusted_explicit_cwd_does_not_fall_back_to_process_cwd(tmp_path, gitutil):
+    repo = tmp_path / "repo"
+    gitutil.init_repo(repo)
+    for cwd in ("rel/x", "", str(tmp_path / "nope")):
+        assert resolve_project_context(
+            cwd=cwd, project=None, overrides=EMPTY, process_cwd=str(repo)
+        ) == ProjectContext("cwd", frozenset(), False)
+
+
+def test_explicit_project_wins_over_process_cwd(tmp_path, gitutil):
+    repo = tmp_path / "repo"
+    gitutil.init_repo(repo)
+    ctx = resolve_project_context(
+        cwd=None, project="repo-local:0123456789abcdef", overrides=EMPTY, process_cwd=str(repo)
+    )
+    assert ctx == ProjectContext("project", frozenset({"repo-local:0123456789abcdef"}), True)
+
+
+def test_argument_errors_are_unchanged_by_process_cwd(tmp_path):
+    with pytest.raises(QueryError) as conflict:
+        resolve_project_context(
+            cwd=str(tmp_path), project="dir:0123456789abcdef", overrides=EMPTY, process_cwd=str(tmp_path)
+        )
+    assert conflict.value.code == CONFLICTING_PROJECT_ARGUMENTS
+    with pytest.raises(QueryError) as empty:
+        resolve_project_context(cwd=None, project="", overrides=EMPTY, process_cwd=str(tmp_path))
+    assert empty.value.code == INVALID_ARGUMENTS

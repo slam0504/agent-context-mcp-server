@@ -90,6 +90,11 @@ def build_parser() -> argparse.ArgumentParser:
     mcp_parser = subparsers.add_parser("mcp", help="Serve search_context and get_context over stdio MCP (needs the mcp extra)")
     mcp_parser.add_argument("--config-dir", type=Path, default=_default_config_dir())
     mcp_parser.add_argument("--local-config", type=Path, default=_default_local_config_path())
+    mcp_parser.add_argument(
+        "--trust-process-cwd-for", action="append", type=_trust_entry, default=None, metavar="NAME@VERSION",
+        help="Let a client whose clientInfo name and version match exactly use this process's cwd "
+        "when a call passes neither cwd nor project; repeatable (default: never)",
+    )
 
     return parser
 
@@ -114,6 +119,14 @@ def _line_range(text: str) -> tuple[int, int]:
         return int(start), int(end)
     except ValueError:
         raise argparse.ArgumentTypeError(f"expected A:B with integer lines, got {text!r}") from None
+
+
+def _trust_entry(text: str) -> tuple[str, str]:
+    # Exactly one "@", both sides non-empty, no whitespace anywhere; nothing is trimmed or case-folded.
+    name, sep, version = text.partition("@")
+    if not sep or not name or not version or "@" in version or any(ch.isspace() for ch in text):
+        raise argparse.ArgumentTypeError(f"expected NAME@VERSION with one '@' and no whitespace, got {text!r}")
+    return name, version
 
 
 def _add_query_common_arguments(parser: argparse.ArgumentParser) -> None:
@@ -299,7 +312,8 @@ def _run_mcp_command(args: argparse.Namespace) -> int:
             raise
         print("agent-context: the mcp command needs the optional extra: pip install 'agent-context[mcp]'", file=sys.stderr)
         return 1
-    build_server(config, ranker, clock=SYSTEM_CLOCK).run("stdio")
+    trusted = frozenset(args.trust_process_cwd_for or ())
+    build_server(config, ranker, clock=SYSTEM_CLOCK, trust_process_cwd_for=trusted).run("stdio")
     return 0
 
 

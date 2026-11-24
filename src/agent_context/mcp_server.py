@@ -9,12 +9,14 @@ Responses are built from an explicit allowlist and never contain an absolute pat
 from __future__ import annotations
 
 import json
+import os
 import sys
+import threading
 import traceback
 from collections.abc import Callable
 from typing import Any, Literal
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, TextContent
 
 from agent_context.config.models import AppConfig
@@ -38,18 +40,64 @@ _FRESHNESS_FIELDS = (
 )
 _SEGMENT_FIELDS = ("ordinal", "start_line", "end_line", "heading_path", "text")
 
-_SEARCH_DESCRIPTION = (
-    "Search the agent-context index (manual mode). Pass cwd (absolute path) or project, not both; "
-    "with neither, only global documents are searched. scope=default is the project plus global, "
-    "scope=all must be explicit. limit is 1-20 (default 10); larger values are rejected."
+
+def _neither_clause(verb: str, trusting: bool) -> str:
+    """What a call with neither cwd nor project gets; it depends on --trust-process-cwd-for (D20)."""
+    if not trusting:
+        return f"with neither, only global documents are {verb}."
+    return (
+        "with neither, the server's process cwd is used only when the calling client's name and version "
+        "exactly match an entry the operator listed with --trust-process-cwd-for, and otherwise only global "
+        f"documents are {verb}; an explicit cwd or project always takes precedence over the process cwd."
+    )
+
+
+def _search_description(trusting: bool) -> str:
+    return (
+        "Search the agent-context index (manual mode). Pass cwd (absolute path) or project, not both; "
+        f"{_neither_clause('searched', trusting)} scope=default is the project plus global, "
+        "scope=all must be explicit. limit is 1-20 (default 10); larger values are rejected."
+    )
+
+
+def _get_description(trusting: bool) -> str:
+    return (
+        "Read the indexed segments of one document by source_root_id and relative_path (manual mode; "
+        "same scope and access rules as search_context). Pass cwd (absolute path) or project, not both; "
+        f"{_neither_clause('readable', trusting)} Segments are indexed content, not the original file. "
+        "Give both start_line and end_line to keep only segments overlapping that range. "
+        "`segments` can be empty (for example no segment overlaps the requested range); then `covered_range` "
+        "is null and the document's start_line/end_line are 0/0."
+    )
+
+
+# The fallback notice is written at most once per server process, whatever the reason and however many
+# requests cause it. Sync tools run on worker threads, hence the lock.
+_FALLBACK_NOTICE = (
+    "agent-context: --trust-process-cwd-for is set, but a request with neither cwd nor project came from a "
+    "client whose clientInfo is missing or not listed; such requests see global documents only "
+    "(logged once per process)"
 )
-_GET_DESCRIPTION = (
-    "Read the indexed segments of one document by source_root_id and relative_path (manual mode; "
-    "same scope and access rules as search_context). Segments are indexed content, not the original file. "
-    "Give both start_line and end_line to keep only segments overlapping that range. "
-    "`segments` can be empty (for example no segment overlaps the requested range); then `covered_range` "
-    "is null and the document's start_line/end_line are 0/0."
-)
+_fallback_lock = threading.Lock()
+_fallback_logged = False
+
+
+def _log_fallback_once() -> None:
+    # Fixed text on purpose: nothing the client sent (name, version, title, ...) reaches the log.
+    global _fallback_logged
+    with _fallback_lock:
+        if _fallback_logged:
+            return
+        _fallback_logged = True
+    print(_FALLBACK_NOTICE, file=sys.stderr, flush=True)
+
+
+def _process_cwd() -> str:
+    try:
+        return os.getcwd()
+    except OSError:
+        # The directory is gone: "" is not absolute, so it resolves to an untrusted process_cwd.
+        return ""
 
 
 def _pick(obj: object, names: tuple[str, ...]) -> dict[str, Any]:
@@ -111,16 +159,38 @@ def _guarded(operation: Callable[[], dict[str, Any]]) -> CallToolResult:
         return _error("internal_error", "internal error; see the server log")
 
 
-def build_server(config: AppConfig, ranker: RankerConfig, *, clock: Clock) -> MCPServer:
+def build_server(
+    config: AppConfig,
+    ranker: RankerConfig,
+    *,
+    clock: Clock,
+    trust_process_cwd_for: frozenset[tuple[str, str]] = frozenset(),
+) -> MCPServer:
+    """`trust_process_cwd_for` holds the (clientInfo.name, clientInfo.version) pairs whose requests may
+    use this process's cwd when they pass neither cwd nor project (D20). Empty: never (Plan 3 D3)."""
     layout = StateLayout.for_config(config)
     server = MCPServer("agent-context")
+    trusting = bool(trust_process_cwd_for)
 
-    def context_for(cwd: str | None, project: str | None) -> ProjectContext:
-        # D3: the server's own cwd is never a fallback; neither argument means global only.
-        return resolve_project_context(cwd=cwd, project=project, overrides=config.overrides)
+    def context_for(ctx: Context, cwd: str | None, project: str | None) -> ProjectContext:
+        process_cwd = None
+        if trusting and cwd is None and project is None:
+            # Read from the request being served, every time: on the 2026-07-28 envelope each request
+            # carries its own clientInfo, so nothing about an earlier request may be remembered here.
+            params = ctx.session.client_params
+            info = None if params is None else params.client_info
+            # Exact, case-sensitive, untrimmed comparison of both parts.
+            if info is not None and (info.name, info.version) in trust_process_cwd_for:
+                process_cwd = _process_cwd()
+            else:
+                _log_fallback_once()
+        return resolve_project_context(
+            cwd=cwd, project=project, overrides=config.overrides, process_cwd=process_cwd,
+        )
 
-    @server.tool(name="search_context", description=_SEARCH_DESCRIPTION)
+    @server.tool(name="search_context", description=_search_description(trusting))
     def search_context(
+        ctx: Context,
         query: str,
         scope: Literal["default", "all"] = "default",
         cwd: str | None = None,
@@ -129,7 +199,7 @@ def build_server(config: AppConfig, ranker: RankerConfig, *, clock: Clock) -> MC
         limit: int = 10,
     ) -> CallToolResult:
         def run() -> dict[str, Any]:
-            context = context_for(cwd, project)
+            context = context_for(ctx, cwd, project)
             filters = SearchFilters(frozenset(source_kinds) if source_kinds else None)
             response = search(
                 query, context, scope, filters, limit, "manual",
@@ -139,8 +209,9 @@ def build_server(config: AppConfig, ranker: RankerConfig, *, clock: Clock) -> MC
 
         return _guarded(run)
 
-    @server.tool(name="get_context", description=_GET_DESCRIPTION)
+    @server.tool(name="get_context", description=_get_description(trusting))
     def get_context(
+        ctx: Context,
         source_root_id: str,
         relative_path: str,
         start_line: int | None = None,
@@ -153,7 +224,7 @@ def build_server(config: AppConfig, ranker: RankerConfig, *, clock: Clock) -> MC
         def run() -> dict[str, Any]:
             if (start_line is None) != (end_line is None):
                 raise QueryError(INVALID_ARGUMENTS, "start_line and end_line must be given together")
-            context = context_for(cwd, project)
+            context = context_for(ctx, cwd, project)
             line_range = None if start_line is None else (start_line, end_line)
             response = get(
                 source_root_id, relative_path, line_range, max_chars, context, scope, "manual",
