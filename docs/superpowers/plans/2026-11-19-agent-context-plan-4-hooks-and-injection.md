@@ -837,6 +837,11 @@ def test_conflicting_arguments_still_rejected_with_the_flag(...): ...
 - Codex 的驗證都加了 `--ignore-user-config`，並且在 `approval_policy=never`、sandbox `read-only` 下執行；其他設定沒有試過。
 - Claude Code 2.1.329 在第二輪沒有送 `initialize`，改用 `server/discover`，`clientInfo` 放在不同的位置。Claude Code 的 `clientInfo` 取得方式只做過離線重新解析，沒有以修改後的流程在真實 host 上驗證。
 - Task 10 測試中「逾時取消後回收程序」的路徑沒有實測。
+- spec 7.5 與 Task 10 實作的落差（本輪不修改 spec，文件一致性另案處理，這項落差目前沒有解決）：
+  - spec 7.5 沒有描述允許清單機制。spec 寫的是 8.4 驗證通過的 host 在 `cwd`、`project` 都未提供時使用 process cwd；實作另外要求操作者以 `--trust-process-cwd-for NAME@VERSION` 逐一列出，而且請求對應的 `clientInfo` 名稱與版本都要完全相符。沒有加旗標時，即使是已驗證的組合也只搜尋 global。
+  - spec 7.5 寫的是「MCP server process 啟動時的 cwd」；實作在每次 tool 呼叫時才讀取 `os.getcwd()`（`src/agent_context/mcp_server.py` 的 `_process_cwd`）。程序啟動後如果 cwd 被改變，兩者就不相同。`src/` 內沒有呼叫 `chdir`（以 grep 查過）；相依套件（`mcp` SDK 等）是否會改變 cwd 還沒有查核。
+- 信任判定涵蓋兩種取得 `clientInfo` 的路徑：`initialize` handshake，以及每個請求各自攜帶 `clientInfo` 的 envelope（`2026-07-28`）。D20 與 Task 10 的 Interfaces 只寫了前者。envelope 路徑的信任判定目前只有程式測試（`tests/test_mcp_server.py`），沒有真實 host 的證據。
+- 「完整測試」實際執行的指令是 `PYTHONPATH=src <venv 的 python> -m pytest tests -q -W error -x`（另加 `--junitxml`；紀錄在 `eval/local/plan4-task10-full-run2-py314-20261124/command.txt` 與 `eval/local/plan4-task10-full-run2-py313-20261124/command.txt`，路徑相對於 repo 根目錄）。指令指定了 `tests` 路徑；git 已追蹤的測試檔全部在 `tests/` 下，所以涵蓋全部已追蹤的測試。不帶路徑的收集在本機仍然會失敗：pytest 會收集到未追蹤的本機檔案 `eval/local/plan4-task10-test-adjust-20261124/test_mcp_server.before.py`，在 fixture setup 階段出錯（exit 1，沒有任何測試實際執行；證據在 `eval/local/plan4-task10-full-py314-20261124/`，該輪只跑了 3.14）。這個本機檔案與失敗證據都保留不動。乾淨的 checkout 上不帶路徑的收集沒有驗證過。
 - 殘留檔案：Part 0 與 Part C 在 `~/.claude/projects/`、`~/.codex/sessions/` 留下的 transcript 與 rollout，是否刪除由使用者決定。
 - 本計畫完成不代表 auto hint 達到 8.6 門檻，也不代表可以開啟（驗收條件 9）。
 
@@ -906,3 +911,4 @@ def test_conflicting_arguments_still_rejected_with_the_flag(...): ...
 - r3 核定（2026-11-20）：局部複審通過；附錄 A 已套用到 spec（v3.9），計畫中的狀態文字隨之更新，計畫內容未變更。
 - Part C 驗證結果（2026-11-24）：新增「Part C 驗證結果」一節與 `docs/hosts/claude-code-and-codex.md`（Task 11）。Part C 只執行了 P01 與 E01–E05，其餘步驟以「未執行」照實列出；計畫的其他內容未變更。
 - Part C 驗證結果修訂（2026-11-24，整體審查後）：只修正證據敘述，判定不變。第 9 項移除「第一輪未加、第二輪加上設定」的確定敘述與因果暗示，註明 argv 未保存；`mcp` SDK 版本標為程式測試環境並更正路徑；設定比對補列第五個雜湊與 index 的大小、mtime；補上 E05 對應 `E04/s2` 與帳本標示的說明。
+- Part C 驗證結果第二次修訂（2026-11-24，整體審查的 B1–B3）：只在「限制與未驗證事項」補充三項揭露，判定不變，程式與 spec 都沒有修改。B1：spec 7.5 與實作在允許清單機制、cwd 讀取時機上的落差，以及相依套件是否改變 cwd 尚未查核；B2：信任判定也涵蓋 envelope 路徑，該路徑只有程式測試、沒有真實 host 證據；B3：完整測試的實際指令與涵蓋範圍，以及本機不帶路徑的收集仍會失敗。spec 7.5 的文件一致性另案處理，目前的落差不視為已解決。
