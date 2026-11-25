@@ -55,6 +55,23 @@ def make_unsynced(ip):
     ))
 
 
+NOTICE = {"systemMessage": "agent-context index 尚未同步；本次未加入檢索提示。"}
+
+
+def damage_index(ip, kind):
+    for sidecar in ip.db_path.parent.glob(ip.db_path.name + "-*"):
+        sidecar.unlink()
+    if kind == "not_sqlite":
+        ip.db_path.write_bytes(b"this is not a sqlite database" * 20)
+        return
+    # "pages_destroyed": the first page still carries the SQLite header, every later page is noise.
+    data = ip.db_path.read_bytes()
+    page_size = int.from_bytes(data[16:18], "big")
+    page_size = 65536 if page_size == 1 else page_size
+    assert len(data) > page_size, "the index fits in one page, so nothing would be destroyed"
+    ip.db_path.write_bytes(data[:page_size] + b"\xa5" * (len(data) - page_size))
+
+
 def worker_log(ip) -> str:
     path = ip.layout.logs_dir / "worker.log"
     return path.read_text(encoding="utf-8") if path.exists() else ""
@@ -291,6 +308,14 @@ def test_unavailable_index_notifies_in_on_mode(ip, harness):
     assert run.json().keys() == {"systemMessage"}
 
 
+def test_damaged_index_notifies_in_on_mode(ip, harness):
+    damage_index(ip, "not_sqlite")
+
+    run = harness.run()
+
+    assert run.json() == NOTICE and len(notice_markers(ip.layout)) == 1
+
+
 def test_adopt_refused_for_a_notice_releases_the_marker(ip, harness):
     make_unsynced(ip)
 
@@ -524,3 +549,32 @@ def test_slow_stdout_reader_receives_one_complete_json(ip, tmp_path, child_env):
     assert process.returncode == 0, stderr
     if stdout:  # blank is allowed when the 300 ms budget ran out on a slow machine; half a document is not
         assert set(json.loads(stdout)) == {"hookSpecificOutput"}
+
+
+# --- a damaged index through the real CLI -------------------------------------------------
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("kind", ["not_sqlite", "pages_destroyed"])
+def test_user_prompt_submit_on_a_damaged_index_exits_zero_with_blank_or_one_legal_json(kind, mode, ip, child_env):
+    damage_index(ip, kind)
+    set_local_mode(ip, mode)
+
+    done = subprocess.run(
+        [sys.executable, "-m", "agent_context.cli", "hook", *hook_args(ip)], input=prompt_payload(),
+        capture_output=True, env=child_env, timeout=60, check=False,
+    )
+
+    assert done.returncode == 0, done.stderr
+    if mode != "on":
+        assert done.stdout == b""
+    elif done.stdout:  # blank is allowed: the 300 ms budget ran out, or the query failed on the damage
+        output = json.loads(done.stdout)
+        if kind == "not_sqlite":
+            assert output == NOTICE  # a file that is not an index never yields a hint
+        else:
+            if output != NOTICE:  # the only other legal document (Global Constraints): keys, event name, text
+                assert set(output) == {"hookSpecificOutput"}
+                hint = output["hookSpecificOutput"]
+                assert set(hint) == {"hookEventName", "additionalContext"}
+                assert hint["hookEventName"] == "UserPromptSubmit"
+                assert isinstance(hint["additionalContext"], str)
