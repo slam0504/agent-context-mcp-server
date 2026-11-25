@@ -147,6 +147,7 @@ auto_hint:
 - `off` 時 UserPromptSubmit hook 不輸出任何提示，但仍會喚醒到期的背景工作。
 - 沒有任何環境變數能把模式調高；環境變數 `AGENT_CONTEXT_AUTO_HINT=off` 只能用來臨時強制關閉。
 - 在 Plan 5 的 8.6 門檻通過並經使用者核定之前，不要改成 `shadow` 或 `on`。Plan 3 的手動校準結果不是自動注入的品質證據。
+- shadow log 是最佳努力的紀錄，不保證不遺失。部分遺失可以從 overflow 標記、壞行計數與未配對計數看出來；連 `begin` 都沒寫成的呼叫，以及超過保留天數被刪除的檔案，無法偵測。分析時不得把紀錄數當成 hook 呼叫數。細節見計畫檔[「本計畫採用的決定」的 D14](../superpowers/plans/2026-11-19-agent-context-plan-4-hooks-and-injection.md#本計畫採用的決定)。
 
 ## 移除與回退
 
