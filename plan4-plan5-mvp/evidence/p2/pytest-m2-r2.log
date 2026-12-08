@@ -1,0 +1,19 @@
+HEAD_SHA: a6530afe3353f0e273c01e2e826e6860d8333fca
+BRANCH: feat/plan4-plan5-mvp-p2-autoeval-gates
+PYTHON_VERSION: Python 3.13.15
+RG_VERSION: ripgrep 16.0.0 (rev 669cb4c755)
+
+=== CMD 1: PYTHONPATH=src .venv/bin/python -m pytest tests/evalkit -q -W error --junitxml=/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p2/pytest-evalkit-r2.xml ===
+........................................................................ [ 85%]
+............                                                             [100%]
+84 passed in 22.18s
+EXIT_CODE_1: 0
+
+=== CMD 2: PYTHONPATH=src .venv/bin/python -m pytest tests/hooks/test_hook_import_weight.py tests/query/test_import_boundary.py tests/hooks/test_settings.py tests/config -q -W error --junitxml=/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p2/pytest-boundaries-r2.xml ===
+........................................................................ [ 42%]
+........................................................................ [ 84%]
+...........................                                              [100%]
+171 passed in 1.33s
+EXIT_CODE_2: 0
+
+=== GIT_STATUS_PORCELAIN ===
