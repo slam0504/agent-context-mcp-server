@@ -2,7 +2,7 @@
 
 ## 1. 目前狀態與頂端 SHA
 
-- **里程碑**：M1 — 併入 Plan 4 驗收分支與測試環境（第 1 輪）
+- **里程碑**：M1 — 併入 Plan 4 驗收分支與測試環境（第 2 輪）
 - **階段 Worktree**：`/Users/eason/playground/project/agent-context-mcp-server-p1`
 - **階段分支**：`feat/plan4-plan5-mvp-p1-merge-plan4-tests`（已推送至 `origin/feat/plan4-plan5-mvp-p1-merge-plan4-tests`）
 - **起點 Tag**：`plan4-plan5-mvp-base-v1`（`cdfd3346a21c659613af32f5983beed877e4bcb9`）
@@ -37,12 +37,26 @@
 2. **Python 3.13 完整測試（未調整 PATH，預設環境）**：
    - 指令：`PYTHONPATH=src .venv/bin/python -m pytest tests -q -W error`
    - 結果：`25 failed, 2611 passed in 231.22s (0:03:51)`（25 個失敗全數位於 `tests/evalkit/test_run.py`，皆為 `RuntimeError: rg (ripgrep) was not found on PATH; the rg baseline cannot run`）
-3. **Python 3.13 完整測試（`PATH` 加入本機既有 `rg`）**：
-   - 指令：`PATH="/opt/homebrew/Caskroom/codex/0.174.0/codex-path:$PATH" PYTHONPATH=src .venv/bin/python -m pytest tests -q -W error`
-   - 結果：`2636 passed in 230.43s (0:03:50)`（exit `0`，0 skip，0 warning）
-4. **Python 3.14 完整測試（`PATH` 加入本機既有 `rg`）**：
-   - 指令：`PATH="/opt/homebrew/Caskroom/codex/0.174.0/codex-path:$PATH" PYTHONPATH=src ~/.cache/agent-context-py314-venv/bin/python -m pytest tests -q -W error`
-   - 結果：`2636 passed in 235.62s (0:03:55)`（exit `0`，0 skip，0 warning）
+3. **Python 3.13 完整測試（第 2 輪，`PATH` 加入本機既有 `rg`，附原始 log 與 JUnit XML）**：
+   - 指令：`PATH="/opt/homebrew/Caskroom/codex/0.174.0/codex-path:$PATH" PYTHONPATH=src .venv/bin/python -m pytest tests -q -W error --junitxml=/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p1/junit-py313.xml`
+   - 結果：`2636 passed in 232.35s (0:03:52)`（`EXIT_CODE=0`，JUnit XML：`tests=2636, failures=0, errors=0, skipped=0`，`time=226.129s`）
+   - 原始輸出：`/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p1/pytest-py313.log`
+   - JUnit XML：`/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p1/junit-py313.xml`
+4. **Python 3.14 完整測試（第 2 輪，`PATH` 加入本機既有 `rg`，附原始 log 與 JUnit XML）**：
+   - 指令：`PATH="/opt/homebrew/Caskroom/codex/0.174.0/codex-path:$PATH" PYTHONPATH=src ~/.cache/agent-context-py314-venv/bin/python -m pytest tests -q -W error --junitxml=/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p1/junit-py314.xml`
+   - 結果：`2636 passed in 220.41s (0:03:40)`（`EXIT_CODE=0`，JUnit XML：`tests=2636, failures=0, errors=0, skipped=0`，`time=214.150s`）
+   - 原始輸出：`/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p1/pytest-py314.log`
+   - JUnit XML：`/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p1/junit-py314.xml`
+
+### 原始證據檔案清單與 SHA-256
+
+| 檔案完整路徑 | 大小 (bytes) | SHA-256 | 摘要 |
+|---|---:|---|---|
+| `/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p1/pytest-py313.log` | 4,980 | `ddb3458996fae7ac37a65d93c98a0c414850f5bbe0741dad47dc78be3b71ddbd` | Python 3.13.18、`ripgrep 16.0.0`、`HEAD_SHA=896002dd0cfb21bb849a4f8544723e23f1a11998`，`2636 passed in 232.35s (0:03:52)`，`EXIT_CODE=0` |
+| `/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p1/junit-py313.xml` | 382,769 | `d8dd1c497e1482782a13fdd3798e82446b9880a72f3fdbb9a62dd26c6887875c` | `tests=2636, failures=0, errors=0, skipped=0` |
+| `/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p1/pytest-py314.log` | 5,008 | `535129703a478eac7cb7811ad00e3a6fe3352aa2957350ab20968618a36e4b58` | Python 3.14.10、`ripgrep 16.0.0`、`HEAD_SHA=896002dd0cfb21bb849a4f8544723e23f1a11998`，`2636 passed in 220.41s (0:03:40)`，`EXIT_CODE=0` |
+| `/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p1/junit-py314.xml` | 382,769 | `544ab1de2f0d9384571102053b3cae8c38aca2ebaa4935c402c9b5763c5f3190` | `tests=2636, failures=0, errors=0, skipped=0` |
+| `/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p1/path-leak-baseline.txt` | 305,709 | `6d1ed4b903ce9ff535baae29c5d3be2d9c49b460588b6df01fc53f1981966285` | `/Users/` 22 檔 67 行；`/Users/\|eason` 114 檔 1,563 行；排除 `reason*` 之 `eason` 10 檔 69 行；兩者去重聯集 27 檔 100 行 |
 
 ### 未驗證
 
@@ -63,12 +77,15 @@
 
 ## 5. 路徑洩漏基線掃描摘要（唯讀，供 M6 參考）
 
-執行指令：`git grep -nE '/Users/|'$(whoami) -- .`（`$(whoami)` 為 `eason`）。
+原始掃描輸出已存檔至 `/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p1/path-leak-baseline.txt`（清楚分列 `git grep -n '/Users/'`、排除 `reason*` 後的 `eason` 命中，以及原始 `git grep -nE '/Users/|'$(whoami)` 完整輸出）。
 
-- **原始總命中**：**114 檔、1,563 行**
+- **實質 `/Users/` 命中（`git grep -n '/Users/' -- .`）**：**22 檔、67 行**
+- **原始綜合掃描（`git grep -nE '/Users/|'$(whoami) -- .`，`$(whoami)` 為 `eason`）**：**114 檔、1,563 行**
   - **重要觀察**：因 `eason` 為常見英文字根 `reason`（如 `reason_code`、`reasoning`）的子字串，絕大多數命中（約 1,400+ 行，涵蓋 `src/`、`tests/runtime/`、`tests/store/` 與 Plan 2a/2b 文件）實際上是 `reason` 而非使用者名稱。M6 撰寫路徑洩漏掃描時，應注意比對邊界（例如區分 `/Users/` 與字詞邊界或白名單），以免將 `reason` 誤判為使用者名稱洩漏。
+- **排除 `reason`／`reasoning`／`reasonable`／`reasonably`／`reasoned`／`reasons`／`unreason*`／`seasonal`／`treason` 後的 `eason` 命中**：**10 檔、69 行**
+- **實質 `/Users/` 與排除 `reason*` 之 `eason` 去重聯集**：**27 檔、100 行**
 
-### A. 實質 `/Users/` 命中（22 檔、65 行）
+### A. 實質 `/Users/` 命中（22 檔、67 行）
 
 - `docs/hosts/claude-code-and-codex.md`：11 行（皆為文件範例路徑 `/Users/example/...`）
 - `docs/superpowers/plans/2026-10-01-agent-context-plan-1-core-metadata.md`：25 行（含 `/Users/eason_tseng/...` 範例）
@@ -104,4 +121,5 @@
 
 - 階段 Worktree：`/Users/eason/playground/project/agent-context-mcp-server-p1`
 - 整合規劃：`/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/milestones.md`
+- 證據目錄：`/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p1/`
 - 遠端分支：`origin/feat/plan4-plan5-mvp-p1-merge-plan4-tests`（SHA `896002dd0cfb21bb849a4f8544723e23f1a11998`）
