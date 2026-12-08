@@ -3,6 +3,7 @@ directory under eval/local/ (gitignored)."""
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import sqlite3
 import sys
 import tempfile
@@ -25,10 +26,13 @@ def build_parser() -> argparse.ArgumentParser:
     freeze.add_argument("--out", type=Path, required=True, help="new dataset directory, e.g. eval/local/<name>")
     freeze.add_argument("--config-dir", type=Path, default=_default_config_dir())
     freeze.add_argument("--local-config", type=Path, default=_default_local_config_path())
-    run = sub.add_parser("run", help="score manual cases of one partition with new search and the rg baseline")
+    run = sub.add_parser("run", help="score cases of one partition in manual, auto, or both modes")
     run.add_argument("--dataset", type=Path, required=True, help="frozen dataset directory")
     run.add_argument("--partition", choices=("calibration", "holdout"), required=True)
     run.add_argument("--workdir", type=Path, default=None, help="scratch directory (default: a temporary one)")
+    run.add_argument("--modes", choices=("manual", "auto", "all"), default="manual", help="evaluation modes (default: manual)")
+    run.add_argument("--baseline", type=Path, default=None, help="prior manual report JSON path for recall drop gate")
+    run.add_argument("--gates", action="store_true", help="enforce spec 8.6 gates (exit 2 if any gate fails)")
     return parser
 
 
@@ -53,14 +57,23 @@ def _print_notes(exc: BaseException) -> None:
         print(f"eval: {note}", file=sys.stderr)
 
 
+def _selected_modes(flag: str) -> tuple[str, ...]:
+    if flag == "all":
+        return ("manual", "auto")
+    return (flag,)
+
+
 def _run_command(args: argparse.Namespace) -> int:
+    selected = _selected_modes(args.modes)
     try:
-        if args.workdir is not None:
-            args.workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            report = run_eval(args.dataset, partition=args.partition, workdir=args.workdir)
-        else:
-            with tempfile.TemporaryDirectory() as scratch:
-                report = run_eval(args.dataset, partition=args.partition, workdir=Path(scratch))
+        ctx = tempfile.TemporaryDirectory() if args.workdir is None else nullcontext(args.workdir)
+        with ctx as scratch:
+            workdir = Path(scratch)
+            if args.workdir is not None:
+                workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            report = run_eval(
+                args.dataset, partition=args.partition, workdir=workdir, modes=selected, baseline=args.baseline
+            )
     except (ValueError, OSError, RuntimeError, ConfigError, QueryError, sqlite3.Error) as exc:
         print(f"eval: {exc}", file=sys.stderr)
         _print_notes(exc)
@@ -69,7 +82,17 @@ def _run_command(args: argparse.Namespace) -> int:
         print(f"eval: dataset manifest is missing key {exc}", file=sys.stderr)
         _print_notes(exc)
         return 1
-    print(f"scored {len(report.cases)} cases -> {report.md_path}")
+    if report.auto is None:
+        print(f"scored {len(report.cases)} cases -> {report.md_path}")
+    elif "manual" in selected:
+        print(f"scored {len(report.cases)} manual and {len(report.auto['cases'])} auto cases -> {report.md_path}")
+    else:
+        print(f"scored {len(report.auto['cases'])} auto cases -> {report.md_path}")
+    if args.gates:
+        failed = [g["name"] for g in report.gates if g["status"] == "fail"]
+        if failed:
+            print(f"eval: gates failed: {', '.join(failed)}", file=sys.stderr)
+            return 2
     return 0
 
 

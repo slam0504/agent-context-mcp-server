@@ -11,19 +11,24 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import sqlite3
 import tempfile
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
 
+from agent_context.evalkit.autoeval import score_auto_case, summarize_auto_cases
 from agent_context.evalkit.baseline import rg_baseline
 from agent_context.evalkit.cases import Case, load_cases
+from agent_context.evalkit.gates import constraint_holds, evaluate_eval_gates
+from agent_context.hooks.settings import load_hint_config
 from agent_context.query.context import ProjectContext
 from agent_context.query.engine import SearchFilters, _rep_cte, run_search
 from agent_context.query.ranker import load_ranker_config, ranker_version
@@ -33,6 +38,7 @@ from agent_context.store import schema
 
 TOP_K = 5
 SYSTEMS = ("new_search", "rg_baseline")
+EVAL_MODES = ("manual", "auto")
 LAYERS = [
     {"layer": "query parser、policy／scope 過濾、代表文件、ranker", "verified": True, "note": "在索引快照上以 run_search 直接查詢"},
     {"layer": "ingest／frontmatter／chunker", "verified": False, "note": "原始 bytes 已保存供日後重新 ingest 比對；本次比較不使用 raw"},
@@ -54,22 +60,20 @@ class RunReport:
     not_evaluated: list[str]
     json_path: Path
     md_path: Path
+    auto: dict[str, Any] | None = None
+    gates: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "partition": self.partition, "run_at": self.run_at, "manifest_sha256": self.manifest_sha256,
             "ranker_version": self.ranker_version, "scored_at": self.scored_at, "layers": self.layers,
             "metrics": self.metrics, "cases": self.cases, "not_evaluated": self.not_evaluated,
         }
-
-
-def constraint_holds(top5: list[str], constraint: dict[str, str]) -> bool:
-    """`before` must be in the top 5 and ahead of `after` (an `after` outside the top 5 is behind it)."""
-    if constraint["before"] not in top5:
-        return False
-    if constraint["after"] not in top5:
-        return True
-    return top5.index(constraint["before"]) < top5.index(constraint["after"])
+        if self.auto is not None:
+            data["auto"] = self.auto
+        if self.gates:
+            data["gates"] = self.gates
+        return data
 
 
 def _score(case: Case, top5: list[str]) -> dict[str, Any]:
@@ -119,6 +123,14 @@ def _names(case: dict[str, Any], groups: list[str]) -> str:
     return "<br>".join(labels.get(g, g) for g in groups) or "—"
 
 
+def _fmt_observed(value: Any) -> str:
+    if value is None:
+        return "—"
+    if isinstance(value, float):
+        return f"{value:.4f}"
+    return str(value)
+
+
 def _markdown(report: RunReport) -> str:
     lines = [
         f"# 離線評估報告：{report.partition}", "",
@@ -128,44 +140,139 @@ def _markdown(report: RunReport) -> str:
         f"- scored_at：{report.scored_at}", "",
         "## 涵蓋的層", "", "| 層 | 本次是否驗證 | 說明 |", "|---|---|---|",
         *(f"| {r['layer']} | {'是' if r['verified'] else '否'} | {r['note']} |" for r in report.layers), "",
-        "## 指標", "", "分母：`hit_rate@5` 為計分的正例數；`group_recall@5` 為所有正例的預期 group 數總和；"
-        "`must_not_return_violations` 為案例數。", "",
-        "| 指標 | new_search | rg_baseline |", "|---|---|---|",
     ]
-    new, rg = report.metrics["new_search"], report.metrics["rg_baseline"]
-    lines += [
-        f"| hit_rate@5 | {_ratio(new['hit_rate@5'], new['hits'], new['positives'])} | {_ratio(rg['hit_rate@5'], rg['hits'], rg['positives'])} |",
-        f"| group_recall@5 | {_ratio(new['group_recall@5'], new['expected_groups_found'], new['expected_groups_total'])} | "
-        f"{_ratio(rg['group_recall@5'], rg['expected_groups_found'], rg['expected_groups_total'])} |",
-        f"| must_not_return_violations | {new['must_not_return_violations']}/{new['cases_scored']} | {rg['must_not_return_violations']}/{rg['cases_scored']} |",
-        f"| rank_constraints 成立 | {new['rank_constraints_held']}/{new['rank_constraints_total']} | {rg['rank_constraints_held']}/{rg['rank_constraints_total']} |",
-        "", "## 逐案差異", "", "| 案例 | hit@5 new | hit@5 rg | top-5 不同 | 預期 | 不得出現 | new top-5 | rg top-5 |", "|---|---|---|---|---|---|---|---|",
-    ]
-    for c in report.cases:
-        new_s, rg_s = c["new_search"], c["rg_baseline"]
-        lines.append(
-            f"| {c['id']} | {_cell(new_s['hit'])} | {_cell(rg_s['hit'])} | {_cell(c['top5_differs'])} | "
-            f"{_names(c, c['expected'])} | {_names(c, c['must_not_return'])} | "
-            f"{_names(c, new_s['top5'])} | {_names(c, rg_s['top5'])} |"
-        )
-    truncated = [c["id"] for c in report.cases if c["new_search"]["like_truncated"]]
-    if truncated:
+    if "new_search" in report.metrics and "rg_baseline" in report.metrics:
+        new, rg = report.metrics["new_search"], report.metrics["rg_baseline"]
         lines += [
-            "", "## LIKE 逾時截斷", "",
-            "下列案例的 LIKE 階段被 manual_deadline_ms 截斷，結果取決於執行時的速度，不可重現，不應拿來比較："
-            + ", ".join(truncated),
+            "## 指標", "", "分母：`hit_rate@5` 為計分的正例數；`group_recall@5` 為所有正例的預期 group 數總和；"
+            "`must_not_return_violations` 為案例數。", "",
+            "| 指標 | new_search | rg_baseline |", "|---|---|---|",
+            f"| hit_rate@5 | {_ratio(new['hit_rate@5'], new['hits'], new['positives'])} | {_ratio(rg['hit_rate@5'], rg['hits'], rg['positives'])} |",
+            f"| group_recall@5 | {_ratio(new['group_recall@5'], new['expected_groups_found'], new['expected_groups_total'])} | "
+            f"{_ratio(rg['group_recall@5'], rg['expected_groups_found'], rg['expected_groups_total'])} |",
+            f"| must_not_return_violations | {new['must_not_return_violations']}/{new['cases_scored']} | {rg['must_not_return_violations']}/{rg['cases_scored']} |",
+            f"| rank_constraints 成立 | {new['rank_constraints_held']}/{new['rank_constraints_total']} | {rg['rank_constraints_held']}/{rg['rank_constraints_total']} |",
+            "", "## 逐案差異", "", "| 案例 | hit@5 new | hit@5 rg | top-5 不同 | 預期 | 不得出現 | new top-5 | rg top-5 |", "|---|---|---|---|---|---|---|---|",
+        ]
+        for c in report.cases:
+            new_s, rg_s = c["new_search"], c["rg_baseline"]
+            lines.append(
+                f"| {c['id']} | {_cell(new_s['hit'])} | {_cell(rg_s['hit'])} | {_cell(c['top5_differs'])} | "
+                f"{_names(c, c['expected'])} | {_names(c, c['must_not_return'])} | "
+                f"{_names(c, new_s['top5'])} | {_names(c, rg_s['top5'])} |"
+            )
+        truncated = [c["id"] for c in report.cases if c["new_search"]["like_truncated"]]
+        if truncated:
+            lines += [
+                "", "## LIKE 逾時截斷", "",
+                "下列案例的 LIKE 階段被 manual_deadline_ms 截斷，結果取決於執行時的速度，不可重現，不應拿來比較："
+                + ", ".join(truncated),
+            ]
+    if report.auto is not None:
+        am = report.auto["metrics"]
+        lines += [
+            "", "## Auto 模式評估", "",
+            f"- hint_version：{report.auto['hint_version']}", "",
+            "| 指標 | 數值 |", "|---|---|",
+            f"| cases_scored | {am['cases_scored']} (正例 {am['positives']} / 負例 {am['negatives']}) |",
+            f"| positive_prompt_hit_rate | {_ratio(am['positive_prompt_hit_rate'], am['positive_hits'], am['positives'])} |",
+            f"| negative_false_injections | {am['negative_false_injections']}/{am['negatives']} |",
+            f"| prompt_level_clean_precision | {_ratio(am['prompt_level_clean_precision'], am['clean_injected_cases'], am['injected_cases'])} |",
+            f"| must_not_inject_violations | {am['must_not_inject_violations']}/{am['cases_scored']} |",
+            f"| rank_constraints 成立 | {am['rank_constraints_held']}/{am['rank_constraints_total']} |",
+            f"| skipped_cases | {am['skipped_cases']} |",
+            "", "| 案例 | 類型 | 略過 | 命中 | 乾淨注入 | 違反 must_not_inject | 預期 | 不得注入 | 注入結果 |",
+            "|---|---|---|---|---|---|---|---|---|",
+        ]
+        for c in report.auto["cases"]:
+            kind = "正例" if c["is_positive"] else "負例"
+            skip = c["skip_reason"] or "—"
+            viol = "是" if c["must_not_inject_violations"] else "否"
+            lines.append(
+                f"| {c['id']} | {kind} | {skip} | {_cell(c['hit'])} | {_cell(c['clean_injection'])} | "
+                f"{viol} | {_names(c, c['expected'])} | {_names(c, c['must_not_inject'])} | {_names(c, c['injected_groups'])} |"
+            )
+        auto_truncated = [c["id"] for c in report.auto["cases"] if c["like_truncated"]]
+        if auto_truncated:
+            lines += [
+                "", "## Auto LIKE 逾時截斷", "",
+                "下列 auto 案例的 LIKE 階段被 manual_deadline_ms 截斷：" + ", ".join(auto_truncated),
+            ]
+    if report.gates:
+        lines += [
+            "", "## 門檻判定 (Gates)", "",
+            "| 門檻 | 條件 | 觀測值 | 狀態 | 說明 |", "|---|---|---|---|---|",
+            *(
+                f"| {g['name']} | {g['threshold']} | {_fmt_observed(g['observed'])} | {g['status']} | {g['detail']} |"
+                for g in report.gates
+            ),
         ]
     if report.not_evaluated:
-        lines += ["", "## 未評估", "", "auto 案例本次不計分：" + ", ".join(report.not_evaluated)]
+        label = "auto 案例本次不計分：" if report.auto is None and "new_search" in report.metrics else "未評估案例："
+        lines += ["", "## 未評估", "", label + ", ".join(report.not_evaluated)]
     return "\n".join(lines) + "\n"
 
 
+def _normalize_modes(modes: Sequence[str]) -> tuple[str, ...]:
+    ordered = tuple(dict.fromkeys(modes))
+    if not ordered or any(m not in EVAL_MODES for m in ordered):
+        raise ValueError(f"modes must be a non-empty subset of {EVAL_MODES}, got {modes!r}")
+    return ordered
+
+
+@dataclass(frozen=True)
+class BaselineInfo:
+    recall: float | None
+    sha256: str
+    partition: str | None
+    metric: str = "group_recall@5"
+
+
+def _load_baseline_recall(baseline: Path | None, partition: str) -> BaselineInfo | None:
+    if baseline is None:
+        return None
+    raw_bytes = Path(baseline).read_bytes()
+    sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"invalid baseline report JSON ({baseline}): {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"baseline report must be a JSON object: {baseline}")
+    base_partition = data.get("partition")
+    if base_partition is not None and not isinstance(base_partition, str):
+        raise ValueError(f"baseline report partition must be a string or null, got {base_partition!r}")
+    if partition == "holdout" and base_partition not in (None, "holdout"):
+        raise ValueError(f"baseline report partition must be 'holdout', got {base_partition!r}")
+    metrics = data.get("metrics")
+    if not isinstance(metrics, dict) or not isinstance(metrics.get("new_search"), dict):
+        raise ValueError(f"baseline report is missing metrics.new_search: {baseline}")
+    recall = metrics["new_search"].get("group_recall@5")
+    if recall is not None:
+        if isinstance(recall, bool) or not isinstance(recall, (int, float)):
+            raise ValueError(f"baseline group_recall@5 must be a finite number in [0, 1] or null, got {recall!r}")
+        recall_val = float(recall)
+        if not math.isfinite(recall_val) or recall_val < 0.0 or recall_val > 1.0:
+            raise ValueError(f"baseline group_recall@5 must be a finite number in [0, 1] or null, got {recall!r}")
+    else:
+        recall_val = None
+    return BaselineInfo(recall=recall_val, sha256=sha256, partition=base_partition, metric="group_recall@5")
+
+
 def run_eval(
-    dataset_dir: Path, *, partition: Literal["calibration", "holdout"], workdir: Path, clock: Clock = SYSTEM_CLOCK
+    dataset_dir: Path,
+    *,
+    partition: Literal["calibration", "holdout"],
+    workdir: Path,
+    clock: Clock = SYSTEM_CLOCK,
+    modes: Sequence[str] = ("manual",),
+    baseline: Path | None = None,
 ) -> RunReport:
+    selected_modes = _normalize_modes(modes)
+    baseline_info = _load_baseline_recall(baseline, partition)
     previous_umask = os.umask(0o077)
     try:
-        return _run(dataset_dir, partition, workdir, clock)
+        return _run(dataset_dir, partition, workdir, clock, selected_modes, baseline_info)
     finally:
         os.umask(previous_umask)
 
@@ -211,7 +318,14 @@ def _remove_index_copy(index_dir: Path) -> None:
         raise OSError(f"could not remove the temporary index copy at {index_dir}; remove it manually: {exc}") from exc
 
 
-def _run(dataset_dir: Path, partition: str, workdir: Path, clock: Clock) -> RunReport:
+def _run(
+    dataset_dir: Path,
+    partition: str,
+    workdir: Path,
+    clock: Clock,
+    modes: tuple[str, ...],
+    baseline_info: BaselineInfo | None,
+) -> RunReport:
     manifest_bytes = (dataset_dir / "manifest.yaml").read_bytes()
     manifest = yaml.safe_load(manifest_bytes)
     _verify_frozen_files(dataset_dir, manifest)
@@ -224,15 +338,22 @@ def _run(dataset_dir: Path, partition: str, workdir: Path, clock: Clock) -> RunR
         pending_work=None, stale=False,
     )
     ranker = load_ranker_config(dataset_dir / "config")
+    hint_cfg = load_hint_config(dataset_dir / "config") if "auto" in modes else None
     records: list[dict[str, Any]] = []
+    auto_records: list[dict[str, Any]] = []
     # mkdtemp creates the directory 0700; the copy and its -wal/-shm sidecars are 0600 under run_eval's umask.
     index_dir = Path(tempfile.mkdtemp(prefix="index-", dir=workdir))
     try:
         conn = schema.open_reader(_copy_verified_index(dataset_dir, manifest, index_dir))
         try:
             conn.execute("BEGIN")
-            for case in (c for c in cases if c.mode == "manual"):
-                records.append(_score_case(conn, case, workdir, freshness, canonical, ranker, scored_at))
+            if "manual" in modes:
+                for case in (c for c in cases if c.mode == "manual"):
+                    records.append(_score_case(conn, case, workdir, freshness, canonical, ranker, scored_at))
+            if "auto" in modes:
+                assert hint_cfg is not None
+                for case in (c for c in cases if c.mode == "auto"):
+                    auto_records.append(score_auto_case(conn, case, freshness, canonical, ranker, hint_cfg, scored_at))
         finally:
             conn.close()
     except BaseException as error:
@@ -245,11 +366,29 @@ def _run(dataset_dir: Path, partition: str, workdir: Path, clock: Clock) -> RunR
     _remove_index_copy(index_dir)
 
     run_at = clock.now()
+    manual_metrics = {system: _metrics(records, system) for system in SYSTEMS} if "manual" in modes else {}
+    auto_report = summarize_auto_cases(auto_records, hint_cfg) if "auto" in modes and hint_cfg is not None else None
+    include_gates = "auto" in modes or baseline_info is not None
+    gates = (
+        evaluate_eval_gates(
+            partition=partition,
+            manual_metrics=manual_metrics or None,
+            auto_metrics=auto_report["metrics"] if auto_report is not None else None,
+            baseline_recall=baseline_info.recall if baseline_info is not None else None,
+            baseline_sha256=baseline_info.sha256 if baseline_info is not None else None,
+            baseline_partition=baseline_info.partition if baseline_info is not None else None,
+            baseline_metric=baseline_info.metric if baseline_info is not None else "group_recall@5",
+        )
+        if include_gates
+        else []
+    )
     report = RunReport(
         partition=partition, run_at=run_at.isoformat(), manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
         ranker_version=ranker_version(ranker), scored_at=manifest["scored_at"], layers=LAYERS,
-        metrics={system: _metrics(records, system) for system in SYSTEMS}, cases=records,
-        not_evaluated=[c.id for c in cases if c.mode != "manual"], json_path=Path(), md_path=Path(),
+        metrics=manual_metrics, cases=records,
+        not_evaluated=[c.id for c in cases if c.mode not in modes],
+        json_path=Path(), md_path=Path(),
+        auto=auto_report, gates=gates,
     )
     results = dataset_dir / "results"
     results.mkdir(mode=0o700, exist_ok=True)

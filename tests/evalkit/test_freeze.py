@@ -30,9 +30,10 @@ def _case(**over) -> dict:
 
 
 def _freeze(proj: IndexedProject, tmp_path: Path, clock, cases: list[dict] | None = None, out: str = "ds"):
-    # The fixture's config dir has no ranker.yaml; the shipped one is what a real run uses.
-    if not (proj.config_dir / "ranker.yaml").exists():
-        (proj.config_dir / "ranker.yaml").write_bytes((SHIPPED_CONFIG / "ranker.yaml").read_bytes())
+    # The fixture's config dir has no ranker.yaml or auto-hint.yaml; the shipped ones are what a real run uses.
+    for filename in ("ranker.yaml", "auto-hint.yaml"):
+        if not (proj.config_dir / filename).exists():
+            (proj.config_dir / filename).write_bytes((SHIPPED_CONFIG / filename).read_bytes())
     draft = _draft(tmp_path, cases if cases is not None else [_case()])
     return freeze_dataset(proj.config, proj.config_dir, proj.local_config, draft, tmp_path / out, clock=clock)
 
@@ -50,7 +51,7 @@ def test_freeze_writes_three_separate_layers_and_cases(indexed_project, tmp_path
     out = tmp_path / "ds"
     assert sorted(p.name for p in out.iterdir()) == ["cases.yaml", "config", "index.sqlite3", "manifest.yaml", "raw"]
     assert sorted(p.name for p in (out / "config").iterdir()) == [
-        "metadata-overrides.yaml", "ranker.yaml", "source-policies.yaml", "sources.local.yaml",
+        "auto-hint.yaml", "metadata-overrides.yaml", "ranker.yaml", "source-policies.yaml", "sources.local.yaml",
     ]
     stored = yaml.safe_load((out / "manifest.yaml").read_text())
     assert stored["scored_at"] == stored["created_at"] == clock.now().isoformat()
@@ -125,6 +126,7 @@ def test_refuses_draft_whose_hash_changed(indexed_project, tmp_path, clock):
     draft = _draft(tmp_path, [_case()])
     (draft.parent / "FROZEN.sha256").write_text(hashlib.sha256(draft.read_bytes()).hexdigest() + "  draft.yaml\n")
     (indexed_project.config_dir / "ranker.yaml").write_bytes((SHIPPED_CONFIG / "ranker.yaml").read_bytes())
+    (indexed_project.config_dir / "auto-hint.yaml").write_bytes((SHIPPED_CONFIG / "auto-hint.yaml").read_bytes())
     ok = freeze_dataset(indexed_project.config, indexed_project.config_dir, indexed_project.local_config, draft, tmp_path / "ok", clock=clock)
     assert ok.case_count == 1
     draft.write_text(draft.read_text() + "\n# edited\n")
@@ -248,4 +250,30 @@ def test_cases_written_by_freeze_load_again(indexed_project, tmp_path, clock):
     assert loaded.must_not_return == [style_group]
     assert loaded.rank_constraints == [{"before": active_group, "after": old_group}]
     assert loaded.project_context["source"] == "cwd" and loaded.project_context["trusted"] is True
-    assert loaded.expected_paths == [] and loaded.must_not_return_paths == []
+    assert loaded.expected_paths == [] and loaded.must_not_return_paths == [] and loaded.must_not_inject_paths == []
+
+
+def test_must_not_inject_paths_and_ids_freeze_and_validate(indexed_project, tmp_path, clock):
+    from agent_context.evalkit.cases import load_cases
+
+    active, active_group, _ = _row(indexed_project, "approved-memory", "deploy-active.md")
+    old, old_group, _ = _row(indexed_project, "approved-memory", "deploy-old.md")
+    style, style_group, _ = _row(indexed_project, "approved-memory", "global-style.md")
+    cases = [
+        _case(id="p", mode="auto", must_not_inject_paths=[old]),
+        _case(id="m", mode="auto", must_not_inject=[style, active_group]),
+    ]
+    _freeze(indexed_project, tmp_path, clock, cases)
+    loaded = {c.id: c for c in load_cases(tmp_path / "ds" / "cases.yaml")}
+    assert loaded["p"].must_not_inject == [old_group] and loaded["p"].must_not_inject_paths == []
+    assert loaded["m"].must_not_inject == [style_group, active_group]
+
+    bad = [
+        _case(id="bp", mode="auto", must_not_inject_paths=["/nowhere/x.md"]),
+        _case(id="bi", mode="auto", must_not_inject=["no-such-group", "/nowhere/y.md"]),
+    ]
+    with pytest.raises(ValueError, match="draft paths not found") as err:
+        _freeze(indexed_project, tmp_path, clock, bad, out="ds-bad")
+    msg = str(err.value)
+    assert "bp: /nowhere/x.md" in msg and "bi: no-such-group" in msg and "bi: /nowhere/y.md" in msg
+    assert not (tmp_path / "ds-bad").exists()
