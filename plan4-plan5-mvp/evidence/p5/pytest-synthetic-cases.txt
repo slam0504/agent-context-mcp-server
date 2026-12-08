@@ -1,0 +1,8 @@
+HEAD_SHA: 185b8c5f4eeeb5f5b65b461f4236c4900f09f12b
+PYTHON: Python 3.13.15
+COMMAND: PYTHONPATH=src .venv/bin/python -m pytest tests/evalkit/test_synthetic_cases.py -q -W error --junitxml=/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p5/junit-synthetic-cases.xml
+---
+...                                                                      [100%]
+3 passed in 2.00s
+---
+EXIT_CODE: 0
