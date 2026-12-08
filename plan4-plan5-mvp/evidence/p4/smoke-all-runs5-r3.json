@@ -1,0 +1,114 @@
+{
+  "mode": "synthetic",
+  "disclaimer": "合成資料量測，不代表真實語料；與 scripts/bench_sync.py 互補（本工具量測 hook 延遲、300ms deadline 壓測、search 冷啟動與 writer 併發期間 reader 查詢延遲，bench_sync.py 量測 rebuild／reconcile／index --paths）。",
+  "complements": "scripts/bench_sync.py",
+  "python_version": "3.13.15",
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "runs_requested": 5,
+  "suites": {
+    "hook_no_deadline": {
+      "runs": 5,
+      "p50_ms": 243.677,
+      "p95_ms": 295.632,
+      "min_ms": 228.137,
+      "max_ms": 295.632,
+      "mean_ms": 255.781,
+      "samples_ms": [
+        230.574,
+        280.883,
+        243.677,
+        295.632,
+        228.137
+      ],
+      "valid_runs": 5,
+      "failed_runs": 0,
+      "injected_count": 5,
+      "unexpected_skips": []
+    },
+    "hook_deadline": {
+      "runs": 5,
+      "p50_ms": 218.352,
+      "p95_ms": 227.95,
+      "min_ms": 212.485,
+      "max_ms": 227.95,
+      "mean_ms": 219.394,
+      "samples_ms": [
+        223.347,
+        214.837,
+        218.352,
+        227.95,
+        212.485
+      ],
+      "hook_mode": "on",
+      "deadline_ms": 300,
+      "valid_runs": 5,
+      "nonzero_exits": 0,
+      "injected_count": 5,
+      "expected_skips": 0,
+      "technical_skips": 0,
+      "technical_skip_rate": 0.0,
+      "skip_reason_counts": {}
+    },
+    "search_cold": {
+      "runs": 5,
+      "p50_ms": 223.263,
+      "p95_ms": 235.051,
+      "min_ms": 211.739,
+      "max_ms": 235.051,
+      "mean_ms": 222.11,
+      "samples_ms": [
+        223.263,
+        235.051,
+        211.739,
+        215.371,
+        225.127
+      ]
+    },
+    "reader_under_writer": {
+      "runs": 5,
+      "p50_ms": 3.319,
+      "p95_ms": 4.916,
+      "min_ms": 2.473,
+      "max_ms": 4.916,
+      "mean_ms": 3.405,
+      "samples_ms": [
+        4.916,
+        2.552,
+        3.319,
+        2.473,
+        3.765
+      ],
+      "valid_runs": 5,
+      "errors": 0,
+      "error_samples": [],
+      "writer_iterations": 3,
+      "overlapping_reads": 5,
+      "non_overlapping_reads": 0,
+      "measurement_boundary": "直接呼叫與 mcp_server.py 共用之 query.engine.search 查詢核心，不含 JSON-RPC／stdio 傳輸序列化開銷。"
+    }
+  },
+  "gates": [
+    {
+      "name": "hook_no_deadline_p95",
+      "threshold": "<= 250.0 ms",
+      "observed": 295.632,
+      "status": "fail",
+      "detail": "p95=295.63 ms；合成資料量測，不代表真實語料"
+    },
+    {
+      "name": "hook_deadline_technical_skip_rate",
+      "threshold": "<= 0.01",
+      "observed": 0.0,
+      "status": "n/a",
+      "detail": "runs=5 < 100（spec 8.6 要求至少 100 次執行才判定門檻）；合成資料量測，不代表真實語料"
+    },
+    {
+      "name": "reader_under_writer_validity",
+      "threshold": "errors == 0 and overlapping_reads >= 1",
+      "observed": "overlapping_reads=5, errors=0",
+      "status": "pass",
+      "detail": "runs=5, overlapping_reads=5, errors=0, writer_iterations=3；合成資料量測，不代表真實語料"
+    }
+  ],
+  "report_only": true
+}
