@@ -1,0 +1,6 @@
+HEAD_SHA=ae4343d5c47d8853f474dad09b38936344bd5665
+PYTHON_VERSION=Python 3.13.15
+COMMAND=PYTHONPATH=src .venv/bin/python -m pytest tests/test_verify_mvp.py -q -W error --junitxml=/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p6/junit-verify-mvp.xml
+.....................                                                    [100%]
+21 passed in 3.49s
+EXIT_CODE=0

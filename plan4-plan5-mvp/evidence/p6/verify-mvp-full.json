@@ -1,0 +1,298 @@
+{
+  "overall_status": "pass",
+  "exit_code": 0,
+  "strict_latency": false,
+  "repo_root": "/Users/eason/playground/project/agent-context-mcp-server-p6",
+  "pytest_target": "tests",
+  "bench_runs": 5,
+  "sync_iterations": 3,
+  "disclaimer": "本驗收使用 eval/synthetic 合成資料與模擬 shadow log，僅驗證機制與流程端到端運作，不代表真實語料已達 spec 8.6 開啟門檻；出貨預設 auto_hint.mode 維持 \"off\"。",
+  "steps": [
+    {
+      "name": "pytest",
+      "status": "PASS",
+      "summary": "tests 通過 (2750 passed in 240.67s (0:04:00))",
+      "detail": {
+        "target": "tests",
+        "returncode": 0,
+        "summary_line": "2750 passed in 240.67s (0:04:00)"
+      }
+    },
+    {
+      "name": "synthetic_freeze",
+      "status": "PASS",
+      "summary": "froze 38 cases, 19 documents -> /Users/eason/playground/project/agent-context-mcp-server-p6/.scratch/verify-mvp/run-eohz80z2/frozen_dataset",
+      "detail": {
+        "frozen_dir": "/Users/eason/playground/project/agent-context-mcp-server-p6/.scratch/verify-mvp/run-eohz80z2/frozen_dataset"
+      }
+    },
+    {
+      "name": "eval_manual_and_auto",
+      "status": "PASS",
+      "summary": "calibration & holdout 的 manual + auto(--gates) 全數通過",
+      "detail": {
+        "runs": [
+          {
+            "partition": "calibration",
+            "modes": "manual",
+            "gates": false,
+            "returncode": 0
+          },
+          {
+            "partition": "calibration",
+            "modes": "auto",
+            "gates": true,
+            "returncode": 0
+          },
+          {
+            "partition": "holdout",
+            "modes": "manual",
+            "gates": false,
+            "returncode": 0
+          },
+          {
+            "partition": "holdout",
+            "modes": "auto",
+            "gates": true,
+            "returncode": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "shadow_analyze",
+      "status": "PASS",
+      "summary": "跨 UTC 午夜配對成功 (files=2, begins=2, decisions=2, loss_detected=False)",
+      "detail": {
+        "report": {
+          "shadow_dir": "/Users/eason/playground/project/agent-context-mcp-server-p6/.scratch/verify-mvp/run-eohz80z2/shadow_state/shadow",
+          "files_scanned": 2,
+          "records_total": 4,
+          "begin_count": 2,
+          "decision_count": 2,
+          "truncated_count": 0,
+          "decisions": {
+            "would_inject": 1,
+            "would_notify": 0,
+            "no_hint": 0,
+            "skipped": 1,
+            "outcomes": {
+              "would_inject": 1,
+              "would_notify": 0,
+              "no_hint": 0,
+              "skipped": 1
+            },
+            "skip_reasons": {
+              "no_hint": 1
+            }
+          },
+          "candidates": {
+            "total": 1,
+            "accepted": 1,
+            "rejected": 0,
+            "rejection_reasons": {},
+            "top_candidates": [
+              {
+                "document": "synthetic-approved/release-current.md",
+                "total": 1,
+                "accepted": 1,
+                "rejected": 0
+              }
+            ]
+          },
+          "latency_ms": {
+            "count": 2,
+            "min": 8.5,
+            "p50": 8.5,
+            "p95": 15.0,
+            "max": 15.0
+          },
+          "overflow_days": [],
+          "overflow_count": 0,
+          "corrupt_lines": 0,
+          "unmatched_begins": 0,
+          "loss_detected": false,
+          "undetectable_boundaries": [
+            "連 begin 都未寫成的呼叫無法偵測（例如開檔失敗、磁碟已滿、權限錯誤或寫入失敗，僅 best-effort 寫入 log_event）。",
+            "超過保留天數（14 天 retention）而被刪除的 shadow log 檔案無法偵測。",
+            "分析時不得將 shadow log 紀錄數（begin 或 decision 數）當成實際 hook 呼叫總數。"
+          ],
+          "gates": [
+            {
+              "name": "shadow_overflow_days",
+              "threshold": "== 0",
+              "observed": 0,
+              "status": "pass",
+              "detail": "無每日容量溢位（.overflow）標記"
+            },
+            {
+              "name": "shadow_corrupt_lines",
+              "threshold": "== 0",
+              "observed": 0,
+              "status": "pass",
+              "detail": "無壞行"
+            },
+            {
+              "name": "shadow_unmatched_begins",
+              "threshold": "== 0",
+              "observed": 0,
+              "status": "pass",
+              "detail": "所有 begin 皆已跨檔配對到 decision"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "bench_latency",
+      "status": "REPORT-ONLY",
+      "summary": "時序門檻僅供參考（未帶 --strict-latency）: suites=[hook_no_deadline(p50=205.13ms, p95=211.14ms), hook_deadline(p50=203.95ms, p95=209.20ms), search_cold(p50=206.64ms, p95=211.11ms), reader_under_writer(p50=2.44ms, p95=3.28ms)]; gates=[hook_no_deadline_p95=pass, hook_deadline_technical_skip_rate=n/a, reader_under_writer_validity=pass]",
+      "detail": {
+        "returncode": 0,
+        "strict": false,
+        "report": {
+          "mode": "synthetic",
+          "disclaimer": "合成資料量測，不代表真實語料；與 scripts/bench_sync.py 互補（本工具量測 hook 延遲、300ms deadline 壓測、search 冷啟動與 writer 併發期間 reader 查詢延遲，bench_sync.py 量測 rebuild／reconcile／index --paths）。",
+          "complements": "scripts/bench_sync.py",
+          "python_version": "3.13.15",
+          "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+          "runs_requested": 5,
+          "suites": {
+            "hook_no_deadline": {
+              "runs": 5,
+              "p50_ms": 205.135,
+              "p95_ms": 211.137,
+              "min_ms": 202.507,
+              "max_ms": 211.137,
+              "mean_ms": 205.838,
+              "samples_ms": [
+                211.137,
+                205.135,
+                202.507,
+                204.074,
+                206.338
+              ],
+              "valid_runs": 5,
+              "failed_runs": 0,
+              "injected_count": 5,
+              "unexpected_skips": []
+            },
+            "hook_deadline": {
+              "runs": 5,
+              "p50_ms": 203.949,
+              "p95_ms": 209.199,
+              "min_ms": 201.825,
+              "max_ms": 209.199,
+              "mean_ms": 204.76,
+              "samples_ms": [
+                206.307,
+                209.199,
+                203.949,
+                201.825,
+                202.521
+              ],
+              "hook_mode": "on",
+              "deadline_ms": 300,
+              "valid_runs": 5,
+              "nonzero_exits": 0,
+              "injected_count": 5,
+              "expected_skips": 0,
+              "technical_skips": 0,
+              "technical_skip_rate": 0.0,
+              "skip_reason_counts": {}
+            },
+            "search_cold": {
+              "runs": 5,
+              "p50_ms": 206.643,
+              "p95_ms": 211.111,
+              "min_ms": 204.602,
+              "max_ms": 211.111,
+              "mean_ms": 207.002,
+              "samples_ms": [
+                205.585,
+                211.111,
+                207.068,
+                204.602,
+                206.643
+              ]
+            },
+            "reader_under_writer": {
+              "runs": 5,
+              "p50_ms": 2.438,
+              "p95_ms": 3.284,
+              "min_ms": 2.208,
+              "max_ms": 3.284,
+              "mean_ms": 2.637,
+              "samples_ms": [
+                3.284,
+                2.438,
+                2.957,
+                2.295,
+                2.208
+              ],
+              "valid_runs": 5,
+              "errors": 0,
+              "error_samples": [],
+              "writer_iterations": 2,
+              "overlapping_reads": 5,
+              "non_overlapping_reads": 0,
+              "measurement_boundary": "直接呼叫與 mcp_server.py 共用之 query.engine.search 查詢核心，不含 JSON-RPC／stdio 傳輸序列化開銷。"
+            }
+          },
+          "gates": [
+            {
+              "name": "hook_no_deadline_p95",
+              "threshold": "<= 250.0 ms",
+              "observed": 211.137,
+              "status": "pass",
+              "detail": "p95=211.14 ms；合成資料量測，不代表真實語料"
+            },
+            {
+              "name": "hook_deadline_technical_skip_rate",
+              "threshold": "<= 0.01",
+              "observed": 0.0,
+              "status": "n/a",
+              "detail": "runs=5 < 100（spec 8.6 要求至少 100 次執行才判定門檻）；合成資料量測，不代表真實語料"
+            },
+            {
+              "name": "reader_under_writer_validity",
+              "threshold": "errors == 0 and overlapping_reads >= 1",
+              "observed": "overlapping_reads=5, errors=0",
+              "status": "pass",
+              "detail": "runs=5, overlapping_reads=5, errors=0, writer_iterations=2；合成資料量測，不代表真實語料"
+            }
+          ],
+          "report_only": true
+        }
+      }
+    },
+    {
+      "name": "bench_sync",
+      "status": "PASS",
+      "summary": "synthetic 20 files x 3 iterations 報告已產出 (bench-2026-12-08-synthetic.md)",
+      "detail": {
+        "report_file": "/Users/eason/playground/project/agent-context-mcp-server-p6/.scratch/verify-mvp/run-eohz80z2/bench_sync_out/bench-2026-12-08-synthetic.md"
+      }
+    },
+    {
+      "name": "path_leak_scan",
+      "status": "PASS",
+      "summary": "無敏感路徑外洩 (scanned_files=247, git ls-files; 既有基線歷史檔案（5 份）僅排除舊佔位符／歷史路徑，不豁免當前 $HOME 或使用者名稱)",
+      "detail": {
+        "scanned_files": 247,
+        "source": "git ls-files",
+        "hits": []
+      }
+    },
+    {
+      "name": "auto_hint_default_off",
+      "status": "PASS",
+      "summary": "auto_hint.mode=\"off\", log_prompt_text=False, effective_mode=\"off\"",
+      "detail": {
+        "mode": "off",
+        "log_prompt_text": false,
+        "effective_mode": "off"
+      }
+    }
+  ]
+}

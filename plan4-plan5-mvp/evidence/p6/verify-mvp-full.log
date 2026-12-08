@@ -1,0 +1,14 @@
+HEAD_SHA=ae4343d5c47d8853f474dad09b38936344bd5665
+PYTHON_VERSION=Python 3.13.15
+COMMAND=PYTHONPATH=src .venv/bin/python scripts/verify_mvp.py --json-out /Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p6/verify-mvp-full.json
+[1/8] pytest: PASS - tests 通過 (2750 passed in 240.67s (0:04:00))
+[2/8] synthetic_freeze: PASS - froze 38 cases, 19 documents -> /Users/eason/playground/project/agent-context-mcp-server-p6/.scratch/verify-mvp/run-eohz80z2/frozen_dataset
+[3/8] eval_manual_and_auto: PASS - calibration & holdout 的 manual + auto(--gates) 全數通過
+[4/8] shadow_analyze: PASS - 跨 UTC 午夜配對成功 (files=2, begins=2, decisions=2, loss_detected=False)
+[5/8] bench_latency: REPORT-ONLY - 時序門檻僅供參考（未帶 --strict-latency）: suites=[hook_no_deadline(p50=205.13ms, p95=211.14ms), hook_deadline(p50=203.95ms, p95=209.20ms), search_cold(p50=206.64ms, p95=211.11ms), reader_under_writer(p50=2.44ms, p95=3.28ms)]; gates=[hook_no_deadline_p95=pass, hook_deadline_technical_skip_rate=n/a, reader_under_writer_validity=pass]
+[6/8] bench_sync: PASS - synthetic 20 files x 3 iterations 報告已產出 (bench-2026-12-08-synthetic.md)
+[7/8] path_leak_scan: PASS - 無敏感路徑外洩 (scanned_files=247, git ls-files; 既有基線歷史檔案（5 份）僅排除舊佔位符／歷史路徑，不豁免當前 $HOME 或使用者名稱)
+[8/8] auto_hint_default_off: PASS - auto_hint.mode="off", log_prompt_text=False, effective_mode="off"
+DISCLAIMER: 本驗收使用 eval/synthetic 合成資料與模擬 shadow log，僅驗證機制與流程端到端運作，不代表真實語料已達 spec 8.6 開啟門檻；出貨預設 auto_hint.mode 維持 "off"。
+SUMMARY: PASS (exit_code=0)
+EXIT_CODE=0
