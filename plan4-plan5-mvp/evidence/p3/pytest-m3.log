@@ -1,0 +1,8 @@
+HEAD_SHA: f7bf44ee7a6e7021176d05c5d757d5654d9d1a37
+BRANCH: feat/plan4-plan5-mvp-p3-shadow-report
+PYTHON: Python 3.13.15
+COMMAND: PYTHONPATH=src .venv/bin/python -m pytest tests/evalkit/test_shadow.py tests/evalkit/test_shadow_report_cli.py tests/hooks/test_shadowlog.py tests/hooks/test_hook_import_weight.py -q -W error --junitxml=/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p3/pytest-m3.xml
+---
+...................................                                      [100%]
+35 passed in 1.56s
+EXIT_CODE: 0
