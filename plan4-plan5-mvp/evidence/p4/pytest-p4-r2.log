@@ -1,0 +1,6 @@
+HEAD: 8e4cbfddd70363624eef1e62ed3faa6e03abf1ae
+Python: Python 3.13.15
+Cmd: PYTHONPATH=src .venv/bin/python -m pytest tests/evalkit/test_bench.py tests/test_bench_sync.py tests/test_mcp_sdk_available.py tests/hooks/test_hook_import_weight.py tests/query/test_import_boundary.py -q -W error --junitxml=/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p4/pytest-p4-r2.xml
+.....................................................................    [100%]
+69 passed in 5.94s
+EXIT_CODE=0

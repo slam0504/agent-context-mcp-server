@@ -1,0 +1,109 @@
+{
+  "mode": "synthetic",
+  "disclaimer": "合成資料量測，不代表真實語料；與 scripts/bench_sync.py 互補（本工具量測 hook 延遲、300ms deadline 壓測、search 冷啟動與 writer 併發期間 reader 查詢延遲，bench_sync.py 量測 rebuild／reconcile／index --paths）。",
+  "complements": "scripts/bench_sync.py",
+  "python_version": "3.13.15",
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "runs_requested": 5,
+  "suites": {
+    "hook_no_deadline": {
+      "runs": 5,
+      "p50_ms": 178.733,
+      "p95_ms": 198.884,
+      "min_ms": 178.257,
+      "max_ms": 198.884,
+      "samples_ms": [
+        179.029,
+        178.257,
+        178.733,
+        178.376,
+        198.884
+      ],
+      "valid_runs": 5,
+      "failed_runs": 0,
+      "injected_count": 5,
+      "unexpected_skips": []
+    },
+    "hook_deadline": {
+      "runs": 5,
+      "p50_ms": 179.477,
+      "p95_ms": 181.724,
+      "min_ms": 178.909,
+      "max_ms": 181.724,
+      "samples_ms": [
+        181.724,
+        179.477,
+        179.18,
+        180.885,
+        178.909
+      ],
+      "hook_mode": "on",
+      "deadline_ms": 300,
+      "valid_runs": 5,
+      "nonzero_exits": 0,
+      "injected_count": 5,
+      "expected_skips": 0,
+      "technical_skips": 0,
+      "technical_skip_rate": 0.0,
+      "skip_reason_counts": {}
+    },
+    "search_cold": {
+      "runs": 5,
+      "p50_ms": 179.556,
+      "p95_ms": 193.681,
+      "min_ms": 178.244,
+      "max_ms": 193.681,
+      "samples_ms": [
+        179.244,
+        179.556,
+        178.244,
+        193.681,
+        182.411
+      ]
+    },
+    "reader_under_writer": {
+      "runs": 5,
+      "p50_ms": 2.513,
+      "p95_ms": 3.727,
+      "min_ms": 2.217,
+      "max_ms": 3.727,
+      "samples_ms": [
+        3.727,
+        2.513,
+        2.217,
+        2.478,
+        2.535
+      ],
+      "valid_runs": 5,
+      "errors": 0,
+      "error_samples": [],
+      "writer_iterations": 2,
+      "overlapping_reads": 5,
+      "measurement_boundary": "直接呼叫與 mcp_server.py 共用之 query.engine.search 查詢核心，不含 JSON-RPC／stdio 傳輸序列化開銷。"
+    }
+  },
+  "gates": [
+    {
+      "name": "hook_no_deadline_p95",
+      "threshold": "<= 250.0 ms",
+      "observed": 198.884,
+      "status": "pass",
+      "detail": "p95=198.88 ms；合成資料量測，不代表真實語料"
+    },
+    {
+      "name": "hook_deadline_technical_skip_rate",
+      "threshold": "<= 0.01",
+      "observed": 0.0,
+      "status": "n/a",
+      "detail": "runs=5 < 100（spec 8.6 要求至少 100 次執行才判定門檻）；合成資料量測，不代表真實語料"
+    },
+    {
+      "name": "reader_under_writer_validity",
+      "threshold": "errors == 0 and overlapping_reads >= 1",
+      "observed": "overlapping_reads=5, errors=0",
+      "status": "pass",
+      "detail": "runs=5, overlapping_reads=5, errors=0, writer_iterations=2；合成資料量測，不代表真實語料"
+    }
+  ],
+  "report_only": true
+}
