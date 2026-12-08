@@ -1,0 +1,95 @@
+{
+  "mode": "synthetic",
+  "disclaimer": "合成資料量測，不代表真實語料；與 scripts/bench_sync.py 互補（本工具量測 hook 延遲、300ms deadline 壓測、search 冷啟動與 writer 併發期間 reader 查詢延遲，bench_sync.py 量測 rebuild／reconcile／index --paths）。",
+  "complements": "scripts/bench_sync.py",
+  "python_version": "3.13.15",
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "runs_requested": 5,
+  "suites": {
+    "hook_no_deadline": {
+      "runs": 5,
+      "p50_ms": 182.47,
+      "p95_ms": 187.408,
+      "min_ms": 181.413,
+      "max_ms": 187.408,
+      "samples_ms": [
+        181.413,
+        187.408,
+        184.651,
+        182.47,
+        182.382
+      ],
+      "injected_count": 5,
+      "unexpected_skips": []
+    },
+    "hook_deadline": {
+      "runs": 5,
+      "p50_ms": 178.047,
+      "p95_ms": 180.208,
+      "min_ms": 177.083,
+      "max_ms": 180.208,
+      "samples_ms": [
+        178.45,
+        177.396,
+        178.047,
+        177.083,
+        180.208
+      ],
+      "hook_mode": "on",
+      "deadline_ms": 300,
+      "injected_count": 5,
+      "expected_skips": 0,
+      "technical_skips": 0,
+      "technical_skip_rate": 0.0,
+      "skip_reason_counts": {}
+    },
+    "search_cold": {
+      "runs": 5,
+      "p50_ms": 180.642,
+      "p95_ms": 181.282,
+      "min_ms": 178.8,
+      "max_ms": 181.282,
+      "samples_ms": [
+        181.273,
+        180.642,
+        178.8,
+        179.673,
+        181.282
+      ]
+    },
+    "reader_under_writer": {
+      "runs": 5,
+      "p50_ms": 2.317,
+      "p95_ms": 3.909,
+      "min_ms": 2.149,
+      "max_ms": 3.909,
+      "samples_ms": [
+        3.909,
+        2.225,
+        2.317,
+        2.614,
+        2.149
+      ],
+      "errors": 0,
+      "error_samples": [],
+      "writer_iterations": 2
+    }
+  },
+  "gates": [
+    {
+      "name": "hook_no_deadline_p95",
+      "threshold": "<= 250.0 ms",
+      "observed": 187.408,
+      "status": "pass",
+      "detail": "p95=187.41 ms；合成資料量測，不代表真實語料"
+    },
+    {
+      "name": "hook_deadline_technical_skip_rate",
+      "threshold": "<= 0.01",
+      "observed": 0.0,
+      "status": "n/a",
+      "detail": "runs=5 < 100（spec 8.6 要求至少 100 次執行才判定門檻）；合成資料量測，不代表真實語料"
+    }
+  ],
+  "report_only": true
+}
