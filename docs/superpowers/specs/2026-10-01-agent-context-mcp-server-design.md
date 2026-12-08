@@ -1,6 +1,6 @@
 # agent-context-mcp-server 設計規格
 
-- 版本：v3.9（2026-11-20）
+- 版本：v3.10（2026-11-24）
 - 狀態：待使用者審閱（v1、v2 審閱未通過，修改內容見第 11 章）
 - 適用範圍：單機、本機使用；Claude Code 與 Codex 兩個 host
 
@@ -990,11 +990,24 @@ MCP server 是 user scope 的共用 stdio process，必須由各 host adapter �
 | `cwd`（絕對路徑） | 對該路徑套用 3.4 的 `session_context(cwd)` | 只搜尋 global |
 | `project`（`project_id`） | 只含該 `project_id`；屬於明確的跨專案查詢 | 不適用（不做路徑解析） |
 | 兩者都提供 | 不查詢，回傳結構化錯誤 `conflicting_project_arguments`，訊息要求擇一 | — |
-| 兩者都未提供 | MCP server process 啟動時的 cwd，套用 3.4 的歸屬流程 | 只搜尋 global |
+| 兩者都未提供 | 預設為 `none`，只搜尋 global。只有該請求符合下方「process cwd 的允許清單」時，才在該次呼叫讀取 MCP server process 當下的 cwd，套用 3.4 的 `session_context` | 只搜尋 global |
 
 - 呼叫端提供的 `cwd` 優先於 process cwd。`cwd` 不是絕對路徑、不存在，或 `session_context` 回報 `trusted=False` 時，視為無法可信解析，只搜尋 global；不退回 process cwd。
 - `project` 與 `cwd` 同時提供時一律拒絕，不默默忽略其中一個，也不取兩者聯集擴大搜尋範圍。`project` 用於明確指定專案，`cwd` 用於推導 session 範圍。
-- 「MCP server 的 cwd 等於 session 的專案目錄」是待驗證假設，列入 8.4；兩個 host 各自驗證，未通過的 host 一律視為無法可信解析。驗證通過前，兩者都未提供時一律只搜尋 global。
+- 「MCP server 的 cwd 等於 session 的專案目錄」仍是待驗證假設，列入 8.4，依「host、版本、啟動介面、註冊方式、註冊設定沒有固定 cwd 的欄位」的組合各自驗證。server 無法偵測啟動介面與註冊方式，也不會自行判斷某個組合是否已通過驗證，所以 process cwd 預設不使用，只能由操作者以允許清單明確開啟。
+- **process cwd 的允許清單。** `agent-context mcp --trust-process-cwd-for NAME@VERSION`（可重複）列出可以使用 process cwd 的 client。
+  - 沒有加這個旗標時，`cwd`、`project` 都未提供的呼叫一律只搜尋 global，`project_context` 的來源為 `none`；已通過 8.4 驗證的組合也一樣。
+  - 項目格式為恰好一個 `@`，兩側都不是空字串，整個字串不含空白字元；格式不符時 server 拒絕啟動。
+  - 比對對象是請求的 `clientInfo.name` 與 `clientInfo.version`，兩者都必須與清單中的同一筆完全相同：區分大小寫，不去除空白，不做前綴或版本範圍比對。
+  - `clientInfo` 在每次 tool 呼叫時從該請求所屬的 `client_params` 取得，不沿用先前請求的判定結果。取得路徑有兩種：`initialize` handshake，以及每個請求各自攜帶 `clientInfo` 的 envelope（`2026-07-28`）。
+  - 相符時，在該次呼叫讀取 process 當下的 cwd（`os.getcwd()`），不是 process 啟動時記下的值；程序啟動後 cwd 如果被改變，使用的是改變後的值。讀不到 cwd（例如目錄已不存在）或 `session_context` 回報 `trusted=False` 時，來源仍標為 `process_cwd`，但視為無法可信解析，只搜尋 global。
+  - 加了旗標，但請求的 `clientInfo` 不存在，或名稱、版本不在清單內時，只搜尋 global，來源為 `none`，並在 stderr 寫一行固定文字的通知；每個 server process 最多寫一次，內容不含 client 送來的任何值。
+  - 允許清單只影響 `cwd`、`project` 都未提供的呼叫；呼叫端提供的 `cwd` 或 `project` 仍然優先，兩者同時提供仍然拒絕。
+- **允許清單的驗證界限**（結果紀錄在 Plan 4 計畫檔的「Part C 驗證結果」，設定方式在 `docs/hosts/claude-code-and-codex.md`）：
+  - 8.4 第 8 項目前有正向證據的只有一個組合：codex-cli 0.170.0、`codex exec`、以 `-c` 定義 server、未設定 `cwd` 欄位。這個結果不擴及 user scope 的註冊（未執行）、Codex 互動介面（未執行），也不擴及 Claude Code（未執行）。
+  - `--trust-process-cwd-for` 本身沒有在真實 host 上執行過；真實 host 驗證的是「process cwd 等於啟動目錄」這個前提，旗標的比對與回退行為只有程式測試。
+  - envelope 路徑的信任判定只有程式測試，沒有真實 host 的證據。
+  - 相依套件（`mcp` SDK 等）是否會在執行期間改變 process cwd 還沒有查核。
 - 無法可信解析時**不得**退回 `all`。
 - 指定 `project` 時，該 project 取代目前專案；scope 的其他規則不變（預設仍加上 global）。
 - 回應的 provenance 標明 `project_context` 的來源（`cwd`、`project`、`process_cwd` 或 `none`）與解析出的 `project_id` 集合，讓呼叫端知道結果涵蓋哪些專案。
@@ -1007,6 +1020,7 @@ search_context(query="資料同步", project="repo-local:0123456789abcdef")   # 
 search_context(query="資料同步", cwd="/Users/me/repo", project="dir:fedcba9876543210")
 # → 錯誤 conflicting_project_arguments：「cwd 與 project 只能擇一」
 search_context(query="資料同步", cwd="relative/path")         # 無法可信解析 → 只搜尋 global
+search_context(query="資料同步")                               # 預設只搜尋 global；請求符合允許清單時才使用 process cwd
 ```
 
 **`search_context`**
@@ -1276,6 +1290,10 @@ eval/
 
 ## 11. 修訂紀錄
 
+- v3.10（2026-11-24）：7.5 的文件一致性修訂，對齊已合併的 Plan 4 Task 10 實作；只同步文件，沒有改變行為或新增規則（使用者授權範圍限 7.5 的這項同步）。
+  - `cwd`、`project` 都未提供時，預設只搜尋 global；原文「MCP server process 啟動時的 cwd」改為「符合允許清單時，在該次呼叫讀取 process 當下的 cwd」。
+  - 新增 `--trust-process-cwd-for NAME@VERSION` 允許清單的說明：名稱與版本完全比對、每次請求取得 `clientInfo`（`initialize` handshake 與 envelope 兩種路徑）、不相符時只搜尋 global 並在 stderr 通知一次。
+  - 新增驗證界限：8.4 第 8 項只有 codex-cli 0.170.0、`codex exec`、`-c` 註冊、未設定 `cwd` 的組合有正向證據，不擴及 user scope；信任旗標與 envelope 路徑沒有真實 host 驗證。8.4 與第 10 章的待驗證假設不變。
 - v3.9（2026-11-20）：6.2 第 5 步與 7.6 流程第 1、2 步的一致性校正：UserPromptSubmit 在任何 `auto_hint.mode` 都先喚醒到期的 pending work，`off` 只略過查詢與注入（使用者決定）。
 - v3.8（2026-11-17）：依使用者決定修正查詢介面（使用者授權範圍限 7.1、7.5）。
   - 7.1：`project_context` 明定為一組 `project_id`（`session_context(cwd)` 的結果）；library 不接收 `cwd`／`project`，由 host adapter 處理。

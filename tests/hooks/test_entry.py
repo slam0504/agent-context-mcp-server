@@ -13,9 +13,10 @@ import pytest
 import yaml
 
 from agent_context.hooks import entry
+from agent_context.hooks.budget import WATCHDOG_TOLERANCE_MS
 from agent_context.hooks.entry import run_hook
 from agent_context.hooks.payload import MAX_PAYLOAD_BYTES
-from agent_context.hooks.sessions import claim_hint, session_dir
+from agent_context.hooks.sessions import claim_hint, session_dir, sessions_root
 from agent_context.runtime.pending import new_marker, write_marker
 from agent_context.runtime.statefiles import SYSTEM_CLOCK
 from agent_context.runtime.launch import wake_if_pending
@@ -207,21 +208,24 @@ def test_user_prompt_submit_in_part_a_prints_nothing_and_wakes_when_due(project,
     assert len(spawner.calls) == 1
 
 
-def test_user_prompt_submit_with_unclosed_stdin_exits_within_the_deadline(project, child_env):
-    process = subprocess.Popen(
-        [sys.executable, "-m", "agent_context.cli", "hook", *hook_args(project, "user-prompt-submit")],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=child_env,
-    )
-    try:
-        # stdin stays open (communicate() would close it): only the deadline can end the process.
-        stdout = process.stdout.read()
-        process.wait(timeout=30)
-        stderr = process.stderr.read()
-    finally:
-        for stream in (process.stdin, process.stdout, process.stderr):
-            stream.close()
-        if process.poll() is None:
-            process.kill()
+def test_user_prompt_submit_with_unclosed_stdin_exits_within_the_deadline(project, child_env, tmp_path):
+    # stdout and stderr go to files, so nothing here blocks on a pipe read: wait(timeout) bounds the
+    # whole test, and a child that never ends is killed and reaped before the timeout is re-raised.
+    out_path, err_path = tmp_path / "hook-stdout.bin", tmp_path / "hook-stderr.bin"
+    with open(out_path, "wb") as out, open(err_path, "wb") as err:
+        process = subprocess.Popen(
+            [sys.executable, "-m", "agent_context.cli", "hook", *hook_args(project, "user-prompt-submit")],
+            stdin=subprocess.PIPE, stdout=out, stderr=err, env=child_env,
+        )
+        try:
+            # stdin stays open (communicate() would close it): only the deadline can end the process.
+            process.wait(timeout=30)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+            process.stdin.close()
+    stdout, stderr = out_path.read_bytes(), err_path.read_bytes()
     elapsed = [float(value) for value in re.findall(r"elapsed_ms=([0-9.]+)", stderr.decode())]
 
     assert process.returncode == 0 and stdout == b""
@@ -232,6 +236,31 @@ def test_user_prompt_submit_with_unclosed_stdin_exits_within_the_deadline(projec
 
     assert min(elapsed) >= entry.PROMPT_DEADLINE_MS - 1
     assert max(elapsed) <= entry.PROMPT_DEADLINE_MS + WATCHDOG_TOLERANCE_MS
+
+
+def test_post_tool_use_with_unclosed_stdin_exits_zero_on_the_stdin_budget(project, child_env, tmp_path):
+    # No watchdog is armed outside user-prompt-submit: only read_bounded's own budget
+    # (NON_PROMPT_STDIN_MS) can end this process. The other two events share this path up to the read.
+    # stdout and stderr go to files, so nothing here blocks on a pipe read: wait(timeout) bounds the
+    # whole test, and a child that never ends is killed and reaped before the timeout is re-raised.
+    out_path, err_path = tmp_path / "hook-stdout.bin", tmp_path / "hook-stderr.bin"
+    with open(out_path, "wb") as out, open(err_path, "wb") as err:
+        process = subprocess.Popen(
+            [sys.executable, "-m", "agent_context.cli", "hook", *hook_args(project, "post-tool-use")],
+            stdin=subprocess.PIPE, stdout=out, stderr=err, env=child_env,
+        )
+        try:
+            process.wait(timeout=30)  # stdin stays open the whole time
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+            process.stdin.close()
+    stdout, stderr = out_path.read_bytes(), err_path.read_bytes()
+
+    assert process.returncode == 0 and stdout == b""
+    assert b"StdinTimeout" in stderr and b"watchdog" not in stderr, stderr
+    assert markers(project) == []
 
 
 _STUCK_SPAWNER_CHILD = """
@@ -260,6 +289,43 @@ def test_watchdog_exit_during_wake_leaves_a_recoverable_state(project, child_env
     spawner = RecordingSpawner()
     assert wake_if_pending(project.load(), spawner=spawner, clock=later) == "spawned"
     assert len(spawner.calls) == 1
+
+
+_STUCK_STAGE_CHILD = """
+import os, sys, time
+import agent_context.hooks.entry as entry
+from agent_context.store import schema
+
+def stuck(*args, **kwargs):
+    open(sys.argv[2], "w").close()  # tells the parent that this stage was really reached
+    time.sleep(60)
+
+if sys.argv[1] == "config":
+    entry.load_config = stuck
+else:
+    schema.open_reader = stuck
+entry.run_hook(sys.argv[3:], stdin_fd=0, stdout_fd=1, stderr=sys.stderr, env=os.environ, spawner=lambda token: None)
+"""
+
+
+@pytest.mark.parametrize("stage", ["config", "db_open"])
+def test_watchdog_ends_a_prompt_hook_stuck_in_config_load_or_db_open(stage, project, child_env, tmp_path):
+    fatal_index(project)  # a regular file at db_path, so the wake stage goes on to open it
+    reached = tmp_path / "reached"
+
+    done = subprocess.run(
+        [sys.executable, "-c", _STUCK_STAGE_CHILD, stage, str(reached), *hook_args(project, "user-prompt-submit")],
+        input=payload("user_prompt_submit_plain.json"), capture_output=True, env=child_env, timeout=30, check=False,
+    )
+
+    assert done.returncode == 0 and done.stdout == b"", done.stderr
+    assert reached.exists(), "the hook never reached the stuck stage, so this proved nothing"
+    # Before the configuration is loaded the watchdog reports on stderr, afterwards in worker.log.
+    report = done.stderr.decode() + _worker_log(project)
+    elapsed = [float(value) for value in re.findall(r"deadline: watchdog exit elapsed_ms=([0-9.]+)", report)]
+    assert len(elapsed) == 1, report
+    assert entry.PROMPT_DEADLINE_MS - 1 <= elapsed[0] <= entry.PROMPT_DEADLINE_MS + WATCHDOG_TOLERANCE_MS
+    assert not sessions_root(project.layout).exists()  # nothing is claimed this early, so nothing is left
 
 
 # --- failures all end in exit 0 and an empty stdout --------------------------------------
