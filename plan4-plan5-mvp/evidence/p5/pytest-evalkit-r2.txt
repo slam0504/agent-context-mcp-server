@@ -1,0 +1,9 @@
+HEAD_SHA: 2537062ef6f0e2b281be032bc9a2bc25fe032f06
+PYTHON: Python 3.13.15
+COMMAND: PYTHONPATH=src .venv/bin/python -m pytest tests/evalkit -q -W error --junitxml=/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p5/junit-evalkit-r2.xml
+---
+........................................................................ [ 70%]
+..............................                                           [100%]
+102 passed in 26.51s
+---
+EXIT_CODE: 0

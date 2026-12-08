@@ -1,0 +1,6 @@
+HEAD_SHA: 2537062ef6f0e2b281be032bc9a2bc25fe032f06
+PYTHON: Python 3.13.15
+COMMAND: ! git grep -nE "/Users/|\b$(whoami)\b" -- eval/synthetic src/agent_context/evalkit/synthetic.py tests/evalkit/test_synthetic_cases.py
+---
+---
+EXIT_CODE: 0
