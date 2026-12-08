@@ -1,0 +1,106 @@
+HEAD_SHA=eac117f8e9afc7f1c98bcfe4f445b7635f136015
+PYTHON=Python 3.14.10
+RG=ripgrep 16.0.0 (rev 669cb4c755)
+CMD=PYTHONPATH=src ~/.cache/agent-context-py314-venv/bin/python -m pytest tests -q -W error --junitxml=/Users/eason/playground/project/agent-context-mcp-server-records/plan4-plan5-mvp/evidence/p7/junit-full-py314.xml
+........................................................................ [  2%]
+........................................................................ [  5%]
+........................................................................ [  7%]
+........................................................................ [ 10%]
+........................................................................ [ 12%]
+........................................................................ [ 15%]
+........................................................................ [ 18%]
+........................................................................ [ 20%]
+........................................................................ [ 23%]
+........................................................................ [ 25%]
+........................................................................ [ 28%]
+........................................................................ [ 31%]
+...F.................................................................... [ 33%]
+........................................................................ [ 36%]
+........................................................................ [ 38%]
+........................................................................ [ 41%]
+........................................................................ [ 44%]
+........................................................................ [ 46%]
+........................................................................ [ 49%]
+........................................................................ [ 51%]
+........................................................................ [ 54%]
+........................................................................ [ 57%]
+........................................................................ [ 59%]
+........................................................................ [ 62%]
+........................................................................ [ 64%]
+........................................................................ [ 67%]
+........................................................................ [ 70%]
+........................................................................ [ 72%]
+........................................................................ [ 75%]
+........................................................................ [ 77%]
+........................................................................ [ 80%]
+........................................................................ [ 83%]
+........................................................................ [ 85%]
+........................................................................ [ 88%]
+........................................................................ [ 90%]
+........................................................................ [ 93%]
+....
+[evidence stdio mode=legacy] a={'client_info': {'name': 'probe-host-a', 'version': '1.2.3'}, 'protocol_version': '2025-11-25', 'pid': 85200} b={'client_info': {'name': 'probe-host-b', 'version': '9.8.7'}, 'protocol_version': '2025-11-25', 'pid': 85201}
+.
+[evidence stdio mode=auto] a={'client_info': {'name': 'probe-host-a', 'version': '1.2.3'}, 'protocol_version': '2026-07-28', 'pid': 85219} b={'client_info': {'name': 'probe-host-b', 'version': '9.8.7'}, 'protocol_version': '2026-07-28', 'pid': 85221}
+.
+[evidence in-process mode=legacy] a={'client_info': {'name': 'probe-host-a', 'version': '1.2.3'}, 'protocol_version': '2025-11-25', 'pid': 77782} b={'client_info': {'name': 'probe-host-b', 'version': '9.8.7'}, 'protocol_version': '2025-11-25', 'pid': 77782}
+.
+[evidence in-process mode=auto] a={'client_info': {'name': 'probe-host-a', 'version': '1.2.3'}, 'protocol_version': '2026-07-28', 'pid': 77782} b={'client_info': {'name': 'probe-host-b', 'version': '9.8.7'}, 'protocol_version': '2026-07-28', 'pid': 77782}
+................................................................. [ 96%]
+........................................................................ [ 98%]
+..................................                                       [100%]
+=================================== FAILURES ===================================
+___________________ test_concurrent_writer_snapshot_via_cli ____________________
+
+indexed_project = IndexedProject(config=AppConfig(policies={'approved_memory': SourceKindPolicy(source_kind='approved_memory', authority...ers/g7/mwrh_j4n30b_xvx_dn62ydw80000gn/T/pytest-of-eason/pytest-78/test_concurrent_writer_snapsho0/sources.local.yaml'))
+cli_args = ['--config-dir', '/private/var/folders/g7/mwrh_j4n30b_xvx_dn62ydw80000gn/T/pytest-of-eason/pytest-78/test_concurrent_w...ders/g7/mwrh_j4n30b_xvx_dn62ydw80000gn/T/pytest-of-eason/pytest-78/test_concurrent_writer_snapsho0/sources.local.yaml']
+capsys = <_pytest.capture.CaptureFixture object at 0x10aacff50>
+
+    def test_concurrent_writer_snapshot_via_cli(indexed_project, cli_args, capsys):
+        """Spec 8.2 first concurrency item: every CLI search sees one consistent snapshot, so the
+        generation it reports matches exactly the documents it returns. The writer pauses after
+        MIDWAY commits until a search has run, so a mid-flight state is observed by construction."""
+        total, midway = 8, 4
+        names = [f"burst-{i}.md" for i in range(total)]
+        generation_of: dict[str, int] = {}
+        reached_midway, proceed = threading.Event(), threading.Event()
+        finished = threading.Event()
+        failures: list[BaseException] = []
+    
+        def current_generation() -> int:
+            from agent_context.store import schema  # noqa: PLC0415
+    
+            conn = schema.open_reader(indexed_project.db_path)
+            try:
+                return int(schema.read_meta(conn)["index_generation"])
+            finally:
+                conn.close()
+    
+        def writer() -> None:
+            try:
+                for i, name in enumerate(names):
+                    indexed_project.add_global_doc(name, "burstmarker unique concurrent text.\n")
+                    generation_of[f"approved-memory/{name}"] = current_generation()  # sole writer: exact
+                    if i + 1 == midway:
+                        reached_midway.set()
+                        assert proceed.wait(60), "no search ran at the midway point"
+            except BaseException as exc:  # noqa: BLE001 - surfaced in the main thread
+                failures.append(exc)
+                reached_midway.set()
+            finally:
+                finished.set()
+    
+        thread = threading.Thread(target=writer)
+        thread.start()
+        outputs: list[dict] = []
+        while not finished.is_set() or len(outputs) < 3:
+            at_midway = reached_midway.is_set() and not proceed.is_set()
+            code, out, _ = _run(capsys, ["search", "burstmarker", "--limit", "20", "--json", *cli_args])
+>           assert code == 0
+E           assert 1 == 0
+
+tests/query/test_cli_query.py:240: AssertionError
+=========================== short test summary info ============================
+FAILED tests/query/test_cli_query.py::test_concurrent_writer_snapshot_via_cli
+1 failed, 2769 passed in 239.71s (0:03:59)
+EXIT_CODE=1
