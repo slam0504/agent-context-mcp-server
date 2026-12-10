@@ -50,21 +50,15 @@ _BUILDER_GET_MAX_CHARS = 256
 # Strictly requires `[ac:ID/PATH]` (non-empty ID, `/`, non-empty PATH, no whitespace or brackets).
 _CITATION_RE = re.compile(rf"\[{re.escape(AUDITOR_CITATION_PREFIX)}:([^\s\[\]/]+/[^\s\[\]]+?)\]")
 
-# Single-pass fail-closed masking regex:
-# - Group `url`: preserve http:// and https:// URLs untouched.
-# - Group `qpath`: quoted absolute Unix paths or file: URIs (may contain arbitrary spaces/Unicode).
-# - Group `furi` / `apath`: unquoted file: URI or absolute Unix path (including multi-slash like
-#   //Users/...), masked fail-closed up to the next hard delimiter (`;`, `,`, quotes, brackets,
-#   newline, or `: ` / trailing `:`). This guarantees zero leakage even for unquoted extensionless
-#   filenames with spaces inside free prose.
-_UNQUOTED_FAIL_CLOSED = r"(?:[^'\"\r\n;,()\[\]{}<>`:]|:(?!\s|$))+"
-_MASK_RE = re.compile(
-    rf"(?P<url>https?://[^\s'\"()\[\]{{}}<>,;`]+)"
-    rf"|(?P<qpath>(?P<q>['\"])(?:file:/+|/+)(?:[^'\"\r\n]+)(?P=q))"
-    rf"|(?P<furi>file:/+{_UNQUOTED_FAIL_CLOSED})"
-    rf"|(?P<apath>(?<![A-Za-z0-9_.\-/])/+{_UNQUOTED_FAIL_CLOSED})"
-)
-_STANDALONE_PATH_RE = re.compile(r"^(?:file:/+|/+)[^'\"\r\n;,()\[\]{}<>`]+$")
+# Fail-closed masking:
+# 1. Preserve http:// and https:// URLs via temporary placeholders.
+# 2. Replace caller-known paths (`known_paths`) longest-first with `<path>`.
+# 3. Any remaining `file:/...` URI or unquoted/quoted absolute path (`/+...`, not preceded by
+#    path/identifier characters) is masked fail-closed all the way to end-of-line (`.*$`) as
+#    `<path>`. Because POSIX filenames may legally contain spaces, commas, quotes, brackets, or
+#    any non-NUL byte, fail-closed end-of-line truncation guarantees zero path leakage.
+_HTTP_URL_RE = re.compile(r"https?://[^\s'\"()\[\]{}<>,;`]+")
+_FAIL_CLOSED_PATH_RE = re.compile(r"(?:file:/+|(?<![A-Za-z0-9_.\-/])/+).*$")
 _QUERY_ERROR_MAP: dict[str, str] = {
     INDEX_UNAVAILABLE: "INDEX_UNAVAILABLE",
     DEADLINE_EXCEEDED: "DEADLINE_EXCEEDED",
@@ -78,34 +72,31 @@ class _UtcClock:
         return datetime.now(timezone.utc)
 
 
-def _replace_match(match: re.Match[str]) -> str:
-    if match.group("url") is not None:
-        return match.group("url")
-    if match.group("qpath") is not None:
-        quote = match.group("q")
-        return f"{quote}<path>{quote}"
-    return "<path>"
-
-
 def mask_paths(text: str, *, known_paths: Sequence[str | Path] = ()) -> str:
-    """Replace absolute Unix paths and file: URIs in ``text`` with ``<path>``."""
+    """Fail-closed masking: replace known paths and any absolute Unix path / file: URI to EOL."""
     if not text:
         return text
     cleaned = " ".join(text.splitlines()).strip()
-    # 1. Exact scrubbing of caller-known paths (handles arbitrary spaces, stop-words, Unicode).
-    raw_known: list[str] = []
-    for item in known_paths:
-        s = str(item)
-        if s:
-            raw_known.append(s)
+    # 1. Exact scrubbing of caller-known paths (longest first).
+    raw_known = [str(item) for item in known_paths if str(item)]
     for kp in sorted(set(raw_known), key=len, reverse=True):
         if kp in cleaned:
             cleaned = cleaned.replace(kp, "<path>")
-    # 2. Whole-string absolute path or file: URI (e.g. "/Users/example/My Private File.md").
-    if _STANDALONE_PATH_RE.match(cleaned) and ": " not in cleaned:
-        return "<path>"
-    # 3. Structural regex masking for embedded paths/URIs.
-    return _MASK_RE.sub(_replace_match, cleaned)
+    # 2. Protect http(s):// URLs so their slashes are not treated as Unix absolute paths.
+    urls: list[str] = []
+
+    def _stash_url(match: re.Match[str]) -> str:
+        idx = len(urls)
+        urls.append(match.group(0))
+        return f"__AC_URL_{idx}__"
+
+    cleaned = _HTTP_URL_RE.sub(_stash_url, cleaned)
+    # 3. Fail-closed mask from any remaining file:/... or absolute /... to end of string.
+    cleaned = _FAIL_CLOSED_PATH_RE.sub("<path>", cleaned)
+    # 4. Restore protected http(s):// URLs.
+    for idx, url in enumerate(urls):
+        cleaned = cleaned.replace(f"__AC_URL_{idx}__", url)
+    return cleaned
 
 
 def _sanitize(value: Any) -> Any:

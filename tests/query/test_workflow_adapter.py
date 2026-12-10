@@ -34,40 +34,30 @@ def _assert_no_canonical_path_key(obj: object) -> None:
 
 
 def test_mask_paths_masks_absolute_unicode_spaces_file_uri_and_preserves_relative() -> None:
-    sample = (
-        "Failed reading /Users/example/secret/file.yaml, '/Users/example/My Docs/a b.yaml', "
-        "/不存在/私密報告.md, file:///Users/example/secret.yaml, file:/Users/example/../private.md, "
-        "path:/Users/example/private.md and /private/tmp/run-1/db.sqlite3; "
-        "kept approved-memory/global-style.md and notes/sub/doc.md"
-    )
-    masked = adapter.mask_paths(sample)
-    assert "/Users/example" not in masked
-    assert "/private/tmp" not in masked
-    assert "/不存在" not in masked
-    assert "私密報告.md" not in masked
-    assert "private.md" not in masked
-    assert "My Docs" not in masked
-    assert "file:" not in masked
-    assert "<path>" in masked
-    assert "approved-memory/global-style.md" in masked
-    assert "notes/sub/doc.md" in masked
+    # Relative paths and http(s) URLs with no absolute path are preserved verbatim.
+    rel_only = "kept approved-memory/global-style.md and notes/sub/doc.md at https://example.com/a/b"
+    assert adapter.mask_paths(rel_only) == rel_only
 
-    # Unquoted absolute path with multiple spaces, stop-words ("and"), spaces in filename,
-    # double-slash path, file URI with spaces, and https URL preservation.
-    assert adapter.mask_paths("/Users/example/My Docs/private.md") == "<path>"
-    assert adapter.mask_paths("/Users/example/My Private Docs/private.md") == "<path>"
-    assert adapter.mask_paths("/Users/example/Research and Development/private.md") == "<path>"
-    assert adapter.mask_paths("/Users/example/My Private File.md") == "<path>"
-    assert adapter.mask_paths("Read /Users/example/My Private File.md before proceeding") == "Read <path>"
-    assert adapter.mask_paths("Read /Users/example/My Private File before proceeding") == "Read <path>"
-    assert (
-        adapter.mask_paths("Read file:///Users/example/My Private File before proceeding")
-        == "Read <path>"
-    )
-    assert adapter.mask_paths("file:///Users/example/My Docs/private.md") == "<path>"
-    assert adapter.mask_paths("//Users/example/private.md") == "<path>"
-    assert adapter.mask_paths("path:/Users/example/private.md") == "path:<path>"
-    assert adapter.mask_paths("https://example.com/a/b") == "https://example.com/a/b"
+    # Fail-closed masking for ASCII, Unicode, spaces, stop-words, commas, apostrophes,
+    # double-slash, colon-prefixed, and file: URIs.
+    for raw, expected in (
+        ("/Users/example/secret/file.yaml", "<path>"),
+        ("/不存在/私密報告.md", "<path>"),
+        ("/Users/example/My Docs/private.md", "<path>"),
+        ("/Users/example/My Private Docs/private.md", "<path>"),
+        ("/Users/example/Research and Development/private.md", "<path>"),
+        ("/Users/example/My Private File.md", "<path>"),
+        ("Read /Users/example/My Private File.md before proceeding", "Read <path>"),
+        ("Read /Users/example/My Private File before proceeding", "Read <path>"),
+        ("Read /Users/example/Private, Secret.md before proceeding", "Read <path>"),
+        ("Read /Users/example/O'Brien/private.md before proceeding", "Read <path>"),
+        ("Read file:///Users/example/My Private File before proceeding", "Read <path>"),
+        ("file:///Users/example/My Docs/private.md", "<path>"),
+        ("//Users/example/private.md", "<path>"),
+        ("path:/Users/example/private.md", "path:<path>"),
+        ("https://example.com/a/b", "https://example.com/a/b"),
+    ):
+        assert adapter.mask_paths(raw) == expected
 
     # Explorer with config_dir containing stop-word "and" must not leak directory name.
     code_rd, body_rd, err_rd = adapter.run_explorer(
