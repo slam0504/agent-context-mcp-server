@@ -58,6 +58,14 @@ def test_mask_paths_masks_absolute_unicode_spaces_file_uri_and_preserves_relativ
     assert adapter.mask_paths("/Users/example/My Private Docs/private.md") == "<path>"
     assert adapter.mask_paths("/Users/example/Research and Development/private.md") == "<path>"
     assert adapter.mask_paths("/Users/example/My Private File.md") == "<path>"
+    assert (
+        adapter.mask_paths("Read /Users/example/My Private File.md before proceeding")
+        == "Read <path> before proceeding"
+    )
+    assert (
+        adapter.mask_paths("Read file:///Users/example/My Private File.md before proceeding")
+        == "Read <path> before proceeding"
+    )
     assert adapter.mask_paths("file:///Users/example/My Docs/private.md") == "<path>"
     assert adapter.mask_paths("//Users/example/private.md") == "<path>"
     assert adapter.mask_paths("path:/Users/example/private.md") == "path:<path>"

@@ -59,7 +59,9 @@ _CITATION_RE = re.compile(rf"\[{re.escape(AUDITOR_CITATION_PREFIX)}:([^\s\[\]/]+
 #   spaces inside directory segments before `/`, or up to delimiter `;`, `,`, quotes, brackets).
 _SEG = r"[^\s'\"()\[\]{}<>,;:`/]+"
 _DIR_WITH_SPACES = rf"{_SEG}(?: {_SEG})*(?=/)"
-_PATH_TAIL = rf"(?:{_DIR_WITH_SPACES}|{_SEG})(?:/(?:{_DIR_WITH_SPACES}|{_SEG}))*/?"
+_FILE_WITH_SPACES = rf"{_SEG}(?: {_SEG})*\.[A-Za-z0-9]{{1,12}}(?=$|[\s'\"()\[\]{{}}<>,;:`])"
+_LAST_SEG = rf"(?:{_FILE_WITH_SPACES}|{_SEG})"
+_PATH_TAIL = rf"(?:{_DIR_WITH_SPACES}/)*{_LAST_SEG}/?"
 
 _MASK_RE = re.compile(
     rf"(?P<url>https?://[^\s'\"()\[\]{{}}<>,;`]+)"
