@@ -102,7 +102,7 @@ Stage C 回到 `agent-context-mcp-server` 推進 spec 第 8、9 章後續項目�
 
 1. **真實語料離線評估與門檻校準**：依 spec 8.5／8.6 建立本機凍結資料集（`eval/local/`，權限 `0700`/`0600`，嚴格 gitignore）與至少 60 筆人工確認 shadow 負例，完成 `config/auto-hint.yaml` 校準前，出貨預設維持 `auto_hint.mode: "off"` 與 `log_prompt_text: false`。
 2. **Codex Hook Adapter**：僅在 FTS 自動提示通過真實語料正負例與延遲門檻（p95 `<= 250 ms`、100 次壓測技術性略過 `<= 1%`）並經使用者核定後實作。
-3. **向量檢索 Optional Adapter**：依 spec 8.6 採用條件（holdout recall@5 提升 `>= 10` 個百分點且無退步）評估導入，僅改善 `manual` 搜尋。
+3. **向量檢索 Optional Adapter**：依 spec 8.6 採用條件（holdout recall@5 提升 `>= 10` 個百分點、以目前 20 個正例規模至少多命中 3 個正例且原本命中案例無退步）評估導入，僅改善 `manual` 搜尋。
 4. **常駐 Daemon 重新評估**：僅當真實語料 hook benchmark 未達標且 profiling 證實冷啟動為主因時啟動。
 5. **G4 r7 凍結禁令持續有效**：未獲使用者另行授權前，嚴禁讀取、移動、刪除或清理 G4 r7 凍結目錄與紀錄。
 
