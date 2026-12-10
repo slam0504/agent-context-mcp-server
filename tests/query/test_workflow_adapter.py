@@ -69,6 +69,9 @@ def test_mask_paths_masks_absolute_unicode_spaces_file_uri_and_preserves_relativ
         ("//Users/example/private.md", "<path>"),
         ("path:/Users/example/private.md", "path:<path>"),
         ("https://example.com/a/b", "https://example.com/a/b"),
+        ("https://example.com/a;/b", "https://example.com/a;/b"),
+        ("http://example.com/a,/b", "http://example.com/a,/b"),
+        ("https://example.com/a; /Users/example/secret.md", "https://example.com/a; <path>"),
     ):
         assert adapter.mask_paths(raw) == expected
 
