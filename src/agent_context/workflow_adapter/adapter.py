@@ -50,25 +50,19 @@ _BUILDER_GET_MAX_CHARS = 256
 # Strictly requires `[ac:ID/PATH]` (non-empty ID, `/`, non-empty PATH, no whitespace or brackets).
 _CITATION_RE = re.compile(rf"\[{re.escape(AUDITOR_CITATION_PREFIX)}:([^\s\[\]/]+/[^\s\[\]]+?)\]")
 
-# Single-pass masking regex:
+# Single-pass fail-closed masking regex:
 # - Group `url`: preserve http:// and https:// URLs untouched.
 # - Group `qpath`: quoted absolute Unix paths or file: URIs (may contain arbitrary spaces/Unicode).
-# - Group `colon_path`: unquoted absolute path or file: URI terminated by `:` (e.g. ConfigError
-#   `<abs path>: failed to read ...`), allowing arbitrary spaces/words inside the path.
-# - Group `furi` / `apath`: unquoted file: URI or absolute Unix path in free text (may contain
-#   spaces inside directory segments before `/`, or up to delimiter `;`, `,`, quotes, brackets).
-_SEG = r"[^\s'\"()\[\]{}<>,;:`/]+"
-_DIR_WITH_SPACES = rf"{_SEG}(?: {_SEG})*(?=/)"
-_FILE_WITH_SPACES = rf"{_SEG}(?: {_SEG})*\.[A-Za-z0-9]{{1,12}}(?=$|[\s'\"()\[\]{{}}<>,;:`])"
-_LAST_SEG = rf"(?:{_FILE_WITH_SPACES}|{_SEG})"
-_PATH_TAIL = rf"(?:{_DIR_WITH_SPACES}/)*{_LAST_SEG}/?"
-
+# - Group `furi` / `apath`: unquoted file: URI or absolute Unix path (including multi-slash like
+#   //Users/...), masked fail-closed up to the next hard delimiter (`;`, `,`, quotes, brackets,
+#   newline, or `: ` / trailing `:`). This guarantees zero leakage even for unquoted extensionless
+#   filenames with spaces inside free prose.
+_UNQUOTED_FAIL_CLOSED = r"(?:[^'\"\r\n;,()\[\]{}<>`:]|:(?!\s|$))+"
 _MASK_RE = re.compile(
     rf"(?P<url>https?://[^\s'\"()\[\]{{}}<>,;`]+)"
     rf"|(?P<qpath>(?P<q>['\"])(?:file:/+|/+)(?:[^'\"\r\n]+)(?P=q))"
-    rf"|(?P<colon_path>(?<![A-Za-z0-9_.\-/])(?:file:/+|/+)[^:'\"\r\n;,()\[\]{{}}<>`]+(?=:))"
-    rf"|(?P<furi>file:/+{_PATH_TAIL})"
-    rf"|(?P<apath>(?<![A-Za-z0-9_.\-/])/+{_PATH_TAIL})"
+    rf"|(?P<furi>file:/+{_UNQUOTED_FAIL_CLOSED})"
+    rf"|(?P<apath>(?<![A-Za-z0-9_.\-/])/+{_UNQUOTED_FAIL_CLOSED})"
 )
 _STANDALONE_PATH_RE = re.compile(r"^(?:file:/+|/+)[^'\"\r\n;,()\[\]{}<>`]+$")
 _QUERY_ERROR_MAP: dict[str, str] = {
