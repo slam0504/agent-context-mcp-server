@@ -34,9 +34,13 @@ def _assert_no_canonical_path_key(obj: object) -> None:
 
 
 def test_mask_paths_masks_absolute_unicode_spaces_file_uri_and_preserves_relative() -> None:
-    # Relative paths and http(s) URLs with no absolute path are preserved verbatim.
-    rel_only = "kept approved-memory/global-style.md and notes/sub/doc.md at https://example.com/a/b"
+    # Relative paths (ASCII and Unicode/CJK) and http(s) URLs with no absolute path are preserved.
+    rel_only = "kept approved-memory/global-style.md, 筆記/章節.md and notes/中文/章節.md at https://example.com/a/b"
     assert adapter.mask_paths(rel_only) == rel_only
+    assert adapter.mask_paths("筆記/章節.md") == "筆記/章節.md"
+    assert adapter.mask_paths("notes/中文/章節.md") == "notes/中文/章節.md"
+    _, ok_body, _ = adapter._ok_response("explorer", {"hits": [{"relative_path": "筆記/章節.md"}]})
+    assert ok_body["payload"]["hits"][0]["relative_path"] == "筆記/章節.md"
 
     # Fail-closed masking for ASCII, Unicode, spaces, stop-words, commas, apostrophes,
     # double-slash, colon-prefixed, and file: URIs.
