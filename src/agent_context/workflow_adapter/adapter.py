@@ -50,14 +50,17 @@ _BUILDER_GET_MAX_CHARS = 256
 # Strictly requires `[ac:ID/PATH]` (non-empty ID, `/`, non-empty PATH, no whitespace or brackets).
 _CITATION_RE = re.compile(rf"\[{re.escape(AUDITOR_CITATION_PREFIX)}:([^\s\[\]/]+/[^\s\[\]]+?)\]")
 
-# 1. file:// URIs (quoted or unquoted, including Unicode).
-_FILE_URI_RE = re.compile(r"file://[^\s'\"()\[\]{}<>,;`]+")
+# 1. file: URIs (file:///..., file://..., file:/..., including Unicode).
+_FILE_URI_RE = re.compile(r"file:/+[^\s'\"()\[\]{}<>,;`]+")
 # 2. Quoted absolute Unix paths (may include spaces and Unicode).
 _QUOTED_ABS_PATH_RE = re.compile(r"""(['"])(/[^'"\r\n]+)\1""")
-# 3. Unquoted absolute Unix paths (supports Unicode; avoids relative paths like notes/a.md
-#    and URL schemes like https://... via negative lookbehind).
+# 3. Unquoted absolute Unix paths (supports Unicode, colon prefixes like `path:/...`,
+#    and spaces inside directory names before a subsequent `/...`, while preserving
+#    relative paths like `notes/a.md` and `https://...` URLs).
+_SEG = r"[^\s'\"()\[\]{}<>,;:`/]+"
+_SPACE_CONT = rf"(?: (?!and |or |to |in |for |from |with |kept |is |was |at |on |of |by |not ){_SEG}(?=/))"
 _ABS_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_.\-/:])/(?:[^\s'\"()\[\]{}<>,;:`/]+(?:/[^\s'\"()\[\]{}<>,;:`/]*)*)"
+    rf"(?<![A-Za-z0-9_.\-/])/(?!/){_SEG}(?:{_SPACE_CONT}|/{_SEG})*/?"
 )
 _QUERY_ERROR_MAP: dict[str, str] = {
     INDEX_UNAVAILABLE: "INDEX_UNAVAILABLE",
