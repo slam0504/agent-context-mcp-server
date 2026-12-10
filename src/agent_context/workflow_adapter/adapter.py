@@ -50,17 +50,23 @@ _BUILDER_GET_MAX_CHARS = 256
 # Strictly requires `[ac:ID/PATH]` (non-empty ID, `/`, non-empty PATH, no whitespace or brackets).
 _CITATION_RE = re.compile(rf"\[{re.escape(AUDITOR_CITATION_PREFIX)}:([^\s\[\]/]+/[^\s\[\]]+?)\]")
 
-# 1. file: URIs (file:///..., file://..., file:/..., including Unicode).
-_FILE_URI_RE = re.compile(r"file:/+[^\s'\"()\[\]{}<>,;`]+")
-# 2. Quoted absolute Unix paths (may include spaces and Unicode).
-_QUOTED_ABS_PATH_RE = re.compile(r"""(['"])(/[^'"\r\n]+)\1""")
-# 3. Unquoted absolute Unix paths (supports Unicode, colon prefixes like `path:/...`,
-#    and spaces inside directory names before a subsequent `/...`, while preserving
-#    relative paths like `notes/a.md` and `https://...` URLs).
 _SEG = r"[^\s'\"()\[\]{}<>,;:`/]+"
-_SPACE_CONT = rf"(?: (?!and |or |to |in |for |from |with |kept |is |was |at |on |of |by |not ){_SEG}(?=/))"
-_ABS_PATH_RE = re.compile(
-    rf"(?<![A-Za-z0-9_.\-/])/(?!/){_SEG}(?:{_SPACE_CONT}|/{_SEG})*/?"
+_STOP_WORDS = r"(?:and|or|to|in|for|from|with|kept|is|was|at|on|of|by|not)\b"
+# Inside an unquoted path, allow multiple space-separated words within a directory segment
+# when followed by another `/...` segment (without crossing prose stop-words or delimiters).
+_DIR_WITH_SPACES = rf"{_SEG}(?: (?!{_STOP_WORDS}){_SEG})*(?=/)"
+_PATH_TAIL = rf"(?:{_DIR_WITH_SPACES}|{_SEG})(?:/(?:{_DIR_WITH_SPACES}|{_SEG}))*/?"
+
+# Single-pass masking regex:
+# - Group `url`: preserve http:// and https:// URLs untouched.
+# - Group `qpath`: quoted absolute Unix paths or file: URIs (may contain arbitrary spaces/Unicode).
+# - Group `furi`: unquoted file: URIs (file:/..., file:///..., including spaces before `/`).
+# - Group `apath`: unquoted absolute Unix paths (single or multi-slash like //Users/...).
+_MASK_RE = re.compile(
+    rf"(?P<url>https?://[^\s'\"()\[\]{{}}<>,;`]+)"
+    rf"|(?P<qpath>(?P<q>['\"])(?:file:/+|/+)(?:[^'\"\r\n]+)(?P=q))"
+    rf"|(?P<furi>file:/+{_PATH_TAIL})"
+    rf"|(?P<apath>(?<![A-Za-z0-9_.\-/])/+{_PATH_TAIL})"
 )
 _QUERY_ERROR_MAP: dict[str, str] = {
     INDEX_UNAVAILABLE: "INDEX_UNAVAILABLE",
@@ -75,13 +81,20 @@ class _UtcClock:
         return datetime.now(timezone.utc)
 
 
+def _replace_match(match: re.Match[str]) -> str:
+    if match.group("url") is not None:
+        return match.group("url")
+    if match.group("qpath") is not None:
+        quote = match.group("q")
+        return f"{quote}<path>{quote}"
+    return "<path>"
+
+
 def mask_paths(text: str) -> str:
-    """Replace absolute Unix paths and file:// URIs in ``text`` with ``<path>``."""
+    """Replace absolute Unix paths and file: URIs in ``text`` with ``<path>``."""
     if not text:
         return text
-    cleaned = _FILE_URI_RE.sub("<path>", text)
-    cleaned = _QUOTED_ABS_PATH_RE.sub(r"\1<path>\1", cleaned)
-    cleaned = _ABS_PATH_RE.sub("<path>", cleaned)
+    cleaned = _MASK_RE.sub(_replace_match, text)
     # Collapse any newlines so stderr and error messages remain strictly single-line.
     return " ".join(cleaned.splitlines()).strip()
 
@@ -346,7 +359,7 @@ def _verify_docs(
         parsed = _parse_doc_ref(ref)
         if parsed is None:
             return _error_response(
-                role, "USAGE_ERROR", f"invalid document reference (expected SRC_ID/REL_PATH): {ref}"
+                role, "USAGE_ERROR", "invalid document reference (expected SRC_ID/REL_PATH)"
             )
         parsed_refs.append((ref, parsed[0], parsed[1]))
 

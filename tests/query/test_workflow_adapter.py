@@ -52,18 +52,22 @@ def test_mask_paths_masks_absolute_unicode_spaces_file_uri_and_preserves_relativ
     assert "approved-memory/global-style.md" in masked
     assert "notes/sub/doc.md" in masked
 
-    # Unquoted absolute path with space inside directory name and https URL preservation.
-    unquoted_space = adapter.mask_paths("/Users/example/My Docs/private.md")
-    assert unquoted_space == "<path>"
+    # Unquoted absolute path with multiple spaces, double-slash path, file URI with spaces,
+    # and https URL preservation.
+    assert adapter.mask_paths("/Users/example/My Docs/private.md") == "<path>"
+    assert adapter.mask_paths("/Users/example/My Private Docs/private.md") == "<path>"
+    assert adapter.mask_paths("file:///Users/example/My Docs/private.md") == "<path>"
+    assert adapter.mask_paths("//Users/example/private.md") == "<path>"
     assert adapter.mask_paths("path:/Users/example/private.md") == "path:<path>"
     assert adapter.mask_paths("https://example.com/a/b") == "https://example.com/a/b"
 
-    # Builder invalid ref with file:/... must not leak path in payload or stderr.
-    code_b, body_b, err_b = adapter.run_builder(["file:/Users/example/../private.md"])
-    assert code_b == EXIT_USAGE_ERROR
-    assert err_b is not None and "/Users/example" not in err_b and "private.md" not in err_b
-    assert "/Users/example" not in json.dumps(body_b)
-    assert "private.md" not in json.dumps(body_b)
+    # Builder invalid ref with file:/... or //Users/... must not leak path in payload or stderr.
+    for bad in ("file:/Users/example/../private.md", "//Users/example/private.md"):
+        code_b, body_b, err_b = adapter.run_builder([bad])
+        assert code_b == EXIT_USAGE_ERROR
+        assert err_b is not None and "/Users/example" not in err_b and "private.md" not in err_b
+        assert "/Users/example" not in json.dumps(body_b)
+        assert "private.md" not in json.dumps(body_b)
 
 
 def test_extract_citations_requires_id_slash_path_and_dedupes() -> None:
