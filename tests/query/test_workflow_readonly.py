@@ -34,14 +34,15 @@ def _recursive_snapshot(root: Path) -> dict[str, tuple[int, int, str] | None]:
     return snap
 
 
-def _normalize_for_wal_shm(
-    snap: dict[str, tuple[int, int, str] | None]
+def _normalize_for_db_wal_shm(
+    snap: dict[str, tuple[int, int, str] | None], *, db_shm_rel: str
 ) -> dict[str, tuple[int | None, int, str] | None]:
-    # SQLite WAL readers touch the mtime of `-shm` when attaching (see store/schema.py:227 and
-    # tests/query/test_snapshot.py:139). Size and sha256 of `-shm` and full (mtime_ns, size, sha256)
-    # of every other file (including index.db and -wal) must remain strictly identical.
+    # SQLite WAL readers touch the mtime of the DB's exact `-shm` sidecar when attaching
+    # (see store/schema.py:227 and tests/query/test_snapshot.py:139). Only that exact
+    # `<db_rel>-shm` entry exempts mtime_ns; its size/sha256 and full (mtime_ns, size, sha256)
+    # of every other file (including index.db, -wal, and any unrelated *-shm) must be identical.
     return {
-        k: ((None, v[1], v[2]) if k.endswith("-shm") else v) if v is not None else None
+        k: ((None, v[1], v[2]) if k == db_shm_rel else v) if v is not None else None
         for k, v in snap.items()
     }
 
@@ -82,12 +83,15 @@ def test_four_roles_leave_state_dir_and_db_byte_identical_with_no_side_effect_fi
         assert code == EXIT_OK, f"argv={argv} failed: {err.getvalue()}"
         assert err.getvalue() == ""
 
+    db_shm_rel = f"{db_path.relative_to(state_dir).as_posix()}-shm"
     after_snap = _recursive_snapshot(state_dir)
-    assert _normalize_for_wal_shm(after_snap) == _normalize_for_wal_shm(before_snap), (
+    norm_before = _normalize_for_db_wal_shm(before_snap, db_shm_rel=db_shm_rel)
+    norm_after = _normalize_for_db_wal_shm(after_snap, db_shm_rel=db_shm_rel)
+    assert norm_after == norm_before, (
         f"state_dir mutated by read-only workflow roles:\n"
         f"added={sorted(set(after_snap) - set(before_snap))}\n"
         f"removed={sorted(set(before_snap) - set(after_snap))}\n"
-        f"changed={sorted(k for k in set(before_snap) & set(after_snap) if _normalize_for_wal_shm(before_snap)[k] != _normalize_for_wal_shm(after_snap)[k])}"
+        f"changed={sorted(k for k in set(before_snap) & set(after_snap) if norm_before[k] != norm_after[k])}"
     )
 
     # Explicitly assert no lock, request, marker, or wake files appeared.

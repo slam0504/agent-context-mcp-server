@@ -55,6 +55,22 @@ def test_workflow_privacy_across_success_config_missing_report_missing_and_index
     report = tmp_path / "ok-report.md"
     report.write_text("See [ac:approved-memory/deploy-active.md]\n", encoding="utf-8")
 
+    # 0. Indexed document containing an embedded absolute path must be masked on hit
+    indexed_project.add_global_doc(
+        "embedded-path-probe.md",
+        "ProbeTokenZ99 references /Users/example/secret/embedded.yaml directly.\n",
+    )
+    out_p, err_p = io.StringIO(), io.StringIO()
+    code_p = entry.run(
+        ["explorer", "--text", "ProbeTokenZ99", *cfg_args], stdout=out_p, stderr=err_p
+    )
+    _assert_clean_output(
+        out_p.getvalue(), err_p.getvalue(), tmp_path=tmp_path, expected_code=EXIT_OK, actual_code=code_p
+    )
+    parsed_p = json.loads(out_p.getvalue().splitlines()[0])
+    assert parsed_p["payload"]["result"] == "HITS"
+    assert any("<path>" in h["snippet"] for h in parsed_p["payload"]["hits"])
+
     # 1. Success scenarios (all 4 roles)
     for argv in (
         ["explorer", "--text", "reviewable commits", *cfg_args],
