@@ -88,12 +88,14 @@ def test_workflow_cli_explorer_planner_builder_auditor_end_to_end(
     assert body_a["payload"]["citations"] == ["approved-memory/deploy-active.md"]
 
 
-def test_workflow_cli_usage_errors_all_exit_64(indexed_project) -> None:
+def test_workflow_cli_usage_errors_all_exit_64(indexed_project, tmp_path: Path) -> None:
     _with_ranker(indexed_project)
     cfg_args = [
         "--config-dir", str(indexed_project.config_dir),
         "--local-config", str(indexed_project.local_config),
     ]
+    plain_report = tmp_path / "plain.md"
+    plain_report.write_text("# No citations\n", encoding="utf-8")
     cases = [
         [],
         ["--help"],
@@ -111,6 +113,21 @@ def test_workflow_cli_usage_errors_all_exit_64(indexed_project) -> None:
             "--cwd", str(indexed_project.repo_dirs["alpha"]),
             "--project", indexed_project.project_ids["alpha"],
             *cfg_args,
+        ],
+        # Mutually exclusive --project + --cwd must fail with exit 64 even if config is missing
+        [
+            "explorer",
+            "--text", "hello",
+            "--project", "any",
+            "--cwd", "/Users/example/repo",
+            "--local-config", str(tmp_path / "absent.yaml"),
+        ],
+        # Mutually exclusive --project + --cwd must fail with exit 64 even for 0-citation auditor report
+        [
+            "auditor",
+            "--report", str(plain_report),
+            "--project", "any",
+            "--cwd", "/Users/example/repo",
         ],
     ]
     for argv in cases:

@@ -77,8 +77,9 @@ def _usage_error(role: str, message: str, *, stdout: TextIO, stderr: TextIO) -> 
 
 
 def _add_common_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--project", default=None)
-    parser.add_argument("--cwd", default=None)
+    target_group = parser.add_mutually_exclusive_group()
+    target_group.add_argument("--project", default=None)
+    target_group.add_argument("--cwd", default=None)
     parser.add_argument("--scope", default="default")
     parser.add_argument("--config-dir", type=Path, default=None)
     parser.add_argument("--local-config", type=Path, default=None)
