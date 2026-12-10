@@ -20,9 +20,9 @@ def _case(**over) -> dict:
 
 
 def test_loads_a_valid_draft_case(tmp_path):
-    path = _write(tmp_path / "c.yaml", [_case(cwd="/tmp", mode="manual", expected_paths=["/a"])])
+    path = _write(tmp_path / "c.yaml", [_case(cwd="/tmp", mode="manual", expected_paths=["/a"], must_not_inject_paths=["/b"])])
     (case,) = load_cases(path)
-    assert case.id == "c1" and case.expected_paths == ["/a"] and case.project_context is None
+    assert case.id == "c1" and case.expected_paths == ["/a"] and case.must_not_inject_paths == ["/b"] and case.project_context is None
 
 
 def test_cases_reject_unknown_fields_duplicate_ids_and_missing_baseline_terms(tmp_path):

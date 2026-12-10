@@ -147,6 +147,19 @@ auto_hint:
 - `off` 時 UserPromptSubmit hook 不輸出任何提示，但仍會喚醒到期的背景工作。
 - 沒有任何環境變數能把模式調高；環境變數 `AGENT_CONTEXT_AUTO_HINT=off` 只能用來臨時強制關閉。
 - 在 Plan 5 的 8.6 門檻通過並經使用者核定之前，不要改成 `shadow` 或 `on`。Plan 3 的手動校準結果不是自動注入的品質證據。
+- shadow log 是最佳努力的紀錄，不保證不遺失。部分遺失可以從 overflow 標記、壞行計數與未配對計數看出來；連 `begin` 都沒寫成的呼叫，以及超過保留天數被刪除的檔案，無法偵測。分析時不得把紀錄數當成 hook 呼叫數。細節見計畫檔[「本計畫採用的決定」的 D14](../superpowers/plans/2026-11-19-agent-context-plan-4-hooks-and-injection.md#本計畫採用的決定)。
+
+## Plan 5 離線評估與自動化驗收工具
+
+在把真實環境切換為 `shadow` 或 `on` 之前，可使用 Plan 5 交付的五支離線評估與驗收腳本進行本機驗證（詳見 [2026-12-08-agent-context-plan-5-evaluation-and-benchmarks.md](../superpowers/plans/2026-12-08-agent-context-plan-5-evaluation-and-benchmarks.md)）：
+
+- `scripts/eval.py`：凍結評估案例與索引（`freeze`），執行 `manual`／`auto` 離線評分與 spec 8.6 門檻判定（`run --modes ... --gates`）。
+- `scripts/shadow_report.py`：解析 `state/shadow/shadow-YYYYMMDD.jsonl`，輸出決策／候選／延遲統計、D14 可偵測遺失與無法偵測邊界，並匯出 `0600` 負例審查清單。
+- `scripts/bench_latency.py`：於隔離合成語料量測 hook 無 deadline、300 ms deadline 壓測（`--runs 100`）、`search` 冷啟動與 writer 併發期間 reader 延遲。
+- `scripts/bench_sync.py`：量測索引 `rebuild`／`reconcile`／`index --paths` 吞吐，與 `scripts/bench_latency.py` 互補。
+- `scripts/verify_mvp.py`：一鍵依序執行全套 pytest（`-W error`）、合成評估、shadow 分析、延遲與同步 benchmark、路徑洩漏掃描與預設 `off` 檢查。
+
+> 提醒：合成語料通過上述工具的機制檢查並不代表真實語料已達標。仍須以真實語料累積並人工確認至少 60 個 shadow 負例、建立真實 holdout baseline 且通過全部 spec 8.6 門檻後，經使用者明確核定才可開啟 `shadow` 或 `on`。
 
 ## 移除與回退
 

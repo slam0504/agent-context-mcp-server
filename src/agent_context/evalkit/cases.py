@@ -14,7 +14,7 @@ import yaml
 PARTITIONS = ("calibration", "holdout")
 MODES = ("auto", "manual")
 _LIST_FIELDS = (
-    "expected_paths", "must_not_return_paths", "expected_content_groups",
+    "expected_paths", "must_not_return_paths", "must_not_inject_paths", "expected_content_groups",
     "must_not_return", "must_not_inject", "rank_constraints", "baseline_terms",
 )
 _KNOWN_FIELDS = frozenset({"id", "partition", "prompt", "cwd", "mode", "project_context", *_LIST_FIELDS})
@@ -30,6 +30,7 @@ class Case:
     mode: str = "manual"
     expected_paths: list[str] = field(default_factory=list)
     must_not_return_paths: list[str] = field(default_factory=list)
+    must_not_inject_paths: list[str] = field(default_factory=list)
     expected_content_groups: list[str] = field(default_factory=list)
     must_not_return: list[str] = field(default_factory=list)
     must_not_inject: list[str] = field(default_factory=list)

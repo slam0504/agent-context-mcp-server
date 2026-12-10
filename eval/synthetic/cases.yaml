@@ -1,0 +1,381 @@
+cases:
+  # ============================================================================
+  # Calibration partition: manual
+  # ============================================================================
+  - id: cal-manual-pos-release
+    partition: calibration
+    mode: manual
+    prompt: canary release promotion
+    baseline_terms:
+      - canary
+    expected_paths:
+      - corpus/release-current.md
+    must_not_return_paths:
+      - corpus/stale-runbook.md
+    rank_constraints:
+      - before: corpus/release-current.md
+        after: corpus/release-superseded.md
+
+  - id: cal-manual-pos-marmalade
+    partition: calibration
+    mode: manual
+    prompt: marmalade
+    baseline_terms:
+      - marmalade
+    expected_paths:
+      - corpus/chunk-heavy.md
+      - corpus/chunk-light.md
+    rank_constraints:
+      - before: corpus/chunk-heavy.md
+        after: corpus/chunk-light.md
+
+  - id: cal-manual-pos-stale
+    partition: calibration
+    mode: manual
+    prompt: database failover replica
+    baseline_terms:
+      - failover
+    expected_paths:
+      - corpus/stale-runbook.md
+    must_not_return_paths:
+      - corpus/telemetry-policy.md
+
+  - id: cal-manual-neg-absent
+    partition: calibration
+    mode: manual
+    prompt: xylophone
+    baseline_terms:
+      - xylophone
+    must_not_return_paths:
+      - corpus/release-current.md
+      - corpus/stale-runbook.md
+      - corpus/chunk-heavy.md
+      - corpus/manual-draft-note.md
+
+  # ============================================================================
+  # Calibration partition: auto positives
+  # ============================================================================
+  - id: cal-auto-pos-release
+    partition: calibration
+    mode: auto
+    prompt: canary release promotion smoke verification
+    baseline_terms:
+      - canary
+      - release
+    expected_paths:
+      - corpus/release-current.md
+    must_not_inject_paths:
+      - corpus/release-superseded.md
+    rank_constraints:
+      - before: corpus/release-current.md
+        after: corpus/release-superseded.md
+
+  - id: cal-auto-pos-telemetry
+    partition: calibration
+    mode: auto
+    prompt: telemetry redaction bearer credentials
+    baseline_terms:
+      - telemetry
+      - redaction
+    expected_paths:
+      - corpus/telemetry-policy.md
+    must_not_inject_paths:
+      - corpus/stale-runbook.md
+
+  - id: cal-auto-pos-backup
+    partition: calibration
+    mode: auto
+    prompt: snapshot backup retention archives
+    baseline_terms:
+      - snapshot
+      - backup
+    expected_paths:
+      - corpus/backup-policy.md
+    must_not_inject_paths:
+      - corpus/manual-draft-note.md
+
+  - id: cal-auto-pos-marmalade
+    partition: calibration
+    mode: auto
+    prompt: marmalade pantry shelf
+    baseline_terms:
+      - marmalade
+    expected_paths:
+      - corpus/chunk-heavy.md
+
+  - id: cal-auto-pos-gooseberry
+    partition: calibration
+    mode: auto
+    prompt: gooseberry jam recipe
+    baseline_terms:
+      - gooseberry
+    expected_paths:
+      - corpus/tie-a.md
+      - corpus/tie-b.md
+
+  # ============================================================================
+  # Calibration partition: auto negatives (>= 10 required by spec 8.6)
+  # ============================================================================
+  - id: cal-auto-neg-unrelated-1
+    partition: calibration
+    mode: auto
+    prompt: please refactor the sorting algorithm in utils
+    baseline_terms:
+      - sorting
+
+  - id: cal-auto-neg-unrelated-2
+    partition: calibration
+    mode: auto
+    prompt: add unit tests for the billing calculator
+    baseline_terms:
+      - billing
+
+  - id: cal-auto-neg-unrelated-3
+    partition: calibration
+    mode: auto
+    prompt: explain the difference between mutex and semaphore
+    baseline_terms:
+      - mutex
+
+  - id: cal-auto-neg-unrelated-4
+    partition: calibration
+    mode: auto
+    prompt: format the markdown table columns cleanly
+    baseline_terms:
+      - markdown
+
+  - id: cal-auto-neg-unrelated-5
+    partition: calibration
+    mode: auto
+    prompt: how to write python regex for email validation
+    baseline_terms:
+      - regex
+
+  - id: cal-auto-neg-low-coverage
+    partition: calibration
+    mode: auto
+    prompt: canary deployment kubernetes ingress timeout retry
+    baseline_terms:
+      - canary
+
+  - id: cal-auto-neg-short
+    partition: calibration
+    mode: auto
+    prompt: hi
+    baseline_terms:
+      - hi
+
+  - id: cal-auto-neg-slash
+    partition: calibration
+    mode: auto
+    prompt: /compact canary release promotion
+    baseline_terms:
+      - canary
+
+  - id: cal-auto-neg-stale
+    partition: calibration
+    mode: auto
+    prompt: database failover primary replica cluster
+    baseline_terms:
+      - failover
+    must_not_inject_paths:
+      - corpus/stale-runbook.md
+
+  - id: cal-auto-neg-manual-only
+    partition: calibration
+    mode: auto
+    prompt: ephemeral worker pools tuning experiments
+    baseline_terms:
+      - ephemeral
+    must_not_inject_paths:
+      - corpus/manual-draft-note.md
+
+  # ============================================================================
+  # Holdout partition: manual
+  # ============================================================================
+  - id: hold-manual-pos-cache
+    partition: holdout
+    mode: manual
+    prompt: cache invalidation
+    baseline_terms:
+      - cache
+    expected_paths:
+      - corpus/cache-current.md
+    must_not_return_paths:
+      - corpus/stale-runbook.md
+    rank_constraints:
+      - before: corpus/cache-current.md
+        after: corpus/cache-superseded.md
+
+  - id: hold-manual-pos-tie
+    partition: holdout
+    mode: manual
+    prompt: gooseberry jam
+    baseline_terms:
+      - gooseberry
+    expected_paths:
+      - corpus/tie-a.md
+      - corpus/tie-b.md
+    rank_constraints:
+      - before: corpus/tie-a.md
+        after: corpus/tie-b.md
+
+  - id: hold-manual-pos-manual-only
+    partition: holdout
+    mode: manual
+    prompt: ephemeral worker pools
+    baseline_terms:
+      - ephemeral
+    expected_paths:
+      - corpus/manual-draft-note.md
+    must_not_return_paths:
+      - corpus/backup-policy.md
+
+  - id: hold-manual-neg-boundary
+    partition: holdout
+    mode: manual
+    prompt: quartz
+    baseline_terms:
+      - quartz
+    must_not_return_paths:
+      - corpus/boundary.md
+      - corpus/cache-current.md
+      - corpus/stale-runbook.md
+      - corpus/manual-draft-note.md
+
+  # ============================================================================
+  # Holdout partition: auto positives
+  # ============================================================================
+  - id: hold-auto-pos-cache
+    partition: holdout
+    mode: auto
+    prompt: cache invalidation versioned namespace keys
+    baseline_terms:
+      - cache
+      - invalidation
+    expected_paths:
+      - corpus/cache-current.md
+    must_not_inject_paths:
+      - corpus/cache-superseded.md
+    rank_constraints:
+      - before: corpus/cache-current.md
+        after: corpus/cache-superseded.md
+
+  - id: hold-auto-pos-auth
+    partition: holdout
+    mode: auto
+    prompt: session credential rotation signing keys
+    baseline_terms:
+      - session
+      - rotation
+    expected_paths:
+      - corpus/auth-session-guide.md
+    must_not_inject_paths:
+      - corpus/manual-draft-note.md
+
+  - id: hold-auto-pos-triage
+    partition: holdout
+    mode: auto
+    prompt: incident triage pager alerts severity
+    baseline_terms:
+      - incident
+      - triage
+    expected_paths:
+      - corpus/incident-triage.md
+    must_not_inject_paths:
+      - corpus/stale-runbook.md
+
+  - id: hold-auto-pos-dated
+    partition: holdout
+    mode: auto
+    prompt: deployment procedure notes verified
+    baseline_terms:
+      - deployment
+      - procedure
+    expected_paths:
+      - corpus/dated.md
+
+  - id: hold-auto-pos-backup
+    partition: holdout
+    mode: auto
+    prompt: backup retention daily archives
+    baseline_terms:
+      - backup
+      - retention
+    expected_paths:
+      - corpus/backup-policy.md
+
+  # ============================================================================
+  # Holdout partition: auto negatives (>= 10 required by spec 8.6)
+  # ============================================================================
+  - id: hold-auto-neg-unrelated-1
+    partition: holdout
+    mode: auto
+    prompt: convert json payload to csv spreadsheet
+    baseline_terms:
+      - spreadsheet
+
+  - id: hold-auto-neg-unrelated-2
+    partition: holdout
+    mode: auto
+    prompt: debug memory leak in websocket handler
+    baseline_terms:
+      - websocket
+
+  - id: hold-auto-neg-unrelated-3
+    partition: holdout
+    mode: auto
+    prompt: summarize the quarterly roadmap meeting notes
+    baseline_terms:
+      - roadmap
+
+  - id: hold-auto-neg-unrelated-4
+    partition: holdout
+    mode: auto
+    prompt: optimize sql join index on orders table
+    baseline_terms:
+      - orders
+
+  - id: hold-auto-neg-unrelated-5
+    partition: holdout
+    mode: auto
+    prompt: generate self signed tls certificate locally
+    baseline_terms:
+      - certificate
+
+  - id: hold-auto-neg-low-coverage
+    partition: holdout
+    mode: auto
+    prompt: cache warming prefill cdn edge nodes latency
+    baseline_terms:
+      - cache
+
+  - id: hold-auto-neg-short
+    partition: holdout
+    mode: auto
+    prompt: ok?
+    baseline_terms:
+      - ok
+
+  - id: hold-auto-neg-slash
+    partition: holdout
+    mode: auto
+    prompt: /plan cache invalidation
+    baseline_terms:
+      - cache
+
+  - id: hold-auto-neg-superseded
+    partition: holdout
+    mode: auto
+    prompt: legacy polling scheduler dispatcher
+    baseline_terms:
+      - scheduler
+    must_not_inject_paths:
+      - corpus/old-cron-policy.md
+
+  - id: hold-auto-neg-boundary
+    partition: holdout
+    mode: auto
+    prompt: quartz
+    baseline_terms:
+      - quartz

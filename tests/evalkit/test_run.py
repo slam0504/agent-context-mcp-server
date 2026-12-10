@@ -468,7 +468,7 @@ def _tamper(path: Path, extra: bytes = b"\n# edited\n") -> None:
     path.write_bytes(path.read_bytes() + extra)
 
 
-@pytest.mark.parametrize("name", ["cases.yaml", "config/ranker.yaml", "config/source-policies.yaml", "index.sqlite3"])
+@pytest.mark.parametrize("name", ["cases.yaml", "config/ranker.yaml", "config/source-policies.yaml", "config/auto-hint.yaml", "index.sqlite3"])
 def test_run_refuses_a_dataset_that_changed_after_freeze(indexed_project, tmp_path, clock, name):
     ds = _dataset(indexed_project, tmp_path, clock, [_case(id="a", prompt="marmalade", baseline_terms=["marmalade"])])
     _tamper(ds / name)
@@ -708,3 +708,187 @@ def test_run_refuses_a_copy_whose_hash_differs_from_the_manifest(indexed_project
     with pytest.raises(ValueError, match=r"index\.sqlite3"):
         _run(ds, tmp_path)
     assert list((tmp_path / "work").iterdir()) == []
+
+
+def test_run_modes_all_and_auto_with_baseline_and_cli_gates(indexed_project, tmp_path, clock, capsys):
+    proj = indexed_project
+    _prepare(proj)
+    (proj.config_dir / "auto-hint.yaml").write_text(yaml.safe_dump({
+        "hint_version": "t-permissive", "min_score": 0.0, "min_coverage": 0.0, "min_authority": "auto-memory",
+        "excluded_lifecycles": ["superseded"], "max_gap_from_top": 1000.0, "max_hints": 3, "max_total_chars": 1500,
+        "max_excerpt_chars": 300, "max_summary_chars": 200, "min_prompt_chars": 4, "search_limit": 20,
+    }), encoding="utf-8")
+    heavy = _row(proj, "approved-memory", "chunk-heavy.md")
+    deploy = _row(proj, "approved-memory", "deploy-active.md")
+    old = _row(proj, "approved-memory", "deploy-old.md")
+    cases = [
+        _case(id="m1", partition="holdout", mode="manual", prompt="marmalade", baseline_terms=["marmalade"], expected_paths=[heavy[0]]),
+        _case(id="a1", partition="holdout", mode="auto", prompt="pipeline job", baseline_terms=["pipeline"], expected_paths=[deploy[0]], rank_constraints=[{"before": deploy[0], "after": old[0]}]),
+        *[
+            _case(id=f"a-neg-{i}", partition="holdout", mode="auto", prompt="unrelated zebra token", baseline_terms=["zebra"])
+            for i in range(10)
+        ],
+    ]
+    _freeze(proj, tmp_path, clock, cases)
+    ds = tmp_path / "ds"
+
+    # Default modes=("manual",) and baseline=None preserves exact legacy JSON/Markdown format.
+    manual_only = _run(ds, tmp_path, partition="holdout", clock=clock)
+    assert manual_only.auto is None
+    assert manual_only.gates == []
+    assert manual_only.not_evaluated == ["a1", *(f"a-neg-{i}" for i in range(10))]
+    manual_data = json.loads(manual_only.json_path.read_text())
+    assert "auto" not in manual_data and "gates" not in manual_data
+    manual_md = manual_only.md_path.read_text()
+    assert "## Auto 模式評估" not in manual_md and "## 門檻判定 (Gates)" not in manual_md
+    assert "auto 案例本次不計分：" in manual_md
+
+    # Providing baseline in manual mode emits gates (without auto section) and records baseline provenance.
+    clock.advance(1)
+    manual_with_base = _run(ds, tmp_path, partition="holdout", clock=clock, baseline=manual_only.json_path)
+    assert manual_with_base.auto is None and len(manual_with_base.gates) == 5
+    base_data = json.loads(manual_with_base.json_path.read_text())
+    assert "gates" in base_data and "auto" not in base_data
+    assert "## 門檻判定 (Gates)" in manual_with_base.md_path.read_text()
+
+    # Passing prior manual report as baseline with modes=("manual", "auto") evaluates both and passes all gates.
+    import hashlib
+
+    baseline_sha = hashlib.sha256(manual_only.json_path.read_bytes()).hexdigest()
+    clock.advance(1)
+    both = _run(ds, tmp_path, partition="holdout", clock=clock, modes=("manual", "auto"), baseline=manual_only.json_path)
+    assert both.not_evaluated == []
+    assert both.auto is not None and len(both.auto["cases"]) == 11
+    assert len(both.cases) == 1
+    assert all(g["status"] == "pass" for g in both.gates), both.gates
+    recall_gate = next(g for g in both.gates if g["name"] == "manual_recall_drop")
+    assert f"baseline_sha256={baseline_sha}" in recall_gate["detail"]
+    assert "baseline_partition=holdout" in recall_gate["detail"]
+    assert "metric=group_recall@5" in recall_gate["detail"]
+
+    # CLI: --modes all --baseline ... --gates returns 0 when all pass.
+    cli = _eval_cli()
+    code_ok = cli.main([
+        "run", "--dataset", str(ds), "--partition", "holdout",
+        "--modes", "all", "--baseline", str(manual_only.json_path), "--gates",
+    ])
+    assert code_ok == 0
+    assert "scored 1 manual and 11 auto cases" in capsys.readouterr().out
+
+    # Tampered baseline with high recall causes manual_recall_drop to fail -> CLI returns exit code 2 with --gates.
+    bad_baseline = tmp_path / "high_baseline.json"
+    bdata = json.loads(manual_only.json_path.read_text())
+    bdata["metrics"]["new_search"]["group_recall@5"] = 1.0
+    # Make a case where current recall is < 0.95 by testing a 0.0 recall baseline vs 1.0 -> actually 1.0 - 1.0 = 0.0.
+    # Let's construct a dataset where current manual recall is 0.0 and baseline was 0.80 -> drop = 0.80 > 0.05.
+    bad_baseline.write_text(json.dumps({**bdata, "metrics": {"new_search": {"group_recall@5": 1.0}}}), encoding="utf-8")
+    ds_miss = _dataset(proj, tmp_path, clock, [
+        _case(id="m-miss", partition="holdout", mode="manual", prompt="unrelated zebra", baseline_terms=["zebra"], expected_paths=[heavy[0]]),
+    ], out="ds-miss")
+    code_fail = cli.main([
+        "run", "--dataset", str(ds_miss), "--partition", "holdout",
+        "--modes", "manual", "--baseline", str(bad_baseline), "--gates",
+    ])
+    assert code_fail == 2
+    # Without --gates, exit code remains 0.
+    assert cli.main([
+        "run", "--dataset", str(ds_miss), "--partition", "holdout",
+        "--modes", "manual", "--baseline", str(bad_baseline),
+    ]) == 0
+
+    # CLI: --modes auto on a dataset with no manual evaluation prints auto count and keeps exit 0 without --gates.
+    assert cli.main(["run", "--dataset", str(ds), "--partition", "holdout", "--modes", "auto"]) == 0
+    assert "scored 11 auto cases" in capsys.readouterr().out
+
+    # Only 1 auto negative case with 0 false injections must be n/a (below spec 8.6 10-case floor), not pass.
+    ds_one_neg = _dataset(proj, tmp_path, clock, [
+        _case(id="one-neg", partition="holdout", mode="auto", prompt="unrelated zebra token", baseline_terms=["zebra"]),
+    ], out="ds-one-neg")
+    one_neg_report = _run(ds_one_neg, tmp_path, partition="holdout", clock=clock, modes=("auto",))
+    neg_gate = next(g for g in one_neg_report.gates if g["name"] == "negative_false_injection")
+    assert neg_gate["status"] == "n/a"
+    assert "不足 spec 8.6 要求的初始 10 個負例下限" in neg_gate["detail"]
+
+    # Invalid baseline JSON, mismatched baseline partition, or invalid modes fail loudly with exit 1 / ValueError.
+    corrupt_baseline = tmp_path / "corrupt.json"
+    corrupt_baseline.write_text("{not-json", encoding="utf-8")
+    assert cli.main([
+        "run", "--dataset", str(ds), "--partition", "holdout", "--baseline", str(corrupt_baseline),
+    ]) == 1
+    assert "eval: invalid baseline report JSON" in capsys.readouterr().err
+    cal_baseline = tmp_path / "cal.json"
+    cal_baseline.write_text(json.dumps({"partition": "calibration", "metrics": {"new_search": {"group_recall@5": 1.0}}}), encoding="utf-8")
+    assert cli.main([
+        "run", "--dataset", str(ds), "--partition", "holdout", "--baseline", str(cal_baseline),
+    ]) == 1
+    assert "baseline report partition must be 'holdout'" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="modes must be"):
+        _run(ds, tmp_path, partition="holdout", modes=("bogus",))
+
+    # Auto gate failure with --modes auto --gates exits 2.
+    ds_auto_fail = _dataset(proj, tmp_path, clock, [
+        _case(id="af", partition="calibration", mode="auto", prompt="reviewable commits", baseline_terms=["reviewable"]),
+    ], out="ds-auto-fail")
+    assert cli.main(["run", "--dataset", str(ds_auto_fail), "--partition", "calibration", "--modes", "auto", "--gates"]) == 2
+    assert "eval: gates failed: negative_false_injection" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "raw_recall_json",
+    ["-1", "1.5", "true", '"0.8"', '"NaN"', "NaN", "Infinity", "-Infinity"],
+)
+def test_cli_rejects_invalid_baseline_recall_values(indexed_project, tmp_path, clock, capsys, raw_recall_json):
+    ds = _dataset(indexed_project, tmp_path, clock, [
+        _case(id="m1", partition="holdout", mode="manual", prompt="marmalade", baseline_terms=["marmalade"]),
+    ])
+    bad_baseline = tmp_path / "invalid_recall_baseline.json"
+    bad_baseline.write_text(
+        f'{{"partition": "holdout", "metrics": {{"new_search": {{"group_recall@5": {raw_recall_json}}}}}}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="group_recall@5 must be a finite number in \\[0, 1\\]"):
+        _run(ds, tmp_path, partition="holdout", baseline=bad_baseline)
+    assert _eval_cli().main([
+        "run", "--dataset", str(ds), "--partition", "holdout", "--baseline", str(bad_baseline),
+    ]) == 1
+    assert "group_recall@5 must be a finite number in [0, 1]" in capsys.readouterr().err
+
+
+def test_run_auto_and_all_touch_nothing_outside_dataset_and_workdir(indexed_project, tmp_path, clock):
+    proj = indexed_project
+    _prepare(proj)
+    (proj.config_dir / "auto-hint.yaml").write_text(yaml.safe_dump({
+        "hint_version": "t-permissive", "min_score": 0.0, "min_coverage": 0.0, "min_authority": "auto-memory",
+        "excluded_lifecycles": ["superseded"], "max_gap_from_top": 1000.0, "max_hints": 3, "max_total_chars": 1500,
+        "max_excerpt_chars": 300, "max_summary_chars": 200, "min_prompt_chars": 4, "search_limit": 20,
+    }), encoding="utf-8")
+    heavy = _row(proj, "approved-memory", "chunk-heavy.md")
+    deploy = _row(proj, "approved-memory", "deploy-active.md")
+    cases = [
+        _case(id="m", prompt="marmalade deployment", baseline_terms=["marmalade"], expected_paths=[heavy[0]]),
+        _case(id="a", mode="auto", prompt="pipeline job", baseline_terms=["pipeline"], expected_paths=[deploy[0]]),
+    ]
+    _freeze(proj, tmp_path, clock, cases)
+    ds = tmp_path / "ds"
+    work = tmp_path / "work"
+    work.mkdir()
+    for name in ("approved", "mirror", "review", "auto-memory", "scan", "auto-plain", "auto-canon", "state", "config"):
+        shutil.rmtree(tmp_path / name)
+
+    audit_all = _AUDIT_SCRIPT.replace(
+        'run_eval(Path(dataset), partition="calibration", workdir=Path(workdir))',
+        'run_eval(Path(dataset), partition="calibration", workdir=Path(workdir), modes=("manual", "auto"))',
+    )
+    script = tmp_path / "scripts" / "audit_all.py"
+    script.parent.mkdir()
+    script.write_text(audit_all)
+    src = Path(__file__).resolve().parent.parent.parent / "src"
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    done = subprocess.run(
+        [sys.executable, str(script), str(ds), str(work), str(src), str(src.parent)],
+        capture_output=True, text=True, cwd=tmp_path / "work", env=env, check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    result = json.loads(done.stdout.strip().splitlines()[-1])
+    assert result["bad"] == []
+    assert result["connects"] and all(Path(c).resolve().is_relative_to(work.resolve()) for c in result["connects"])

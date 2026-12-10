@@ -19,12 +19,13 @@ import yaml
 
 from agent_context.config.models import AppConfig
 from agent_context.evalkit.cases import Case, load_cases
+from agent_context.hooks.settings import load_hint_config
 from agent_context.query.context import resolve_project_context
 from agent_context.query.ranker import load_ranker_config, ranker_version
 from agent_context.query.snapshot import read_snapshot
 from agent_context.runtime.statefiles import Clock
 
-CONFIG_FILES = ("source-policies.yaml", "metadata-overrides.yaml", "ranker.yaml")
+CONFIG_FILES = ("source-policies.yaml", "metadata-overrides.yaml", "ranker.yaml", "auto-hint.yaml")
 FROZEN_MARKER = "FROZEN.sha256"
 
 
@@ -138,13 +139,28 @@ def _to_groups(case: Case, groups: dict[str, str], unmapped: list[str]) -> dict[
         converted = convert([value]) if value.startswith("/") else check_groups([value])
         return converted[0] if converted else value
 
+    def convert_mixed(items: list[str]) -> list[str]:
+        result: list[str] = []
+        for value in items:
+            # Absolute or indexed paths map to their group; otherwise must already be a known content group id.
+            converted = convert([value]) if (value.startswith("/") or value in groups) else check_groups([value])
+            result.extend(converted)
+        return result
+
     record = asdict(case)
     expected = check_groups(list(case.expected_content_groups)) + convert(case.expected_paths)
     banned = check_groups(list(case.must_not_return)) + convert(case.must_not_return_paths)
+    banned_inject = convert_mixed(list(case.must_not_inject)) + convert(case.must_not_inject_paths)
     constraints = [{key: side(c[key]) for key in ("before", "after")} for c in case.rank_constraints]
     record.pop("expected_paths")
     record.pop("must_not_return_paths")
-    record.update(expected_content_groups=expected, must_not_return=banned, rank_constraints=constraints)
+    record.pop("must_not_inject_paths")
+    record.update(
+        expected_content_groups=expected,
+        must_not_return=banned,
+        must_not_inject=banned_inject,
+        rank_constraints=constraints,
+    )
     return record
 
 
@@ -170,6 +186,7 @@ def freeze_dataset(
     _check_draft_marker(cases_draft, draft_sha)
     cases = load_cases(cases_draft)
     ranker_cfg = load_ranker_config(repo_config_dir)
+    load_hint_config(repo_config_dir)
     created_at = clock.now().isoformat()
 
     # umask 077 for the whole build: every directory (including a missing eval/local parent) and
