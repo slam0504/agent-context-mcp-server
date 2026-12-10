@@ -58,7 +58,8 @@ _CITATION_RE = re.compile(rf"\[{re.escape(AUDITOR_CITATION_PREFIX)}:([^\s\[\]/]+
 #    `<path>`. Because POSIX filenames may legally contain spaces, commas, quotes, brackets, or
 #    any non-NUL byte, fail-closed end-of-line truncation guarantees zero path leakage.
 _HTTP_URL_RE = re.compile(r"https?://[^\s'\"()\[\]{}<>,;`]+")
-_FAIL_CLOSED_PATH_RE = re.compile(r"(?:file:/+|(?:^|(?<=[\s'\"`:=(\[{<]))/+).*$")
+_FAIL_CLOSED_PATH_RE = re.compile(r"(?:file:/+|(?:^|(?<=[\s'\"`:=;,]))/+).*$")
+_RELATIVE_PATH_KEYS: frozenset[str] = frozenset({"relative_path", "doc"})
 _QUERY_ERROR_MAP: dict[str, str] = {
     INDEX_UNAVAILABLE: "INDEX_UNAVAILABLE",
     DEADLINE_EXCEEDED: "DEADLINE_EXCEEDED",
@@ -99,13 +100,15 @@ def mask_paths(text: str, *, known_paths: Sequence[str | Path] = ()) -> str:
     return cleaned
 
 
-def _sanitize(value: Any) -> Any:
+def _sanitize(value: Any, *, key: str | None = None) -> Any:
     """Recursively mask paths and strip ``canonical_path`` keys from any payload structure."""
     if isinstance(value, str):
+        if key in _RELATIVE_PATH_KEYS and not value.startswith(("/", "file:/")):
+            return value
         return mask_paths(value)
     if isinstance(value, dict):
         return {
-            str(k): _sanitize(v)
+            str(k): _sanitize(v, key=str(k))
             for k, v in value.items()
             if str(k) != "canonical_path"
         }

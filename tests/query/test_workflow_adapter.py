@@ -42,6 +42,7 @@ def test_mask_paths_masks_absolute_unicode_spaces_file_uri_and_preserves_relativ
         "notes/中文/章節.md",
         "筆記（草稿）/章節.md",
         "notes/draft)/chapter.md",
+        "notes/draft(/chapter.md",
         "notes/cafe\u0301/chapter.md",
     ):
         assert adapter.mask_paths(rel) == rel
@@ -61,6 +62,8 @@ def test_mask_paths_masks_absolute_unicode_spaces_file_uri_and_preserves_relativ
         ("Read /Users/example/My Private File before proceeding", "Read <path>"),
         ("Read /Users/example/Private, Secret.md before proceeding", "Read <path>"),
         ("Read /Users/example/O'Brien/private.md before proceeding", "Read <path>"),
+        ("Read,/Users/example/Private, Secret.md before proceeding", "Read,<path>"),
+        ("Read;/Users/example/secret.md", "Read;<path>"),
         ("Read file:///Users/example/My Private File before proceeding", "Read <path>"),
         ("file:///Users/example/My Docs/private.md", "<path>"),
         ("//Users/example/private.md", "<path>"),
