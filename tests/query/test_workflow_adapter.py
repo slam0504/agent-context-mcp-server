@@ -1,0 +1,338 @@
+"""Unit and integration tests for ``agent_context.workflow_adapter.adapter`` (M4)."""
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from agent_context.query.errors import DEADLINE_EXCEEDED, QueryError
+from agent_context.runtime import pending
+from tests.query.conftest import SHIPPED_CONFIG
+from agent_context.workflow_adapter import adapter
+from agent_context.workflow_adapter.contract import (
+    EXIT_CONFIG_ERROR,
+    EXIT_OK,
+    EXIT_PARSE_ERROR,
+    EXIT_RESOURCE_UNAVAILABLE,
+    EXIT_USAGE_ERROR,
+    EXIT_VERIFICATION_FAILED,
+    HIT_FIELDS,
+    PLANNER_EXCLUDE_REASONS,
+)
+
+
+def _assert_no_canonical_path_key(obj: object) -> None:
+    if isinstance(obj, dict):
+        assert "canonical_path" not in obj
+        for value in obj.values():
+            _assert_no_canonical_path_key(value)
+    elif isinstance(obj, list):
+        for item in obj:
+            _assert_no_canonical_path_key(item)
+
+
+def test_mask_paths_masks_absolute_and_preserves_relative() -> None:
+    sample = (
+        "Failed reading /Users/example/secret/file.yaml and /private/tmp/run-1/db.sqlite3; "
+        "kept approved-memory/global-style.md and notes/sub/doc.md"
+    )
+    masked = adapter.mask_paths(sample)
+    assert "/Users/example" not in masked
+    assert "/private/tmp" not in masked
+    assert "<path>" in masked
+    assert "approved-memory/global-style.md" in masked
+    assert "notes/sub/doc.md" in masked
+
+
+def _with_ranker(indexed_project):
+    ranker_dst = indexed_project.config_dir / "ranker.yaml"
+    if not ranker_dst.exists():
+        shutil.copy(SHIPPED_CONFIG / "ranker.yaml", ranker_dst)
+    return indexed_project
+
+
+def test_explorer_hits_and_no_hits_and_allowlist(indexed_project, clock) -> None:
+    _with_ranker(indexed_project)
+    code, body, err = adapter.run_explorer(
+        "reviewable commits",
+        config_dir=indexed_project.config_dir,
+        local_config=indexed_project.local_config,
+        clock=clock,
+    )
+    assert code == EXIT_OK
+    assert err is None
+    assert body["role"] == "explorer"
+    assert body["ok"] is True
+    assert body["payload"]["result"] == "HITS"
+    assert body["payload"]["warnings"] == []
+    assert body["payload"]["hits"]
+    _assert_no_canonical_path_key(body)
+    for hit in body["payload"]["hits"]:
+        assert set(hit.keys()) == set(HIT_FIELDS)
+
+    code_empty, body_empty, err_empty = adapter.run_explorer(
+        "zzzz_nonexistent_token_999",
+        config_dir=indexed_project.config_dir,
+        local_config=indexed_project.local_config,
+        clock=clock,
+    )
+    assert code_empty == EXIT_OK
+    assert err_empty is None
+    assert body_empty["payload"]["result"] == "NO_HITS"
+    assert body_empty["payload"]["hits"] == []
+
+
+def test_explorer_stale_index_warns_and_returns_exit_0(indexed_project, clock) -> None:
+    _with_ranker(indexed_project)
+    # Write a real pending dirty marker so freshness reports stale without mutating DB.
+    path = indexed_project.approved_dir / "global-style.md"
+    pending.write_marker(
+        indexed_project.layout,
+        pending.new_marker(path.resolve(), reason="test", tool=None, clock=clock),
+    )
+
+    code, body, err = adapter.run_explorer(
+        "reviewable commits",
+        config_dir=indexed_project.config_dir,
+        local_config=indexed_project.local_config,
+        clock=clock,
+    )
+    assert code == EXIT_OK
+    assert err is None
+    assert body["payload"]["index"]["stale"] is True
+    assert "INDEX_STALE" in body["payload"]["warnings"]
+
+
+def test_planner_splits_constraints_and_all_exclude_reasons(indexed_project, clock) -> None:
+    _with_ranker(indexed_project)
+    # Active approved doc -> constraint; superseded approved doc -> excluded(superseded).
+    code, body, err = adapter.run_planner(
+        "deployment procedure",
+        config_dir=indexed_project.config_dir,
+        local_config=indexed_project.local_config,
+        clock=clock,
+    )
+    assert code == EXIT_OK
+    assert err is None
+    assert body["role"] == "planner"
+    constraint_paths = {h["relative_path"] for h in body["payload"]["constraints"]}
+    excluded_by_path = {h["relative_path"]: h["reason"] for h in body["payload"]["excluded"]}
+    assert "deploy-active.md" in constraint_paths
+    assert excluded_by_path.get("deploy-old.md") == "superseded"
+
+    # Auto-memory hit -> excluded(not_approved).
+    code_auto, body_auto, _ = adapter.run_planner(
+        "blue green rollout",
+        project=indexed_project.project_ids["alpha"],
+        config_dir=indexed_project.config_dir,
+        local_config=indexed_project.local_config,
+        clock=clock,
+    )
+    assert code_auto == EXIT_OK
+    assert any(h["reason"] == "not_approved" for h in body_auto["payload"]["excluded"])
+
+    # Direct unit verification of all 4 planner exclusion reasons (including policy_excluded
+    # and lifecycle_inactive, since excluded docs are filtered out by query CTE).
+    assert adapter._planner_exclude_reason(
+        {"authority": "approved", "lifecycle": "active", "effective_retrieval_policy": "auto-body"}
+    ) is None
+    assert adapter._planner_exclude_reason(
+        {"authority": "approved", "lifecycle": "superseded", "effective_retrieval_policy": "manual-only"}
+    ) == "superseded"
+    assert adapter._planner_exclude_reason(
+        {"authority": "approved", "lifecycle": "active", "effective_retrieval_policy": "excluded"}
+    ) == "policy_excluded"
+    assert adapter._planner_exclude_reason(
+        {"authority": "auto-memory", "lifecycle": "active", "effective_retrieval_policy": "auto-hint"}
+    ) == "not_approved"
+    assert adapter._planner_exclude_reason(
+        {"authority": "approved", "lifecycle": "unknown", "effective_retrieval_policy": "auto-body"}
+    ) == "lifecycle_inactive"
+    assert set(PLANNER_EXCLUDE_REASONS) == {
+        "superseded",
+        "not_approved",
+        "lifecycle_inactive",
+        "policy_excluded",
+    }
+
+
+def test_builder_pass_not_found_superseded_not_representative_and_invalid_ref(
+    indexed_project, clock
+) -> None:
+    # 1. Pass + deduplication
+    code, body, err = adapter.run_builder(
+        ["approved-memory/deploy-active.md", "approved-memory/deploy-active.md"],
+        config_dir=indexed_project.config_dir,
+        local_config=indexed_project.local_config,
+        clock=clock,
+    )
+    assert code == EXIT_OK
+    assert err is None
+    assert body["ok"] is True
+    assert len(body["payload"]["checked"]) == 1
+    assert body["payload"]["failures"] == []
+
+    # 2. Mixed failures: DOC_NOT_FOUND + DOC_SUPERSEDED + DOC_NOT_REPRESENTATIVE
+    code_fail, body_fail, err_fail = adapter.run_builder(
+        [
+            "approved-memory/missing.md",
+            "approved-memory/deploy-old.md",
+            "a-mirror/identical.md",
+        ],
+        config_dir=indexed_project.config_dir,
+        local_config=indexed_project.local_config,
+        clock=clock,
+    )
+    assert code_fail == EXIT_VERIFICATION_FAILED
+    assert body_fail["ok"] is False
+    assert err_fail is not None
+    failure_codes = [item["code"] for item in body_fail["payload"]["failures"]]
+    assert failure_codes == ["DOC_NOT_FOUND", "DOC_SUPERSEDED", "DOC_NOT_REPRESENTATIVE"]
+
+    # 3. Invalid document ref format -> USAGE_ERROR (64)
+    for bad_ref in ("no-slash", "/abs/path.md", "root/../escape.md", "root/", "/"):
+        code_bad, body_bad, err_bad = adapter.run_builder(
+            [bad_ref],
+            config_dir=indexed_project.config_dir,
+            local_config=indexed_project.local_config,
+            clock=clock,
+        )
+        assert code_bad == EXIT_USAGE_ERROR
+        assert body_bad["ok"] is False
+        assert err_bad is not None and err_bad.startswith("USAGE_ERROR:")
+
+    # 4. Empty docs -> USAGE_ERROR (64)
+    code_empty, _, _ = adapter.run_builder(
+        [],
+        config_dir=indexed_project.config_dir,
+        local_config=indexed_project.local_config,
+        clock=clock,
+    )
+    assert code_empty == EXIT_USAGE_ERROR
+
+
+def test_auditor_no_citations_mixed_citations_missing_and_non_utf8(
+    indexed_project, clock, tmp_path: Path
+) -> None:
+    # 1. No citations -> exit 0 with NO_CITATIONS
+    plain = tmp_path / "plain.md"
+    plain.write_text("# Report\nNo citations here.\n", encoding="utf-8")
+    code, body, err = adapter.run_auditor(
+        plain,
+        config_dir=indexed_project.config_dir,
+        local_config=indexed_project.local_config,
+        clock=clock,
+    )
+    assert code == EXIT_OK
+    assert err is None
+    assert body["role"] == "auditor"
+    assert body["payload"]["citations"] == []
+    assert "NO_CITATIONS" in body["payload"]["warnings"]
+
+    # 2. Mixed valid + duplicate + superseded -> dedupe preserving order, exit 1
+    mixed = tmp_path / "mixed.md"
+    mixed.write_text(
+        "Refs: [ac:approved-memory/deploy-active.md] and [ac:approved-memory/deploy-old.md] "
+        "and duplicate [ac:approved-memory/deploy-active.md].\n",
+        encoding="utf-8",
+    )
+    code_m, body_m, err_m = adapter.run_auditor(
+        mixed,
+        config_dir=indexed_project.config_dir,
+        local_config=indexed_project.local_config,
+        clock=clock,
+    )
+    assert code_m == EXIT_VERIFICATION_FAILED
+    assert err_m is not None and err_m.startswith("DOC_SUPERSEDED:")
+    assert body_m["payload"]["citations"] == [
+        "approved-memory/deploy-active.md",
+        "approved-memory/deploy-old.md",
+    ]
+    assert len(body_m["payload"]["checked"]) == 1
+    assert [f["code"] for f in body_m["payload"]["failures"]] == ["DOC_SUPERSEDED"]
+
+    # 3. Missing report -> SOURCE_UNAVAILABLE (2) and path masked
+    missing_report = tmp_path / "does-not-exist.md"
+    code_miss, body_miss, err_miss = adapter.run_auditor(
+        missing_report,
+        config_dir=indexed_project.config_dir,
+        local_config=indexed_project.local_config,
+        clock=clock,
+    )
+    assert code_miss == EXIT_RESOURCE_UNAVAILABLE
+    assert err_miss is not None and err_miss.startswith("SOURCE_UNAVAILABLE:")
+    assert str(tmp_path) not in err_miss
+    assert str(tmp_path) not in json.dumps(body_miss)
+
+    # 4. Non-UTF-8 report -> CORPUS_PARSE_ERROR (3)
+    bad_utf8 = tmp_path / "binary.md"
+    bad_utf8.write_bytes(b"\xff\xfe\x00\x80")
+    code_u, body_u, err_u = adapter.run_auditor(
+        bad_utf8,
+        config_dir=indexed_project.config_dir,
+        local_config=indexed_project.local_config,
+        clock=clock,
+    )
+    assert code_u == EXIT_PARSE_ERROR
+    assert err_u is not None and err_u.startswith("CORPUS_PARSE_ERROR:")
+    assert body_u["ok"] is False
+
+
+def test_system_errors_index_unavailable_config_error_and_conflicting_args(
+    indexed_project, clock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _with_ranker(indexed_project)
+    # 1. Missing local config -> CONFIG_ERROR (4) with zero absolute path leak
+    missing_cfg = tmp_path / "no-such-local.yaml"
+    code_cfg, body_cfg, err_cfg = adapter.run_explorer(
+        "reviewable commits",
+        config_dir=indexed_project.config_dir,
+        local_config=missing_cfg,
+        clock=clock,
+    )
+    assert code_cfg == EXIT_CONFIG_ERROR
+    assert err_cfg is not None and err_cfg.startswith("CONFIG_ERROR:")
+    assert str(tmp_path) not in err_cfg
+    assert str(tmp_path) not in json.dumps(body_cfg)
+
+    # 2. Conflicting cwd + project -> USAGE_ERROR (64)
+    code_conf, body_conf, err_conf = adapter.run_explorer(
+        "reviewable commits",
+        cwd=str(indexed_project.repo_dirs["alpha"]),
+        project=indexed_project.project_ids["alpha"],
+        config_dir=indexed_project.config_dir,
+        local_config=indexed_project.local_config,
+        clock=clock,
+    )
+    assert code_conf == EXIT_USAGE_ERROR
+    assert err_conf is not None and err_conf.startswith("USAGE_ERROR:")
+    assert body_conf["ok"] is False
+
+    # 3. index_unavailable (remove DB) -> exit 2
+    indexed_project.config.local.db_path.unlink()
+    code_unavail, body_unavail, err_unavail = adapter.run_explorer(
+        "global",
+        config_dir=indexed_project.config_dir,
+        local_config=indexed_project.local_config,
+        clock=clock,
+    )
+    assert code_unavail == EXIT_RESOURCE_UNAVAILABLE
+    assert err_unavail is not None and err_unavail.startswith("INDEX_UNAVAILABLE:")
+    assert body_unavail["ok"] is False
+
+    # 4. deadline_exceeded -> exit 2
+    def _raise_deadline(*args, **kwargs):
+        raise QueryError(DEADLINE_EXCEEDED, "query exceeded deadline")
+
+    monkeypatch.setattr(adapter, "search", _raise_deadline)
+    code_dl, body_dl, err_dl = adapter.run_explorer(
+        "global",
+        config_dir=indexed_project.config_dir,
+        local_config=indexed_project.local_config,
+        clock=clock,
+    )
+    assert code_dl == EXIT_RESOURCE_UNAVAILABLE
+    assert err_dl is not None and err_dl.startswith("DEADLINE_EXCEEDED:")
+    assert body_dl["ok"] is False
