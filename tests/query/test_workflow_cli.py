@@ -129,6 +129,13 @@ def test_workflow_cli_usage_errors_all_exit_64(indexed_project, tmp_path: Path) 
             "--project", "any",
             "--cwd", "/Users/example/repo",
         ],
+        # Invalid --scope must fail with exit 64 even for 0-citation auditor report
+        ["auditor", "--report", str(plain_report), "--scope", "invalid"],
+        # Out-of-range --limit and empty --text/--project must fail with exit 64 at parse time
+        ["explorer", "--text", "hello", "--limit", "0"],
+        ["explorer", "--text", "hello", "--limit", "21"],
+        ["explorer", "--text", "   "],
+        ["explorer", "--text", "hello", "--project", ""],
     ]
     for argv in cases:
         code, body, err, out_lines = _run_entry(argv)

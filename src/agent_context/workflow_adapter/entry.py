@@ -76,11 +76,27 @@ def _usage_error(role: str, message: str, *, stdout: TextIO, stderr: TextIO) -> 
     return _emit(EXIT_USAGE_ERROR, body, f"USAGE_ERROR: {masked}", stdout=stdout, stderr=stderr)
 
 
+def _non_empty_str(value: str) -> str:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("value must not be empty")
+    return value
+
+
+def _limit_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if not 1 <= parsed <= 20:
+        raise argparse.ArgumentTypeError("limit must be between 1 and 20")
+    return parsed
+
+
 def _add_common_args(parser: argparse.ArgumentParser) -> None:
     target_group = parser.add_mutually_exclusive_group()
-    target_group.add_argument("--project", default=None)
-    target_group.add_argument("--cwd", default=None)
-    parser.add_argument("--scope", default="default")
+    target_group.add_argument("--project", type=_non_empty_str, default=None)
+    target_group.add_argument("--cwd", type=_non_empty_str, default=None)
+    parser.add_argument("--scope", choices=("default", "all"), default="default")
     parser.add_argument("--config-dir", type=Path, default=None)
     parser.add_argument("--local-config", type=Path, default=None)
 
@@ -89,12 +105,12 @@ def _build_role_parser(role: str) -> _WorkflowArgumentParser:
     parser = _WorkflowArgumentParser(prog=f"agent-context workflow {role}")
     _add_common_args(parser)
     if role in ("explorer", "planner"):
-        parser.add_argument("--text", required=True)
-        parser.add_argument("--limit", type=int, default=10)
+        parser.add_argument("--text", type=_non_empty_str, required=True)
+        parser.add_argument("--limit", type=_limit_int, default=10)
     elif role == "builder":
         parser.add_argument("--doc", action="append", required=True)
     elif role == "auditor":
-        parser.add_argument("--report", required=True)
+        parser.add_argument("--report", type=_non_empty_str, required=True)
     return parser
 
 
