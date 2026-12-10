@@ -52,14 +52,24 @@ def test_mask_paths_masks_absolute_unicode_spaces_file_uri_and_preserves_relativ
     assert "approved-memory/global-style.md" in masked
     assert "notes/sub/doc.md" in masked
 
-    # Unquoted absolute path with multiple spaces, double-slash path, file URI with spaces,
-    # and https URL preservation.
+    # Unquoted absolute path with multiple spaces, stop-words ("and"), spaces in filename,
+    # double-slash path, file URI with spaces, and https URL preservation.
     assert adapter.mask_paths("/Users/example/My Docs/private.md") == "<path>"
     assert adapter.mask_paths("/Users/example/My Private Docs/private.md") == "<path>"
+    assert adapter.mask_paths("/Users/example/Research and Development/private.md") == "<path>"
+    assert adapter.mask_paths("/Users/example/My Private File.md") == "<path>"
     assert adapter.mask_paths("file:///Users/example/My Docs/private.md") == "<path>"
     assert adapter.mask_paths("//Users/example/private.md") == "<path>"
     assert adapter.mask_paths("path:/Users/example/private.md") == "path:<path>"
     assert adapter.mask_paths("https://example.com/a/b") == "https://example.com/a/b"
+
+    # Explorer with config_dir containing stop-word "and" must not leak directory name.
+    code_rd, body_rd, err_rd = adapter.run_explorer(
+        "audit", config_dir=Path("/Users/example/Research and Development")
+    )
+    assert code_rd == EXIT_CONFIG_ERROR
+    assert err_rd is not None and "and Development" not in err_rd
+    assert "and Development" not in json.dumps(body_rd)
 
     # Builder invalid ref with file:/... or //Users/... must not leak path in payload or stderr.
     for bad in ("file:/Users/example/../private.md", "//Users/example/private.md"):

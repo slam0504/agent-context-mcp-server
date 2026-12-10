@@ -50,24 +50,25 @@ _BUILDER_GET_MAX_CHARS = 256
 # Strictly requires `[ac:ID/PATH]` (non-empty ID, `/`, non-empty PATH, no whitespace or brackets).
 _CITATION_RE = re.compile(rf"\[{re.escape(AUDITOR_CITATION_PREFIX)}:([^\s\[\]/]+/[^\s\[\]]+?)\]")
 
-_SEG = r"[^\s'\"()\[\]{}<>,;:`/]+"
-_STOP_WORDS = r"(?:and|or|to|in|for|from|with|kept|is|was|at|on|of|by|not)\b"
-# Inside an unquoted path, allow multiple space-separated words within a directory segment
-# when followed by another `/...` segment (without crossing prose stop-words or delimiters).
-_DIR_WITH_SPACES = rf"{_SEG}(?: (?!{_STOP_WORDS}){_SEG})*(?=/)"
-_PATH_TAIL = rf"(?:{_DIR_WITH_SPACES}|{_SEG})(?:/(?:{_DIR_WITH_SPACES}|{_SEG}))*/?"
-
 # Single-pass masking regex:
 # - Group `url`: preserve http:// and https:// URLs untouched.
 # - Group `qpath`: quoted absolute Unix paths or file: URIs (may contain arbitrary spaces/Unicode).
-# - Group `furi`: unquoted file: URIs (file:/..., file:///..., including spaces before `/`).
-# - Group `apath`: unquoted absolute Unix paths (single or multi-slash like //Users/...).
+# - Group `colon_path`: unquoted absolute path or file: URI terminated by `:` (e.g. ConfigError
+#   `<abs path>: failed to read ...`), allowing arbitrary spaces/words inside the path.
+# - Group `furi` / `apath`: unquoted file: URI or absolute Unix path in free text (may contain
+#   spaces inside directory segments before `/`, or up to delimiter `;`, `,`, quotes, brackets).
+_SEG = r"[^\s'\"()\[\]{}<>,;:`/]+"
+_DIR_WITH_SPACES = rf"{_SEG}(?: {_SEG})*(?=/)"
+_PATH_TAIL = rf"(?:{_DIR_WITH_SPACES}|{_SEG})(?:/(?:{_DIR_WITH_SPACES}|{_SEG}))*/?"
+
 _MASK_RE = re.compile(
     rf"(?P<url>https?://[^\s'\"()\[\]{{}}<>,;`]+)"
     rf"|(?P<qpath>(?P<q>['\"])(?:file:/+|/+)(?:[^'\"\r\n]+)(?P=q))"
+    rf"|(?P<colon_path>(?<![A-Za-z0-9_.\-/])(?:file:/+|/+)[^:'\"\r\n;,()\[\]{{}}<>`]+(?=:))"
     rf"|(?P<furi>file:/+{_PATH_TAIL})"
     rf"|(?P<apath>(?<![A-Za-z0-9_.\-/])/+{_PATH_TAIL})"
 )
+_STANDALONE_PATH_RE = re.compile(r"^(?:file:/+|/+)[^'\"\r\n;,()\[\]{}<>`]+$")
 _QUERY_ERROR_MAP: dict[str, str] = {
     INDEX_UNAVAILABLE: "INDEX_UNAVAILABLE",
     DEADLINE_EXCEEDED: "DEADLINE_EXCEEDED",
@@ -90,13 +91,25 @@ def _replace_match(match: re.Match[str]) -> str:
     return "<path>"
 
 
-def mask_paths(text: str) -> str:
+def mask_paths(text: str, *, known_paths: Sequence[str | Path] = ()) -> str:
     """Replace absolute Unix paths and file: URIs in ``text`` with ``<path>``."""
     if not text:
         return text
-    cleaned = _MASK_RE.sub(_replace_match, text)
-    # Collapse any newlines so stderr and error messages remain strictly single-line.
-    return " ".join(cleaned.splitlines()).strip()
+    cleaned = " ".join(text.splitlines()).strip()
+    # 1. Exact scrubbing of caller-known paths (handles arbitrary spaces, stop-words, Unicode).
+    raw_known: list[str] = []
+    for item in known_paths:
+        s = str(item)
+        if s:
+            raw_known.append(s)
+    for kp in sorted(set(raw_known), key=len, reverse=True):
+        if kp in cleaned:
+            cleaned = cleaned.replace(kp, "<path>")
+    # 2. Whole-string absolute path or file: URI (e.g. "/Users/example/My Private File.md").
+    if _STANDALONE_PATH_RE.match(cleaned) and ": " not in cleaned:
+        return "<path>"
+    # 3. Structural regex masking for embedded paths/URIs.
+    return _MASK_RE.sub(_replace_match, cleaned)
 
 
 def _sanitize(value: Any) -> Any:
@@ -114,8 +127,10 @@ def _sanitize(value: Any) -> Any:
     return value
 
 
-def _error_response(role: str, code: str, message: str) -> AdapterResult:
-    masked = mask_paths(message)
+def _error_response(
+    role: str, code: str, message: str, *, known_paths: Sequence[str | Path] = ()
+) -> AdapterResult:
+    masked = mask_paths(message, known_paths=known_paths)
     exit_code = ERROR_CODE_TO_EXIT[code]
     payload: dict[str, Any] = {
         "role": role,
@@ -266,7 +281,8 @@ def run_explorer(
             clock=clock or _UtcClock(),
         )
     except ConfigError as exc:
-        return _error_response(role, "CONFIG_ERROR", str(exc))
+        known = [p for p in (config_dir, local_config) if p is not None]
+        return _error_response(role, "CONFIG_ERROR", str(exc), known_paths=known)
     except QueryError as exc:
         return _map_query_error(role, exc)
 
@@ -315,7 +331,8 @@ def run_planner(
             clock=clock or _UtcClock(),
         )
     except ConfigError as exc:
-        return _error_response(role, "CONFIG_ERROR", str(exc))
+        known = [p for p in (config_dir, local_config) if p is not None]
+        return _error_response(role, "CONFIG_ERROR", str(exc), known_paths=known)
     except QueryError as exc:
         return _map_query_error(role, exc)
 
@@ -368,7 +385,8 @@ def _verify_docs(
         cfg, layout, _ = _load_runtime(config_dir, local_config, need_ranker=False)
         ctx = _resolve_context(cfg, cwd=cwd, project=project)
     except ConfigError as exc:
-        return _error_response(role, "CONFIG_ERROR", str(exc))
+        known = [p for p in (config_dir, local_config) if p is not None]
+        return _error_response(role, "CONFIG_ERROR", str(exc), known_paths=known)
     except QueryError as exc:
         return _map_query_error(role, exc)
 
@@ -505,7 +523,8 @@ def run_auditor(
     try:
         raw = path.read_bytes()
     except OSError as exc:
-        return _error_response(role, "SOURCE_UNAVAILABLE", f"unable to read report: {exc}")
+        reason = exc.strerror or type(exc).__name__
+        return _error_response(role, "SOURCE_UNAVAILABLE", f"unable to read report: {reason}")
     try:
         report_text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
