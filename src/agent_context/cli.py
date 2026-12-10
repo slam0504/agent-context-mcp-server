@@ -411,6 +411,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 pass
             return 0
 
+    if arguments[:1] == ["workflow"]:
+        # Before heavy imports and argparse: read-only workflow adapter must not import
+        # writer/pipeline/hooks/mcp modules, and usage errors must map to exit 64.
+        from agent_context.workflow_adapter.entry import run as run_workflow
+
+        return run_workflow(arguments[1:], stdout=sys.stdout, stderr=sys.stderr)
+
     from agent_context.config.loader import ConfigError
     from agent_context.pipeline import DuplicateSourceRootIdError
     from agent_context.query.errors import QueryError
