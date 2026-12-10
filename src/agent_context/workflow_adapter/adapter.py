@@ -58,7 +58,7 @@ _CITATION_RE = re.compile(rf"\[{re.escape(AUDITOR_CITATION_PREFIX)}:([^\s\[\]/]+
 #    `<path>`. Because POSIX filenames may legally contain spaces, commas, quotes, brackets, or
 #    any non-NUL byte, fail-closed end-of-line truncation guarantees zero path leakage.
 _HTTP_URL_RE = re.compile(r"https?://[^\s'\"()\[\]{}<>,;`]+")
-_FAIL_CLOSED_PATH_RE = re.compile(r"(?:file:/+|(?<![\w.\-/])/+).*$")
+_FAIL_CLOSED_PATH_RE = re.compile(r"(?:file:/+|(?:^|(?<=[\s'\"`:=(\[{<]))/+).*$")
 _QUERY_ERROR_MAP: dict[str, str] = {
     INDEX_UNAVAILABLE: "INDEX_UNAVAILABLE",
     DEADLINE_EXCEEDED: "DEADLINE_EXCEEDED",
