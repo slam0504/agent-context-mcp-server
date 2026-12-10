@@ -33,17 +33,30 @@ def _assert_no_canonical_path_key(obj: object) -> None:
             _assert_no_canonical_path_key(item)
 
 
-def test_mask_paths_masks_absolute_and_preserves_relative() -> None:
+def test_mask_paths_masks_absolute_unicode_spaces_file_uri_and_preserves_relative() -> None:
     sample = (
-        "Failed reading /Users/example/secret/file.yaml and /private/tmp/run-1/db.sqlite3; "
+        "Failed reading /Users/example/secret/file.yaml, '/Users/example/My Docs/a b.yaml', "
+        "/不存在/私密報告.md, file:///Users/example/secret.yaml and /private/tmp/run-1/db.sqlite3; "
         "kept approved-memory/global-style.md and notes/sub/doc.md"
     )
     masked = adapter.mask_paths(sample)
     assert "/Users/example" not in masked
     assert "/private/tmp" not in masked
+    assert "/不存在" not in masked
+    assert "私密報告.md" not in masked
+    assert "My Docs" not in masked
+    assert "file://" not in masked
     assert "<path>" in masked
     assert "approved-memory/global-style.md" in masked
     assert "notes/sub/doc.md" in masked
+
+
+def test_extract_citations_requires_id_slash_path_and_dedupes() -> None:
+    text = (
+        "[ac:invalid] [ac:/abs.md] [other:root/a.md] "
+        "[ac:root/b.md] [ac:root/b.md] [ac:root/a.md]"
+    )
+    assert adapter.extract_citations(text) == ["root/b.md", "root/a.md"]
 
 
 def _with_ranker(indexed_project):
@@ -253,7 +266,7 @@ def test_auditor_no_citations_mixed_citations_missing_and_non_utf8(
     assert len(body_m["payload"]["checked"]) == 1
     assert [f["code"] for f in body_m["payload"]["failures"]] == ["DOC_SUPERSEDED"]
 
-    # 3. Missing report -> SOURCE_UNAVAILABLE (2) and path masked
+    # 3. Missing report (ASCII and Unicode) -> SOURCE_UNAVAILABLE (2) and path masked
     missing_report = tmp_path / "does-not-exist.md"
     code_miss, body_miss, err_miss = adapter.run_auditor(
         missing_report,
@@ -265,6 +278,16 @@ def test_auditor_no_citations_mixed_citations_missing_and_non_utf8(
     assert err_miss is not None and err_miss.startswith("SOURCE_UNAVAILABLE:")
     assert str(tmp_path) not in err_miss
     assert str(tmp_path) not in json.dumps(body_miss)
+
+    code_uni, body_uni, err_uni = adapter.run_auditor(
+        "/不存在/私密報告.md",
+        config_dir=indexed_project.config_dir,
+        local_config=indexed_project.local_config,
+        clock=clock,
+    )
+    assert code_uni == EXIT_RESOURCE_UNAVAILABLE
+    assert err_uni is not None and "/不存在" not in err_uni and "私密報告.md" not in err_uni
+    assert "/不存在" not in json.dumps(body_uni, ensure_ascii=False)
 
     # 4. Non-UTF-8 report -> CORPUS_PARSE_ERROR (3)
     bad_utf8 = tmp_path / "binary.md"

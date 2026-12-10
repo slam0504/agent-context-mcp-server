@@ -47,13 +47,17 @@ from agent_context.workflow_adapter.contract import (
 AdapterResult = tuple[int, dict[str, Any], str | None]
 
 _BUILDER_GET_MAX_CHARS = 256
-_CITATION_RE = re.compile(rf"\[{re.escape(AUDITOR_CITATION_PREFIX)}:([^\s\[\]]+?)\]")
+# Strictly requires `[ac:ID/PATH]` (non-empty ID, `/`, non-empty PATH, no whitespace or brackets).
+_CITATION_RE = re.compile(rf"\[{re.escape(AUDITOR_CITATION_PREFIX)}:([^\s\[\]/]+/[^\s\[\]]+?)\]")
 
-# Matches absolute Unix paths (e.g. /Users/..., /private/var/..., /tmp/foo, /etc/hosts)
-# when preceded by start-of-string or a delimiter, without matching relative paths like
-# `notes/a.md` or `SRC_ID/REL_PATH` or URL schemes like `https://...`.
+# 1. file:// URIs (quoted or unquoted, including Unicode).
+_FILE_URI_RE = re.compile(r"file://[^\s'\"()\[\]{}<>,;`]+")
+# 2. Quoted absolute Unix paths (may include spaces and Unicode).
+_QUOTED_ABS_PATH_RE = re.compile(r"""(['"])(/[^'"\r\n]+)\1""")
+# 3. Unquoted absolute Unix paths (supports Unicode; avoids relative paths like notes/a.md
+#    and URL schemes like https://... via negative lookbehind).
 _ABS_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_.\-/:])/(?:[A-Za-z0-9._@+\-]+(?:/[A-Za-z0-9._@+\-]*)*)"
+    r"(?<![A-Za-z0-9_.\-/:])/(?:[^\s'\"()\[\]{}<>,;:`/]+(?:/[^\s'\"()\[\]{}<>,;:`/]*)*)"
 )
 _QUERY_ERROR_MAP: dict[str, str] = {
     INDEX_UNAVAILABLE: "INDEX_UNAVAILABLE",
@@ -69,10 +73,12 @@ class _UtcClock:
 
 
 def mask_paths(text: str) -> str:
-    """Replace absolute Unix paths in ``text`` with ``<path>`` while preserving relative paths."""
+    """Replace absolute Unix paths and file:// URIs in ``text`` with ``<path>``."""
     if not text:
         return text
-    cleaned = _ABS_PATH_RE.sub("<path>", text)
+    cleaned = _FILE_URI_RE.sub("<path>", text)
+    cleaned = _QUOTED_ABS_PATH_RE.sub(r"\1<path>\1", cleaned)
+    cleaned = _ABS_PATH_RE.sub("<path>", cleaned)
     # Collapse any newlines so stderr and error messages remain strictly single-line.
     return " ".join(cleaned.splitlines()).strip()
 
