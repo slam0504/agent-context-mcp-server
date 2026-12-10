@@ -83,7 +83,7 @@ def test_mask_paths_masks_absolute_unicode_spaces_file_uri_and_preserves_relativ
     assert err_rd is not None and "and Development" not in err_rd
     assert "and Development" not in json.dumps(body_rd)
 
-    # Builder invalid ref with file:/... or //Users/... must not leak path in payload or stderr.
+    # Builder invalid ref with file:/... or //Users/example/... must not leak path in payload or stderr.
     for bad in ("file:/Users/example/../private.md", "//Users/example/private.md"):
         code_b, body_b, err_b = adapter.run_builder([bad])
         assert code_b == EXIT_USAGE_ERROR

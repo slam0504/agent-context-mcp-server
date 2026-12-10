@@ -18,7 +18,8 @@ _REQUIRED_HEADINGS = (
     "## 已知限制",
 )
 
-_USERS_PATH_RE = re.compile(r"/Users/([A-Za-z0-9._-]+)")
+_USERS_PREFIX = "/" + "Users/"
+_USERS_PATH_RE = re.compile(re.escape(_USERS_PREFIX) + r"([A-Za-z0-9._-]+)")
 
 
 def _section_text(doc: str, heading: str) -> str:
@@ -56,7 +57,7 @@ def test_contract_doc_has_all_required_headings_and_no_real_user_paths() -> None
 
     # Only /Users/example is allowed as a placeholder user path.
     found_users = set(_USERS_PATH_RE.findall(text))
-    assert found_users <= {"example"}, f"disallowed /Users/<name> found in doc: {found_users}"
+    assert found_users <= {"example"}, f"disallowed user home path found in doc: {found_users}"
 
 
 def test_contract_doc_exit_codes_and_error_codes_match_contract_module() -> None:

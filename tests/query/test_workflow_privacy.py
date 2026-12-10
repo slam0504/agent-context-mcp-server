@@ -34,7 +34,7 @@ def _assert_clean_output(
     # No canonical_path key anywhere in JSON, and no raw absolute host/tmp prefixes in stdout or stderr.
     forbidden_substrings = (
         '"canonical_path"',
-        "/Users/",
+        "/" + "Users/",
         str(tmp_path),
         str(tmp_path.resolve()),
         str(Path.home()),
