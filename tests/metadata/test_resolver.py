@@ -1,6 +1,6 @@
 from hypothesis import given, strategies as st
 
-from agent_context.config.models import DocumentOverride, SourceKindPolicy
+from agent_context.config.models import DocumentOverride, SourceKindPolicy, StatusMapping
 from agent_context.metadata.enums import (
     AUTHORITY_TRUST,
     RESTRICTIVENESS,
@@ -153,6 +153,113 @@ def test_status_maps_to_lifecycle_via_status_map():
     resolver = PolicyResolver({"claude_auto_memory": policy})
     resolved = resolver.resolve(_input(fm_data={"status": "superseded"}))
     assert resolved.lifecycle == Lifecycle.SUPERSEDED
+
+
+def test_claude_auto_memory_status_approved_remains_lifecycle_unknown():
+    status_map = {"approved": StatusMapping(review_state="approved", lifecycle=None)}
+    policy = _policy(status_map=status_map, default_lifecycle=None)
+    resolver = PolicyResolver({"claude_auto_memory": policy})
+    resolved = resolver.resolve(_input(fm_data={"status": "approved"}))
+    assert resolved.review_state == "approved"
+    assert resolved.lifecycle == Lifecycle.UNKNOWN
+
+
+def _approved_policy(**overrides):
+    status_map = {
+        "approved": StatusMapping(review_state="approved", lifecycle=None),
+        "review": StatusMapping(review_state="review", lifecycle=None),
+        "rejected": StatusMapping(review_state="rejected", lifecycle=None),
+        "active": StatusMapping(review_state=None, lifecycle=Lifecycle.ACTIVE),
+        "superseded": StatusMapping(review_state=None, lifecycle=Lifecycle.SUPERSEDED),
+        "deprecated": StatusMapping(review_state=None, lifecycle=Lifecycle.SUPERSEDED),
+    }
+    base = dict(
+        source_kind="approved_memory",
+        authority_ceiling=Authority.APPROVED,
+        default_authority=Authority.APPROVED,
+        default_scope=Scope.GLOBAL,
+        default_policy=RetrievalPolicy.AUTO_BODY,
+        include_globs=("*.md",),
+        exclude_globs=(),
+        status_map=status_map,
+        max_file_bytes=1_048_576,
+        chunked=False,
+        default_lifecycle=Lifecycle.ACTIVE,
+    )
+    base.update(overrides)
+    return SourceKindPolicy(**base)
+
+
+def test_approved_memory_without_status_resolves_lifecycle_active():
+    policy = _approved_policy()
+    resolver = PolicyResolver({"approved_memory": policy})
+    resolved = resolver.resolve(_input(policy_kind="approved_memory", root_is_canonical=True))
+    assert resolved.lifecycle == Lifecycle.ACTIVE
+    assert resolved.metadata_basis["lifecycle"] == MetadataLayer.ADAPTER_RULE
+    assert resolved.effective_retrieval_policy == RetrievalPolicy.AUTO_BODY
+
+
+def test_approved_memory_status_approved_resolves_lifecycle_active():
+    policy = _approved_policy()
+    resolver = PolicyResolver({"approved_memory": policy})
+    resolved = resolver.resolve(
+        _input(policy_kind="approved_memory", fm_data={"status": "approved"}, root_is_canonical=True)
+    )
+    assert resolved.review_state == "approved"
+    assert resolved.lifecycle == Lifecycle.ACTIVE
+    assert resolved.metadata_basis["lifecycle"] == MetadataLayer.ADAPTER_RULE
+    assert resolved.effective_retrieval_policy == RetrievalPolicy.AUTO_BODY
+
+
+def test_approved_memory_status_superseded_and_deprecated_are_superseded_and_manual_only():
+    policy = _approved_policy()
+    resolver = PolicyResolver({"approved_memory": policy})
+    for status in ("superseded", "deprecated"):
+        resolved = resolver.resolve(
+            _input(policy_kind="approved_memory", fm_data={"status": status}, root_is_canonical=True)
+        )
+        assert resolved.lifecycle == Lifecycle.SUPERSEDED
+        assert resolved.effective_retrieval_policy == RetrievalPolicy.MANUAL_ONLY
+
+
+def test_approved_memory_review_rejected_or_unknown_status_stays_unknown():
+    policy = _approved_policy()
+    resolver = PolicyResolver({"approved_memory": policy})
+    for status in ("review", "rejected", "made-up-status", 123):
+        resolved = resolver.resolve(
+            _input(policy_kind="approved_memory", fm_data={"status": status}, root_is_canonical=True)
+        )
+        assert resolved.lifecycle == Lifecycle.UNKNOWN
+
+
+def test_explicit_frontmatter_lifecycle_superseded_overrides_default_lifecycle():
+    policy = _approved_policy()
+    resolver = PolicyResolver({"approved_memory": policy})
+    for fm_data in ({"lifecycle": "superseded"}, {"status": "approved", "lifecycle": "superseded"}):
+        resolved = resolver.resolve(
+            _input(policy_kind="approved_memory", fm_data=fm_data, root_is_canonical=True)
+        )
+        assert resolved.lifecycle == Lifecycle.SUPERSEDED
+        assert resolved.metadata_basis["lifecycle"] == MetadataLayer.FRONTMATTER
+        assert resolved.effective_retrieval_policy == RetrievalPolicy.MANUAL_ONLY
+
+
+def test_override_lifecycle_takes_precedence_over_default_lifecycle():
+    policy = _approved_policy()
+    resolver = PolicyResolver({"approved_memory": policy})
+    override = DocumentOverride(
+        source_root_id="r",
+        relative_path="d.md",
+        authority=None,
+        lifecycle=Lifecycle.COMPLETED,
+        scope=None,
+        retrieval_policy=None,
+    )
+    resolved = resolver.resolve(
+        _input(policy_kind="approved_memory", override=override, root_is_canonical=True)
+    )
+    assert resolved.lifecycle == Lifecycle.COMPLETED
+    assert resolved.metadata_basis["lifecycle"] == MetadataLayer.OVERRIDE
 
 
 def test_status_produces_review_state_but_not_lifecycle_by_itself():

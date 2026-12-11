@@ -3,6 +3,7 @@ approved_memory:
   default_authority: approved
   default_scope: global
   default_policy: auto-body
+  default_lifecycle: active
   include_globs:
     - "*.md"
   exclude_globs: []

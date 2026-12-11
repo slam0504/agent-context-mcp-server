@@ -4,7 +4,8 @@ import pytest
 import yaml
 
 from agent_context.adapters.base import safe_walk
-from agent_context.config.loader import load_config
+from agent_context.config.loader import ConfigError, load_config
+from agent_context.metadata.enums import Lifecycle
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = REPO_ROOT / "config"
@@ -103,3 +104,49 @@ def test_shipped_config_loads_with_a_minimal_local_config(tmp_path):
 def test_shipped_sources_local_example_is_valid_yaml_with_expected_top_level_keys():
     data = yaml.safe_load((CONFIG_DIR / "sources.local.example.yaml").read_text(encoding="utf-8"))
     assert {"roots", "scan_roots", "discovered_sources", "wake", "state_dir", "db_path"} <= data.keys()
+
+
+def _write_minimal_local_config(tmp_path: Path) -> Path:
+    local_config = {
+        "roots": [
+            {
+                "source_root_id": "approved-memory",
+                "kind": "approved_memory",
+                "path": str(tmp_path / "approved"),
+                "canonical": True,
+                "required": True,
+            },
+        ],
+        "scan_roots": [],
+        "discovered_sources": [],
+        "wake": {},
+        "state_dir": str(tmp_path / "state"),
+        "db_path": str(tmp_path / "state" / "index.db"),
+    }
+    local_path = tmp_path / "sources.local.yaml"
+    local_path.write_text(yaml.safe_dump(local_config, sort_keys=False), encoding="utf-8")
+    return local_path
+
+
+def test_shipped_source_policies_only_approved_memory_has_default_lifecycle_active(tmp_path):
+    local_path = _write_minimal_local_config(tmp_path)
+    config = load_config(CONFIG_DIR, local_path)
+    assert config.policies["approved_memory"].default_lifecycle == Lifecycle.ACTIVE
+    for kind, policy in config.policies.items():
+        if kind != "approved_memory":
+            assert policy.default_lifecycle is None, kind
+
+
+def test_loader_rejects_invalid_default_lifecycle_enum(tmp_path):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    policies = yaml.safe_load((CONFIG_DIR / "source-policies.yaml").read_text(encoding="utf-8"))
+    policies["approved_memory"]["default_lifecycle"] = "bogus-lifecycle"
+    (config_dir / "source-policies.yaml").write_text(yaml.safe_dump(policies, sort_keys=False), encoding="utf-8")
+    (config_dir / "metadata-overrides.yaml").write_text(
+        yaml.safe_dump({"documents": {}, "project_aliases": {"claude_project_slug": {}}}),
+        encoding="utf-8",
+    )
+    local_path = _write_minimal_local_config(tmp_path)
+    with pytest.raises(ConfigError, match="invalid Lifecycle value"):
+        load_config(config_dir, local_path)
