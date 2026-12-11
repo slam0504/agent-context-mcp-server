@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import threading
 from pathlib import Path
 
 import pytest
@@ -185,6 +186,119 @@ def test_open_reader_rejects_schema_version_mismatch(tmp_path):
 
     with pytest.raises(schema.SchemaMismatchError):
         schema.open_reader(db_path)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["arbitrary_bytes", "empty_file", "truncated_wal_header", "foreign_delete_sqlite", "foreign_wal_sqlite"],
+)
+def test_open_reader_rejects_foreign_or_truncated_files_without_creating_sidecars(tmp_path, kind):
+    db_path = tmp_path / "foreign.db"
+    if kind == "arbitrary_bytes":
+        db_path.write_bytes(b"not an sqlite database\n" * 16)
+    elif kind == "empty_file":
+        db_path.write_bytes(b"")
+    elif kind == "truncated_wal_header":
+        seed = _fresh_db(tmp_path)
+        db_path.write_bytes(seed.read_bytes()[:100])
+        seed.unlink()
+    else:
+        journal_mode = "WAL" if kind == "foreign_wal_sqlite" else "DELETE"
+        conn = sqlite3.connect(str(db_path), isolation_level=None)
+        conn.execute(f"PRAGMA journal_mode={journal_mode}")
+        conn.execute("CREATE TABLE other (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO other VALUES (1)")
+        conn.close()
+
+    before = {
+        p.name: (p.stat().st_mtime_ns, p.read_bytes())
+        for p in sorted(tmp_path.iterdir())
+    }
+    assert sorted(before) == [db_path.name]
+
+    with pytest.raises(schema.SchemaMismatchError) as excinfo:
+        schema.open_reader(db_path)
+    assert excinfo.value.found is None
+
+    after = {
+        p.name: (p.stat().st_mtime_ns, p.read_bytes())
+        for p in sorted(tmp_path.iterdir())
+    }
+    assert after == before
+
+
+def test_open_reader_succeeds_when_meta_only_exists_in_wal_with_sidecars(tmp_path):
+    db_path = tmp_path / "index.db"
+    writer = sqlite3.connect(str(db_path), isolation_level=None)
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("BEGIN IMMEDIATE")
+        schema.create_schema(writer)
+        writer.commit()
+
+        reader = schema.open_reader(db_path)
+        try:
+            assert schema.read_meta(reader)["schema_version"] == schema.SCHEMA_VERSION
+            with pytest.raises(sqlite3.OperationalError):
+                reader.execute("INSERT INTO source_roots (source_root_id, kind) VALUES ('x', 'y')")
+        finally:
+            reader.close()
+    finally:
+        writer.close()
+
+
+def test_open_reader_succeeds_under_concurrent_wal_writes_and_passive_checkpoints(tmp_path):
+    db_path = _fresh_db(tmp_path)
+    stop_ev = threading.Event()
+    ready_ev = threading.Event()
+    writer_errors: list[BaseException] = []
+
+    def _writer() -> None:
+        iteration = 0
+        try:
+            while not stop_ev.is_set():
+                iteration += 1
+                w = schema.open_writer(db_path)
+                try:
+                    w.execute("BEGIN IMMEDIATE")
+                    w.execute("DELETE FROM chunks")
+                    for j in range(40):
+                        w.execute(
+                            "INSERT INTO chunks (source_root_id, relative_path, ordinal, heading_path, text, start_line, end_line) "
+                            "VALUES ('s', ?, ?, '[]', ?, 1, 2)",
+                            (f"doc-{j}.md", iteration, f"concurrent wal checkpoint text rev {iteration} doc {j} " * 5),
+                        )
+                    w.execute("UPDATE meta SET index_generation = ?", (iteration,))
+                    w.commit()
+                    w.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                finally:
+                    w.close()
+                if iteration == 1:
+                    ready_ev.set()
+        except BaseException as exc:
+            writer_errors.append(exc)
+            ready_ev.set()
+
+    thread = threading.Thread(target=_writer, daemon=True)
+    thread.start()
+    try:
+        assert ready_ev.wait(timeout=10.0)
+        for _ in range(150):
+            assert not writer_errors, f"writer failed: {writer_errors!r}"
+            reader = schema.open_reader(db_path)
+            try:
+                reader.execute("BEGIN")
+                meta = schema.read_meta(reader)
+                assert meta["schema_version"] == schema.SCHEMA_VERSION
+                reader.execute("SELECT COUNT(*) FROM chunks").fetchone()
+                reader.execute("ROLLBACK")
+            finally:
+                reader.close()
+    finally:
+        stop_ev.set()
+        thread.join(timeout=10.0)
+    assert not writer_errors
 
 
 def test_create_schema_sets_initial_meta_row(tmp_path):

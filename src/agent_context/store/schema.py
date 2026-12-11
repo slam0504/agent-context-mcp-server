@@ -208,6 +208,21 @@ def open_writer(db_path: Path, *, allow_older_for_rebuild: bool = False) -> sqli
     raise SchemaMismatchError(found, SCHEMA_VERSION)
 
 
+def _has_wal_sidecars(db_path: Path) -> bool:
+    return (
+        db_path.with_name(db_path.name + "-wal").exists()
+        or db_path.with_name(db_path.name + "-shm").exists()
+    )
+
+
+def _stat_signature(db_path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(db_path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
 def open_reader(db_path: Path) -> sqlite3.Connection:
     """Open a strictly read-only connection: mode=ro URI plus PRAGMA query_only=ON as a
     second, independent guard against any write even if mode=ro were ever bypassed.
@@ -216,9 +231,12 @@ def open_reader(db_path: Path) -> sqlite3.Connection:
     never migrates a reader's view of the schema. Only then does it verify the on-disk
     journal is WAL (writer's responsibility to have created), else JournalModeError.
 
-    Opens in two phases. The first, on an immutable connection, only decides whether the
-    main database image is one of ours, so a foreign file is rejected without this module
-    leaving anything next to it. The second is the mode=ro connection that is returned.
+    Opens in two phases when no -wal/-shm sidecars are present. The first, on an immutable
+    connection, decides whether an at-rest database image is one of ours without creating
+    sidecars next to a foreign file. When -wal/-shm sidecars are already active (or appear
+    during the probe), the WAL-aware mode=ro connection decides, because an immutable
+    connection ignores the WAL and can see a mid-checkpoint or uncheckpointed main image as
+    malformed.
 
     Uses the same Path.resolve().as_uri() encoding as open_writer(): db_path is never
     interpolated into the URI string raw.
@@ -226,29 +244,41 @@ def open_reader(db_path: Path) -> sqlite3.Connection:
     base_uri = db_path.resolve().as_uri()
     # A mode=ro connection to a WAL-mode file creates -shm and -wal beside it whenever the
     # directory is writable, even if it only reads, and a rejected foreign file must be left
-    # exactly as found. An immutable connection never creates or consults sidecars, but it
-    # also ignores the WAL, so it can only answer "does the main image carry our meta?" --
-    # never which schema_version is current -- and is never the connection returned.
-    identity_probe = sqlite3.connect(f"{base_uri}?mode=ro&immutable=1", uri=True, isolation_level=None)
-    try:
-        carries_our_meta = _read_schema_version(identity_probe) is not None
-    finally:
-        identity_probe.close()
-    if not carries_our_meta:
+    # exactly as found. An immutable connection never creates or consults sidecars, so it
+    # protects at-rest foreign files; however, when a writer has active WAL sidecars or is
+    # checkpointing, reading the main file with immutable=1 bypasses locking and the WAL
+    # (which can fail with DatabaseError or miss an uncheckpointed meta table).
+    for attempt in range(2):
+        if _has_wal_sidecars(db_path):
+            break
+        before_sig = _stat_signature(db_path)
+        identity_probe = sqlite3.connect(f"{base_uri}?mode=ro&immutable=1", uri=True, isolation_level=None)
+        try:
+            carries_our_meta = _read_schema_version(identity_probe) is not None
+        finally:
+            identity_probe.close()
+        if carries_our_meta or _has_wal_sidecars(db_path):
+            break
+        after_sig = _stat_signature(db_path)
+        if attempt == 0 and before_sig != after_sig:
+            continue
         raise SchemaMismatchError(None, SCHEMA_VERSION)
 
     conn = sqlite3.connect(f"{base_uri}?mode=ro", uri=True, isolation_level=None)
-    conn.execute("PRAGMA query_only=ON")
-    # The version comes first: a file that is not ours must be reported as such, not as a
-    # journal problem. Neither step writes to the file.
-    found = _read_schema_version(conn)
-    if found != SCHEMA_VERSION:
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        # The version comes first: a file that is not ours must be reported as such, not as a
+        # journal problem. Neither step writes to the file.
+        found = _read_schema_version(conn)
+        if found != SCHEMA_VERSION:
+            raise SchemaMismatchError(found, SCHEMA_VERSION)
+        row = conn.execute("PRAGMA journal_mode").fetchone()
+        journal_mode = row[0] if row is not None else None
+        if str(journal_mode).lower() != "wal":
+            raise JournalModeError(f"index database is not in WAL journal mode (found {journal_mode!r})")
+    except BaseException:
         conn.close()
-        raise SchemaMismatchError(found, SCHEMA_VERSION)
-    journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
-    if str(journal_mode).lower() != "wal":
-        conn.close()
-        raise JournalModeError(f"index database is not in WAL journal mode (found {journal_mode!r})")
+        raise
     return conn
 
 
