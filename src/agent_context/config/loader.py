@@ -289,7 +289,7 @@ _REQUIRED_POLICY_FIELDS = (
     "authority_ceiling", "default_authority", "default_scope", "default_policy",
     "include_globs", "exclude_globs", "max_file_bytes", "chunked",
 )
-_KNOWN_POLICY_FIELDS = frozenset({*_REQUIRED_POLICY_FIELDS, "status_map"})
+_KNOWN_POLICY_FIELDS = frozenset({*_REQUIRED_POLICY_FIELDS, "status_map", "default_lifecycle"})
 _KNOWN_STATUS_MAP_ENTRY_FIELDS = frozenset({"review_state", "lifecycle"})
 
 
@@ -348,6 +348,9 @@ def _parse_policies(data: Mapping[str, Any]) -> dict[str, SourceKindPolicy]:
                 _required_field(fields, "max_file_bytes", f"{source_kind}.max_file_bytes"), f"{source_kind}.max_file_bytes", minimum=1
             ),
             chunked=_require_bool(_required_field(fields, "chunked", f"{source_kind}.chunked"), f"{source_kind}.chunked"),
+            default_lifecycle=_optional_enum(
+                fields.get("default_lifecycle"), Lifecycle, f"source-policies.yaml: {source_kind}.default_lifecycle"
+            ),
         )
         if AUTHORITY_TRUST[policy.default_authority] > AUTHORITY_TRUST[policy.authority_ceiling]:
             raise ConfigError(

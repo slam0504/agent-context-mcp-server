@@ -43,6 +43,7 @@ class SourceKindPolicy:
     status_map: Mapping[str, StatusMapping]
     max_file_bytes: int
     chunked: bool
+    default_lifecycle: Lifecycle | None = None
 
 
 @dataclass(frozen=True)

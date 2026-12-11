@@ -182,12 +182,17 @@ class PolicyResolver:
             authority = Authority.UNKNOWN
 
         status_key = _valid_status_key(fm_data, quality_issues)
+        review_state = _review_state(status_key, policy.status_map)
         fm_lifecycle = _frontmatter_lifecycle(fm_data, status_key, policy.status_map, quality_issues)
         override_lifecycle = inp.override.lifecycle if inp.override else None
         if fm_lifecycle is not None:
             lifecycle, lifecycle_basis = fm_lifecycle, MetadataLayer.FRONTMATTER
         elif override_lifecycle is not None:
             lifecycle, lifecycle_basis = override_lifecycle, MetadataLayer.OVERRIDE
+        elif policy.default_lifecycle is not None and (
+            fm_data.get("status") is None or review_state == "approved"
+        ):
+            lifecycle, lifecycle_basis = policy.default_lifecycle, MetadataLayer.ADAPTER_RULE
         else:
             lifecycle, lifecycle_basis = Lifecycle.UNKNOWN, MetadataLayer.ADAPTER_RULE
         metadata_basis["lifecycle"] = lifecycle_basis
@@ -210,8 +215,6 @@ class PolicyResolver:
             RetrievalPolicy, "retrieval_policy", quality_issues,
         )
         metadata_basis["retrieval_policy"] = policy_basis
-
-        review_state = _review_state(status_key, policy.status_map)
 
         running = configured_policy
         adjustments: list[PolicyAdjustment] = []
