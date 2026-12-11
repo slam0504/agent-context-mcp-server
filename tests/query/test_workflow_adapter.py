@@ -9,7 +9,8 @@ import pytest
 
 from agent_context.query.errors import DEADLINE_EXCEEDED, QueryError
 from agent_context.runtime import pending
-from tests.query.conftest import SHIPPED_CONFIG
+from agent_context.store import sync
+from tests.query.conftest import SHIPPED_CONFIG, _doc
 from agent_context.workflow_adapter import adapter
 from agent_context.workflow_adapter.contract import (
     EXIT_CONFIG_ERROR,
@@ -210,6 +211,64 @@ def test_planner_splits_constraints_and_all_exclude_reasons(indexed_project, clo
         "lifecycle_inactive",
         "policy_excluded",
     }
+
+
+def test_planner_regression_approved_memory_without_status_and_status_approved(indexed_project, clock) -> None:
+    _with_ranker(indexed_project)
+    # Write an approved_memory document with explicit `status: approved` and one with `status: review`, then reconcile.
+    (indexed_project.approved_dir / "approved-status.md").write_text(
+        _doc("approved-status", "Approved status release gate must pass before merge.\n", status="approved"),
+        encoding="utf-8",
+    )
+    (indexed_project.approved_dir / "review-status.md").write_text(
+        _doc("review-status", "Pending review release gate draft awaiting signoff.\n", status="review"),
+        encoding="utf-8",
+    )
+    result = sync.reconcile(indexed_project.config)
+    assert result.outcome == "succeeded", result
+
+    # 1. approved_memory without status (`global-style.md`) enters `constraints`.
+    code_no_status, body_no_status, err_no_status = adapter.run_planner(
+        "reviewable commits",
+        config_dir=indexed_project.config_dir,
+        local_config=indexed_project.local_config,
+        clock=clock,
+    )
+    assert code_no_status == EXIT_OK
+    assert err_no_status is None
+    no_status_constraints = {h["relative_path"]: h for h in body_no_status["payload"]["constraints"]}
+    assert "global-style.md" in no_status_constraints
+    assert no_status_constraints["global-style.md"]["authority"] == "approved"
+    assert no_status_constraints["global-style.md"]["lifecycle"] == "active"
+
+    # 2. approved_memory with `status: approved` (`approved-status.md`) enters `constraints`;
+    #    `status: review` (`review-status.md`) enters `excluded` with `lifecycle_inactive`.
+    code_approved, body_approved, err_approved = adapter.run_planner(
+        "release gate",
+        config_dir=indexed_project.config_dir,
+        local_config=indexed_project.local_config,
+        clock=clock,
+    )
+    assert code_approved == EXIT_OK
+    assert err_approved is None
+    approved_constraints = {h["relative_path"]: h for h in body_approved["payload"]["constraints"]}
+    approved_excluded = {h["relative_path"]: h["reason"] for h in body_approved["payload"]["excluded"]}
+    assert "approved-status.md" in approved_constraints
+    assert approved_constraints["approved-status.md"]["authority"] == "approved"
+    assert approved_constraints["approved-status.md"]["lifecycle"] == "active"
+    assert "review-status.md" not in approved_constraints
+    assert approved_excluded.get("review-status.md") == "lifecycle_inactive"
+
+    # 3. excluded-note.md (policy_excluded) never enters `constraints`.
+    code_excl, body_excl, err_excl = adapter.run_planner(
+        "Leaked scratch text",
+        config_dir=indexed_project.config_dir,
+        local_config=indexed_project.local_config,
+        clock=clock,
+    )
+    assert code_excl == EXIT_OK
+    assert err_excl is None
+    assert "excluded-note.md" not in {h["relative_path"] for h in body_excl["payload"]["constraints"]}
 
 
 def test_builder_pass_not_found_superseded_not_representative_and_invalid_ref(
