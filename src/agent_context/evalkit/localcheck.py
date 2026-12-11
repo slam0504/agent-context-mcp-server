@@ -197,10 +197,10 @@ def _check_sidecars(dataset_dir: Path) -> CheckItem:
 
 
 def _is_safe_relative_posix(name: str) -> bool:
-    if not isinstance(name, str) or not name:
+    if not isinstance(name, str) or not name or name == ".":
         return False
     pure = PurePosixPath(name)
-    return not pure.is_absolute() and ".." not in pure.parts
+    return bool(pure.parts) and not pure.is_absolute() and ".." not in pure.parts
 
 
 def _check_manifest_integrity(dataset_dir: Path) -> tuple[CheckItem, int]:
@@ -261,17 +261,23 @@ def _check_manifest_integrity(dataset_dir: Path) -> tuple[CheckItem, int]:
     return CheckItem(name="manifest_integrity", passed=passed, detail=detail, errors=tuple(errors)), verified
 
 
-def _resolve_git_root(dataset_dir: Path, repo_root: Path | None) -> Path | None:
+def _resolve_git_root(dataset_dir: Path, repo_root: Path | None) -> tuple[Path | None, str | None]:
     if repo_root is not None:
-        resolved = repo_root.resolve()
-        if resolved.is_dir() and (resolved / ".git").exists():
-            return resolved
-        return None
+        try:
+            resolved = repo_root.resolve()
+        except OSError as exc:
+            return None, f"cannot resolve specified repo_root {repo_root}: {exc}"
+        if not resolved.exists() or not resolved.is_dir():
+            return None, f"specified repo_root does not exist or is not a directory: {repo_root}"
+        if not (resolved / ".git").exists():
+            return None, f"specified repo_root is not a git repository (missing .git): {repo_root}"
+        return resolved, None
+
     ds_resolved = dataset_dir.resolve()
     for candidate in (ds_resolved, *ds_resolved.parents):
         if (candidate / ".git").exists():
-            return candidate
-    return None
+            return candidate, None
+    return None, f"no git repository found for dataset (searched upward from {ds_resolved})"
 
 
 def _run_git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -285,14 +291,16 @@ def _run_git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _check_git_isolation(dataset_dir: Path, repo_root: Path | None) -> tuple[CheckItem, bool, str | None]:
-    git_root = _resolve_git_root(dataset_dir, repo_root)
-    if git_root is None:
-        return CheckItem(name="git_isolation", passed=True, detail="skipped: no git repository found"), False, None
+    git_root, resolve_err = _resolve_git_root(dataset_dir, repo_root)
+    if resolve_err is not None or git_root is None:
+        err = resolve_err or "no git repository found for dataset"
+        return CheckItem(name="git_isolation", passed=False, detail=err, errors=(err,)), False, None
 
     ds_resolved = dataset_dir.resolve()
     if not ds_resolved.is_relative_to(git_root):
+        err = f"dataset path {ds_resolved} is outside repo_root {git_root}"
         return (
-            CheckItem(name="git_isolation", passed=True, detail="skipped: dataset is outside repo_root"),
+            CheckItem(name="git_isolation", passed=False, detail=err, errors=(err,)),
             False,
             str(git_root),
         )
@@ -368,7 +376,7 @@ def check_local_dataset(
     }
     return LocalCheckReport(
         dataset=str(dataset),
-        passed=not errors,
+        passed=all(item.passed for item in checks) and not errors,
         checks=checks,
         errors=errors,
         stats=stats,

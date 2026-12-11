@@ -252,42 +252,64 @@ def _init_git_repo(repo_dir: Path, *, gitignore: str | None = "eval/local/\n") -
         subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True, text=True)
 
 
+def _build_git_dataset(
+    root: Path,
+    *,
+    dataset_name: str = "ds",
+    gitignore: str | None = "eval/local/\n",
+    cases: list[dict[str, Any]] | None = None,
+    with_raw: bool = True,
+    with_results: bool = False,
+) -> tuple[Path, Path]:
+    repo_dir = root / "repo"
+    _init_git_repo(repo_dir, gitignore=gitignore)
+    ds = _build_valid_dataset(
+        repo_dir / "eval" / "local" / dataset_name,
+        cases=cases,
+        with_raw=with_raw,
+        with_results=with_results,
+    )
+    return repo_dir, ds
+
+
 def test_valid_dataset_passes_with_raw_and_results(tmp_path: Path) -> None:
-    ds = _build_valid_dataset(tmp_path / "ds", with_raw=True, with_results=True)
-    report = check_local_dataset(ds, repo_root=tmp_path)
+    repo, ds = _build_git_dataset(tmp_path, with_raw=True, with_results=True)
+    report = check_local_dataset(ds)
     assert report.passed is True, report.errors
     assert report.errors == []
     assert report.stats["positive_cases"] == 20
     assert report.stats["auto_negative_cases"] == 10
     assert report.stats["rank_constraints"] == 1
     assert report.stats["total_cases"] == 30
+    assert report.stats["git_checked"] is True
+    assert report.stats["git_repo_root"] == str(repo.resolve())
 
 
 def test_directory_permission_not_0700_fails(tmp_path: Path) -> None:
-    ds = _build_valid_dataset(tmp_path / "ds")
+    repo, ds = _build_git_dataset(tmp_path)
     os.chmod(ds / "config", 0o755)
-    report = check_local_dataset(ds, repo_root=tmp_path)
+    report = check_local_dataset(ds, repo_root=repo)
     assert report.passed is False
     assert any("0700" in err and "config" in err for err in report.errors)
 
     os.chmod(ds / "config", 0o700)
     os.chmod(ds, 0o750)
-    report_root = check_local_dataset(ds, repo_root=tmp_path)
+    report_root = check_local_dataset(ds, repo_root=repo)
     assert report_root.passed is False
     assert any("0700" in err for err in report_root.errors)
 
 
 def test_file_permission_not_0600_fails(tmp_path: Path) -> None:
-    ds = _build_valid_dataset(tmp_path / "ds")
+    repo, ds = _build_git_dataset(tmp_path)
     os.chmod(ds / "cases.yaml", 0o644)
-    report = check_local_dataset(ds, repo_root=tmp_path)
+    report = check_local_dataset(ds, repo_root=repo)
     assert report.passed is False
     assert any("0600" in err and "cases.yaml" in err for err in report.errors)
 
 
 @pytest.mark.parametrize("missing", ["manifest.yaml", "cases.yaml", "index.sqlite3", "config"])
 def test_missing_required_entry_fails(tmp_path: Path, missing: str) -> None:
-    ds = _build_valid_dataset(tmp_path / "ds")
+    repo, ds = _build_git_dataset(tmp_path)
     target = ds / missing
     if target.is_dir():
         for child in target.iterdir():
@@ -295,20 +317,21 @@ def test_missing_required_entry_fails(tmp_path: Path, missing: str) -> None:
         target.rmdir()
     else:
         target.unlink()
-    report = check_local_dataset(ds, repo_root=tmp_path)
+    report = check_local_dataset(ds, repo_root=repo)
     assert report.passed is False
     assert any(missing in err for err in report.errors)
 
 
 def test_insufficient_positive_cases_fails(tmp_path: Path) -> None:
     cases = _default_cases(positives=19, auto_negatives=10)
-    ds = _build_valid_dataset(tmp_path / "ds", cases=cases)
-    report = check_local_dataset(ds, repo_root=tmp_path)
+    repo, ds = _build_git_dataset(tmp_path, cases=cases)
+    report = check_local_dataset(ds, repo_root=repo)
     assert report.passed is False
     assert any("positive" in err.lower() for err in report.errors)
 
-    report_relaxed = check_local_dataset(ds, min_positive=19, repo_root=tmp_path)
+    report_relaxed = check_local_dataset(ds, min_positive=19, repo_root=repo)
     assert report_relaxed.passed is True, report_relaxed.errors
+    assert report_relaxed.stats["git_checked"] is True
 
 
 def test_insufficient_auto_negative_cases_fails_and_manual_negative_does_not_count(tmp_path: Path) -> None:
@@ -317,8 +340,8 @@ def test_insufficient_auto_negative_cases_fails_and_manual_negative_does_not_cou
         auto_negatives=9,
         extra_cases=[_make_case("manual-neg", partition="calibration", mode="manual", positive=False)],
     )
-    ds = _build_valid_dataset(tmp_path / "ds", cases=cases)
-    report = check_local_dataset(ds, repo_root=tmp_path)
+    repo, ds = _build_git_dataset(tmp_path, cases=cases)
+    report = check_local_dataset(ds, repo_root=repo)
     assert report.passed is False
     assert report.stats["auto_negative_cases"] == 9
     assert any("auto" in err.lower() and "negative" in err.lower() for err in report.errors)
@@ -337,48 +360,80 @@ def test_missing_partition_mode_coverage_fails(
     tmp_path: Path, omit_partition: str, omit_mode: str
 ) -> None:
     cases = _default_cases(positives=20, auto_negatives=10, omit_pair=(omit_partition, omit_mode))
-    ds = _build_valid_dataset(tmp_path / "ds", cases=cases)
-    report = check_local_dataset(ds, repo_root=tmp_path)
+    repo, ds = _build_git_dataset(tmp_path, cases=cases)
+    report = check_local_dataset(ds, repo_root=repo)
     assert report.passed is False
     assert any(omit_partition in err and omit_mode in err for err in report.errors)
 
 
 def test_missing_rank_constraints_fails(tmp_path: Path) -> None:
     cases = _default_cases(positives=20, auto_negatives=10, include_rank_constraint=False)
-    ds = _build_valid_dataset(tmp_path / "ds", cases=cases)
-    report = check_local_dataset(ds, repo_root=tmp_path)
+    repo, ds = _build_git_dataset(tmp_path, cases=cases)
+    report = check_local_dataset(ds, repo_root=repo)
     assert report.passed is False
     assert any("rank_constraints" in err for err in report.errors)
 
 
 def test_manifest_sha256_mismatch_fails(tmp_path: Path) -> None:
-    ds = _build_valid_dataset(tmp_path / "ds")
+    repo, ds = _build_git_dataset(tmp_path)
     (ds / "config" / "ranker.yaml").write_text("# tampered\n", encoding="utf-8")
     os.chmod(ds / "config" / "ranker.yaml", 0o600)
-    report = check_local_dataset(ds, repo_root=tmp_path)
+    report = check_local_dataset(ds, repo_root=repo)
     assert report.passed is False
     assert any("ranker.yaml" in err and "sha" in err.lower() for err in report.errors)
 
 
 def test_unregistered_extra_file_fails(tmp_path: Path) -> None:
-    ds = _build_valid_dataset(tmp_path / "ds")
+    repo, ds = _build_git_dataset(tmp_path)
     extra = ds / "extra.txt"
     extra.write_text("unregistered\n", encoding="utf-8")
     os.chmod(extra, 0o600)
-    report = check_local_dataset(ds, repo_root=tmp_path)
+    report = check_local_dataset(ds, repo_root=repo)
     assert report.passed is False
     assert any("extra.txt" in err for err in report.errors)
 
 
 @pytest.mark.parametrize("sidecar_name", ["index.sqlite3-wal", "index.sqlite3-shm"])
 def test_sqlite_sidecar_files_fail(tmp_path: Path, sidecar_name: str) -> None:
-    ds = _build_valid_dataset(tmp_path / "ds")
+    repo, ds = _build_git_dataset(tmp_path)
     sidecar = ds / sidecar_name
     sidecar.write_bytes(b"sidecar")
     os.chmod(sidecar, 0o600)
-    report = check_local_dataset(ds, repo_root=tmp_path)
+    report = check_local_dataset(ds, repo_root=repo)
     assert report.passed is False
     assert any(sidecar_name in err for err in report.errors)
+
+
+def test_symlink_inside_dataset_fails(tmp_path: Path) -> None:
+    repo, ds = _build_git_dataset(tmp_path)
+    (ds / "raw" / "alias.md").symlink_to(ds / "cases.yaml")
+    report = check_local_dataset(ds, repo_root=repo)
+    assert report.passed is False
+    assert any("symlink" in err.lower() and "alias.md" in err for err in report.errors)
+
+
+def test_manifest_yaml_parse_error_fails(tmp_path: Path) -> None:
+    repo, ds = _build_git_dataset(tmp_path)
+    (ds / "manifest.yaml").write_text("files: [unclosed\n", encoding="utf-8")
+    os.chmod(ds / "manifest.yaml", 0o600)
+    report = check_local_dataset(ds, repo_root=repo)
+    assert report.passed is False
+    assert any("failed to parse manifest.yaml" in err for err in report.errors)
+
+
+@pytest.mark.parametrize("bad_path", ["../escape", "/abs/path", "."])
+def test_manifest_illegal_paths_fail(tmp_path: Path, bad_path: str) -> None:
+    repo, ds = _build_git_dataset(tmp_path)
+    manifest = yaml.safe_load((ds / "manifest.yaml").read_text(encoding="utf-8"))
+    manifest["files"][bad_path] = "0" * 64
+    (ds / "manifest.yaml").write_text(
+        yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    os.chmod(ds / "manifest.yaml", 0o600)
+    report = check_local_dataset(ds, repo_root=repo)
+    assert report.passed is False
+    assert any("invalid manifest.files entry" in err and bad_path in err for err in report.errors)
 
 
 def test_git_isolation_passes_when_ignored_and_fails_when_unignored_or_tracked(tmp_path: Path) -> None:
@@ -421,18 +476,73 @@ def test_git_isolation_passes_when_ignored_and_fails_when_unignored_or_tracked(t
     assert any("tracked" in err.lower() or "ls-files" in err.lower() for err in res_tracked.errors)
 
 
-def test_cli_exit_codes_and_json_output(tmp_path: Path) -> None:
-    ds_ok = _build_valid_dataset(tmp_path / "ds-ok")
+def test_git_isolation_nonexistent_repo_root_fails(tmp_path: Path) -> None:
+    _repo, ds = _build_git_dataset(tmp_path)
+    missing_root = tmp_path / "does-not-exist"
+    report = check_local_dataset(ds, repo_root=missing_root)
+    assert report.passed is False
+    assert report.stats["git_checked"] is False
+    assert report.stats["git_repo_root"] is None
+    assert any("does not exist" in err and "repo_root" in err for err in report.errors)
 
-    proc_ok = _run_cli(str(ds_ok), "--repo-root", str(tmp_path))
+    proc = _run_cli(str(ds), "--repo-root", str(missing_root))
+    assert proc.returncode == 1
+    assert "repo_root" in proc.stdout
+
+
+def test_git_isolation_non_git_repo_root_fails(tmp_path: Path) -> None:
+    _repo, ds = _build_git_dataset(tmp_path)
+    non_git_dir = tmp_path / "plain-dir"
+    non_git_dir.mkdir()
+    report = check_local_dataset(ds, repo_root=non_git_dir)
+    assert report.passed is False
+    assert report.stats["git_checked"] is False
+    assert any("not a git repository" in err for err in report.errors)
+
+
+def test_git_isolation_dataset_outside_repo_root_fails(tmp_path: Path) -> None:
+    repo_a = tmp_path / "repo-a"
+    _init_git_repo(repo_a, gitignore="eval/local/\n")
+    _repo_b, ds_b = _build_git_dataset(tmp_path / "other")
+
+    report = check_local_dataset(ds_b, repo_root=repo_a)
+    assert report.passed is False
+    assert report.stats["git_checked"] is False
+    assert any("outside" in err and "repo_root" in err for err in report.errors)
+
+
+def test_git_isolation_no_git_repo_found_fails(tmp_path: Path) -> None:
+    ds = _build_valid_dataset(tmp_path / "plain" / "ds")
+    report = check_local_dataset(ds)
+    assert report.passed is False
+    assert report.stats["git_checked"] is False
+    assert report.stats["git_repo_root"] is None
+    assert any("no git repository found" in err.lower() for err in report.errors)
+
+
+def test_git_isolation_git_command_failure_fails(tmp_path: Path) -> None:
+    broken_repo = tmp_path / "broken-repo"
+    (broken_repo / ".git").mkdir(parents=True)
+    ds = _build_valid_dataset(broken_repo / "eval" / "local" / "ds")
+    report = check_local_dataset(ds, repo_root=broken_repo)
+    assert report.passed is False
+    assert any("git ls-files failed" in err for err in report.errors)
+    assert any("git status failed" in err for err in report.errors)
+
+
+def test_cli_exit_codes_and_json_output(tmp_path: Path) -> None:
+    repo, ds_ok = _build_git_dataset(tmp_path, dataset_name="ds-ok")
+
+    proc_ok = _run_cli(str(ds_ok), "--repo-root", str(repo))
     assert proc_ok.returncode == 0, proc_ok.stdout + proc_ok.stderr
     assert "PASS" in proc_ok.stdout
 
-    proc_ok_json = _run_cli(str(ds_ok), "--repo-root", str(tmp_path), "--json")
+    proc_ok_json = _run_cli(str(ds_ok), "--repo-root", str(repo), "--json")
     assert proc_ok_json.returncode == 0, proc_ok_json.stderr
     payload_ok = json.loads(proc_ok_json.stdout)
     assert payload_ok["passed"] is True
     assert payload_ok["errors"] == []
+    assert payload_ok["stats"]["git_checked"] is True
 
     # Introduce multiple failures for exit 1 verification.
     os.chmod(ds_ok / "cases.yaml", 0o644)
@@ -440,17 +550,17 @@ def test_cli_exit_codes_and_json_output(tmp_path: Path) -> None:
     sidecar.write_bytes(b"wal")
     os.chmod(sidecar, 0o600)
 
-    proc_fail = _run_cli(str(ds_ok), "--repo-root", str(tmp_path))
+    proc_fail = _run_cli(str(ds_ok), "--repo-root", str(repo))
     assert proc_fail.returncode == 1
     combined = proc_fail.stdout + proc_fail.stderr
     assert "0600" in combined
     assert "index.sqlite3-wal" in combined
 
-    proc_fail_json = _run_cli(str(ds_ok), "--repo-root", str(tmp_path), "--json")
+    proc_fail_json = _run_cli(str(ds_ok), "--repo-root", str(repo), "--json")
     assert proc_fail_json.returncode == 1
     payload_fail = json.loads(proc_fail_json.stdout)
     assert payload_fail["passed"] is False
     assert len(payload_fail["errors"]) >= 2
 
-    proc_missing = _run_cli(str(tmp_path / "nonexistent"), "--repo-root", str(tmp_path))
+    proc_missing = _run_cli(str(tmp_path / "nonexistent"), "--repo-root", str(repo))
     assert proc_missing.returncode == 1
