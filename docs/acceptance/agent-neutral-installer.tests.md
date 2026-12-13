@@ -28,6 +28,9 @@
 
 | 案例 ID | 測試識別 | 原始檔 |
 |---|---|---|
+| ACINS_S04_1 | `tests.test_installer_e2e::test_ACINS_S04_1_interactive_stdin_numbers_and_ids` | `tests/test_installer_e2e.py` |
+| ACINS_S04_2 | `tests.test_installer_e2e::test_ACINS_S04_2_non_interactive_dry_run_install_idempotent_and_status` | `tests/test_installer_e2e.py` |
+| ACINS_S04_3 | `tests.test_installer_e2e::test_ACINS_S04_3_invalid_agent_empty_selection_and_unknown_flag_zero_writes` | `tests/test_installer_e2e.py` |
 
 ## ACINS_S05
 
