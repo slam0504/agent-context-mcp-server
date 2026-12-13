@@ -145,6 +145,7 @@ cd agent-context-mcp-server
 | `--purge-config` | 一併刪除本機 `sources.local.yaml`（必須搭配 `--yes`） |
 | `--agents <csv>` | 逗號分隔的 Agent ID 清單（預設為所有已註冊 Agent） |
 | `--home <dir>` | 目標家目錄路徑（預設為目前 `$HOME`） |
+| `--config-dir <dir>` | 預期安裝的共用設定目錄路徑（預設為 `<repo>/config`） |
 | `--local-config <path>` | 覆寫本機 `sources.local.yaml` 路徑 |
 | `--venv-dir <dir>` | 預期安裝的虛擬環境目錄（別名：`--venv`；預設為 `<repo>/.venv`） |
 | `--venv <dir>` | `--venv-dir` 的別名（與 `--python` 互斥） |

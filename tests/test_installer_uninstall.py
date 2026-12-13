@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -709,6 +710,7 @@ def test_invalid_cli_flags_and_arguments_exit_2_zero_writes(tmp_path: Path) -> N
         "--purge-config",
         "--agents",
         "--home",
+        "--config-dir",
         "--local-config",
         "--venv-dir",
         "--python",
@@ -2388,3 +2390,219 @@ def test_r3_b1_symlink_dotdot_paths_preserved_in_mcp_and_hooks(tmp_path: Path) -
     )
     assert changed_unit is False
     assert after_unit == unit_settings
+
+
+def test_final_b1_custom_config_dir_install_and_uninstall_preserves_foreign(
+    tmp_path: Path,
+) -> None:
+    """Final Audit B1 regression: install.sh --config-dir pairs cleanly with uninstall.sh --config-dir."""
+    custom_cfg = tmp_path / "custom-config"
+    custom_cfg.mkdir(parents=True, exist_ok=True)
+    for fname in (
+        "source-policies.yaml",
+        "metadata-overrides.yaml",
+        "auto-hint.yaml",
+        "ranker.yaml",
+    ):
+        src_yaml = REPO_ROOT / "config" / fname
+        if src_yaml.is_file():
+            shutil.copy2(src_yaml, custom_cfg / fname)
+
+    home = make_isolated_home(tmp_path, "home-final-b1-config-dir")
+    paths = _seed_user_entries_before_install(home)
+    py_stub = _make_python_stub(tmp_path / "py-stub-final-b1")
+
+    # 1. Install with real install.sh using custom --config-dir
+    proc_install = _run_install(
+        [
+            "--non-interactive",
+            "--agents",
+            "agy,claude,codex",
+            "--with-hooks",
+            "--skip-venv",
+            "--skip-rebuild",
+            "--config-dir",
+            str(custom_cfg),
+            "--python",
+            str(py_stub),
+            "--home",
+            str(home),
+        ],
+        env={
+            "HOME": str(home),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+    )
+    assert proc_install.returncode == 0, (
+        f"install.sh failed: stdout={proc_install.stdout!r}\nstderr={proc_install.stderr!r}"
+    )
+
+    # Confirm custom_cfg was written into all 3 MCP configs and Claude hooks
+    agy_installed = json.loads(paths["agy_cfg"].read_text(encoding="utf-8"))
+    claude_installed = json.loads(paths["claude_cfg"].read_text(encoding="utf-8"))
+    codex_installed = tomllib.loads(paths["codex_cfg"].read_text(encoding="utf-8"))
+    assert str(custom_cfg) in agy_installed["mcpServers"]["agent-context"]["args"]
+    assert str(custom_cfg) in claude_installed["mcpServers"]["agent-context"]["args"]
+    assert str(custom_cfg) in codex_installed["mcp_servers"]["agent-context"]["args"]
+    assert str(custom_cfg) in paths["settings_path"].read_text(encoding="utf-8")
+
+    # 2. Seed foreign-config-dir hook (/opt/other-config) alongside custom_cfg hook + custom user hooks
+    local_cfg = paths["local_cfg"]
+    other_cfg_post_cmd = (
+        f"PYTHONPATH={REPO_ROOT / 'src'} {py_stub} -B -m agent_context.cli "
+        f"hook post-tool-use --config-dir /opt/other-config --local-config {local_cfg}"
+    )
+    other_cfg_session_cmd = (
+        f"PYTHONPATH={REPO_ROOT / 'src'} {py_stub} -B -m agent_context.cli "
+        f"hook session-start --config-dir /opt/other-config --local-config {local_cfg}"
+    )
+    settings_data = json.loads(paths["settings_path"].read_text(encoding="utf-8"))
+    settings_data["hooks"]["PostToolUse"].append(
+        {
+            "matcher": "Write|Edit|NotebookEdit",
+            "hooks": [{"type": "command", "command": other_cfg_post_cmd}],
+        }
+    )
+    settings_data["hooks"]["SessionStart"].append(
+        {
+            "hooks": [{"type": "command", "command": other_cfg_session_cmd}],
+        }
+    )
+    paths["settings_path"].write_text(json.dumps(settings_data, indent=2) + "\n", encoding="utf-8")
+    paths["settings_path"].chmod(0o600)
+
+    # 3. Preview with --config-dir shows config_dir and would remove, with zero writes
+    before_preview = tree_hashes(home)
+    proc_preview = _run_uninstall(
+        ["--home", str(home), "--python", str(py_stub), "--config-dir", str(custom_cfg)],
+        env={"HOME": str(home)},
+    )
+    assert proc_preview.returncode == 0, proc_preview.stderr
+    assert f"config_dir: {custom_cfg}" in proc_preview.stdout
+    assert "would remove" in proc_preview.stdout
+    assert tree_hashes(home) == before_preview
+
+    # 4. Uninstall WITHOUT --config-dir (defaults to <repo>/config) MUST preserve <custom_cfg> MCP & hooks
+    before_default_uninstall = tree_hashes(home)
+    proc_without_flag = _run_uninstall(
+        ["--yes", "--home", str(home), "--python", str(py_stub)],
+        env={"HOME": str(home)},
+    )
+    assert proc_without_flag.returncode == 0, proc_without_flag.stderr
+    assert "[KEEP] agy MCP" in proc_without_flag.stdout
+    assert "[KEEP] claude MCP" in proc_without_flag.stdout
+    assert "[KEEP] codex MCP" in proc_without_flag.stdout
+    assert "[OK] hooks (claude): unchanged" in proc_without_flag.stdout
+    assert tree_hashes(home) == before_default_uninstall
+
+    # Also seed a default <repo>/config hook to prove --config-dir <custom_cfg> preserves it as foreign
+    default_cfg_post_cmd = (
+        f"PYTHONPATH={REPO_ROOT / 'src'} {py_stub} -B -m agent_context.cli "
+        f"hook post-tool-use --config-dir {REPO_ROOT / 'config'} --local-config {local_cfg}"
+    )
+    default_cfg_session_cmd = (
+        f"PYTHONPATH={REPO_ROOT / 'src'} {py_stub} -B -m agent_context.cli "
+        f"hook session-start --config-dir {REPO_ROOT / 'config'} --local-config {local_cfg}"
+    )
+    settings_data = json.loads(paths["settings_path"].read_text(encoding="utf-8"))
+    settings_data["hooks"]["PostToolUse"].append(
+        {
+            "matcher": "Write|Edit|NotebookEdit",
+            "hooks": [{"type": "command", "command": default_cfg_post_cmd}],
+        }
+    )
+    settings_data["hooks"]["SessionStart"].append(
+        {
+            "hooks": [{"type": "command", "command": default_cfg_session_cmd}],
+        }
+    )
+    paths["settings_path"].write_text(json.dumps(settings_data, indent=2) + "\n", encoding="utf-8")
+    paths["settings_path"].chmod(0o600)
+
+    # 5. Uninstall WITH --config-dir <custom_cfg>/ (trailing slash stripped) removes ONLY custom_cfg entries
+    proc_with_flag = _run_uninstall(
+        ["--yes", "--config-dir", f"{custom_cfg}/", "--home", str(home), "--python", str(py_stub)],
+        env={"HOME": str(home)},
+    )
+    assert proc_with_flag.returncode == 0, proc_with_flag.stderr
+    assert "[OK] mcp (agy): removed" in proc_with_flag.stdout
+    assert "[OK] mcp (claude): removed" in proc_with_flag.stdout
+    assert "[OK] mcp (codex): removed" in proc_with_flag.stdout
+    assert "[OK] hooks (claude): removed" in proc_with_flag.stdout
+
+    # All 3 agents' agent-context MCP entries removed while other MCP servers preserved
+    agy_after = json.loads(paths["agy_cfg"].read_text(encoding="utf-8"))
+    assert "agent-context" not in agy_after["mcpServers"]
+    assert agy_after["mcpServers"]["other-server"]["command"] == "/usr/local/bin/other-mcp"
+
+    claude_after = json.loads(paths["claude_cfg"].read_text(encoding="utf-8"))
+    assert "agent-context" not in claude_after["mcpServers"]
+    assert claude_after["mcpServers"]["other-claude-mcp"]["command"] == "/usr/local/bin/other-claude"
+
+    codex_after = tomllib.loads(paths["codex_cfg"].read_text(encoding="utf-8"))
+    assert "agent-context" not in codex_after.get("mcp_servers", {})
+    assert codex_after["mcp_servers"]["other-codex-mcp"]["command"] == "/usr/local/bin/other-codex"
+
+    # Claude hooks: custom_cfg hooks removed; user hooks + foreign-config-dir hooks preserved
+    settings_after = json.loads(paths["settings_path"].read_text(encoding="utf-8"))
+    post_cmds = [
+        item["command"]
+        for entry in settings_after["hooks"]["PostToolUse"]
+        for item in entry["hooks"]
+    ]
+    session_cmds = [
+        item["command"]
+        for entry in settings_after["hooks"]["SessionStart"]
+        for item in entry["hooks"]
+    ]
+    assert all(str(custom_cfg) not in c for c in post_cmds)
+    assert all(str(custom_cfg) not in c for c in session_cmds)
+    assert 'echo "agent-context custom notice"' in post_cmds
+    assert other_cfg_post_cmd in post_cmds
+    assert default_cfg_post_cmd in post_cmds
+    assert "/usr/local/bin/my-agent-context-helper --start" in session_cmds
+    assert other_cfg_session_cmd in session_cmds
+    assert default_cfg_session_cmd in session_cmds
+
+    # 6. Idempotent on 2nd run (--config-dir=<custom_cfg> syntax too)
+    after_first_hashes = tree_hashes(home)
+    after_first_dirs = _tree_dirs(home)
+    before_mtimes = {
+        key: paths[key].stat().st_mtime_ns
+        for key in ("agy_cfg", "claude_cfg", "codex_cfg", "settings_path", "local_cfg")
+    }
+    proc_second = _run_uninstall(
+        ["--yes", f"--config-dir={custom_cfg}", "--home", str(home), "--python", str(py_stub)],
+        env={"HOME": str(home)},
+    )
+    assert proc_second.returncode == 0, proc_second.stderr
+    assert tree_hashes(home) == after_first_hashes
+    assert _tree_dirs(home) == after_first_dirs
+    for key, prev_mtime in before_mtimes.items():
+        assert paths[key].stat().st_mtime_ns == prev_mtime, f"file unexpectedly rewritten: {key}"
+
+    # 7. Invalid --config-dir values exit 2 with non-empty stderr and zero writes
+    invalid_cases = [
+        ["--config-dir", "", "--home", str(home)],
+        ["--config-dir=", "--home", str(home)],
+        ["--config-dir", "rel/cfg", "--home", str(home)],
+        ["--config-dir", "/", "--home", str(home)],
+        ["--config-dir", "/tmp/bad\npath", "--home", str(home)],
+        ["--config-dir", "/tmp/bad\rpath", "--home", str(home)],
+        ["--config-dir", "--yes", "--home", str(home)],
+        ["--home", str(home), "--config-dir"],
+    ]
+    for cli_args in invalid_cases:
+        proc_bad = _run_uninstall(cli_args, env={"HOME": str(home)})
+        assert proc_bad.returncode == 2, (
+            f"{cli_args}: expected rc=2, got {proc_bad.returncode}, stderr={proc_bad.stderr!r}"
+        )
+        assert proc_bad.stderr.strip() != "", f"{cli_args}: expected non-empty stderr"
+        assert tree_hashes(home) == after_first_hashes, f"{cli_args}: modified files"
+        assert _tree_dirs(home) == after_first_dirs, f"{cli_args}: modified dirs"
+
+    # 8. --help lists --config-dir
+    proc_help = _run_uninstall(["--help"], env={"HOME": str(home)})
+    assert proc_help.returncode == 0, proc_help.stderr
+    assert "--config-dir" in proc_help.stdout
+    assert tree_hashes(home) == after_first_hashes

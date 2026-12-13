@@ -108,4 +108,4 @@ agent_myagent_source_kinds() { :; }
 /bin/bash uninstall.sh --yes --purge-config --home /Users/example
 ```
 
-若安裝時曾自訂虛擬環境或 Python 路徑，卸載時可傳入 `--venv-dir`（或別名 `--venv`）或 `--python`（兩者互斥）以核對所有權，確保只移除對應安裝來源所註冊的項目。
+若安裝時曾自訂共用設定目錄、虛擬環境或 Python 路徑，卸載時可傳入 `--config-dir`、`--venv-dir`（或別名 `--venv`）或 `--python`（`--venv-dir` 與 `--python` 互斥）以核對所有權，確保只移除對應安裝來源所註冊的項目（例如 `/bin/bash uninstall.sh --yes --home /Users/example --config-dir /Users/example/custom-config`）。

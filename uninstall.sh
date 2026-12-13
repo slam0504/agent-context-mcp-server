@@ -31,6 +31,7 @@ _ac_uninstall_usage() {
         '  --purge-config                 Also remove local sources.local.yaml (requires --yes)' \
         '  --agents <csv>                 Comma-separated agent IDs (default: all registered agents)' \
         '  --home <dir>                   Target home directory (default: $HOME)' \
+        '  --config-dir <dir>             Expected shared config directory (default: <repo>/config)' \
         '  --local-config <path>          Local sources.local.yaml path override' \
         '  --venv-dir <dir>               Expected venv directory (alias: --venv; default: <repo>/.venv)' \
         '  --python <path>                Expected installed Python executable (mutually exclusive with --venv-dir)' \
@@ -223,8 +224,9 @@ _ac_uninstall_inspect_mcp_ownership() {
     local cfg_path="${4:-}"
     local server_name="${5:-}"
     local repo_root="${6:-}"
-    local local_config="${7:-}"
-    local expected_ac_python="${8:-}"
+    local config_dir="${7:-}"
+    local local_config="${8:-}"
+    local expected_ac_python="${9:-}"
     PYTHONDONTWRITEBYTECODE=1 "$helper_py" -B -I -c '
 import importlib.util
 import os
@@ -236,9 +238,10 @@ import sys
     cfg_path,
     server_name,
     repo_root,
+    config_dir,
     local_config,
     expected_ac_python,
-) = sys.argv[1:8]
+) = sys.argv[1:9]
 
 def _paths_match(actual: str, expected: str) -> bool:
     if (
@@ -360,7 +363,7 @@ if fmt not in ("json", "toml"):
     sys.stderr.write(f"Error: unsupported MCP format: {fmt}\n")
     raise SystemExit(2)
 
-expected_config_dir = os.path.join(repo_root, "config")
+expected_config_dir = config_dir
 expected_src_dir = os.path.join(repo_root, "src")
 expected_local_config = local_config
 
@@ -442,7 +445,7 @@ try:
 except mod.ConfigParseError as exc:
     sys.stderr.write(f"Error: {exc}\n")
     raise SystemExit(3)
-' "$mcp_mod_path" "$fmt" "$cfg_path" "$server_name" "$repo_root" "$local_config" "$expected_ac_python"
+' "$mcp_mod_path" "$fmt" "$cfg_path" "$server_name" "$repo_root" "$config_dir" "$local_config" "$expected_ac_python"
 }
 
 _ac_uninstall_nul_list_contains() {
@@ -691,6 +694,8 @@ main() {
     local opt_agents_set=0
     local opt_home=""
     local opt_home_set=0
+    local opt_config_dir=""
+    local opt_config_dir_set=0
     local opt_local_config=""
     local opt_local_config_set=0
     local opt_venv_dir=""
@@ -735,6 +740,11 @@ main() {
                 opt_home_set=1
                 shift
                 ;;
+            --config-dir=*)
+                opt_config_dir="${arg#*=}"
+                opt_config_dir_set=1
+                shift
+                ;;
             --local-config=*)
                 opt_local_config="${arg#*=}"
                 opt_local_config_set=1
@@ -750,7 +760,7 @@ main() {
                 opt_python_set=1
                 shift
                 ;;
-            --agents|--home|--local-config|--venv-dir|--venv|--python)
+            --agents|--home|--config-dir|--local-config|--venv-dir|--venv|--python)
                 if [ "$#" -lt 2 ]; then
                     printf 'Error: option %s requires a value\n' "$arg" >&2
                     exit 2
@@ -770,6 +780,10 @@ main() {
                     --home)
                         opt_home="$opt_val"
                         opt_home_set=1
+                        ;;
+                    --config-dir)
+                        opt_config_dir="$opt_val"
+                        opt_config_dir_set=1
                         ;;
                     --local-config)
                         opt_local_config="$opt_val"
@@ -839,6 +853,18 @@ main() {
     if { [ -e "$effective_home" ] || [ -L "$effective_home" ]; } && [ ! -d "$effective_home" ]; then
         printf 'Error: home path exists and is not a directory: %s\n' "$effective_home" >&2
         exit 3
+    fi
+
+    # Validate --config-dir (or default under repo_root)
+    local config_dir
+    if [ "$opt_config_dir_set" -eq 1 ]; then
+        rc=0
+        config_dir=$(_ac_uninstall_validate_abs_nonroot "--config-dir" "$opt_config_dir" "$helper_py") || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+        fi
+    else
+        config_dir="${repo_root}/config"
     fi
 
     # Validate --local-config (or default under effective_home)
@@ -982,6 +1008,7 @@ main() {
             "$cfg_path" \
             "agent-context" \
             "$repo_root" \
+            "$config_dir" \
             "$local_config" \
             "$expected_ac_python") || rc=$?
         if [ "$rc" -ne 0 ]; then
@@ -1029,7 +1056,7 @@ main() {
             --settings "$claude_settings_path" \
             --ac-python "$expected_ac_python" \
             --ac-root "$repo_root" \
-            --config-dir "${repo_root}/config" \
+            --config-dir "$config_dir" \
             --local-config "$local_config" \
             --check) || rc=$?
         if [ "$rc" -ne 0 ]; then
@@ -1075,6 +1102,7 @@ main() {
         printf '  home: %s\n' "$effective_home"
         printf '  agents: %s\n' "$agents_csv"
         printf '  python: %s\n' "$expected_ac_python"
+        printf '  config_dir: %s\n' "$config_dir"
 
         idx=0
         local display_state
@@ -1214,7 +1242,7 @@ main() {
                     --settings "$claude_settings_path"
                     --ac-python "$expected_ac_python"
                     --ac-root "$repo_root"
-                    --config-dir "${repo_root}/config"
+                    --config-dir "$config_dir"
                     --local-config "$local_config"
                     --apply
                 )
