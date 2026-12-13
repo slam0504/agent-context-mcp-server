@@ -44,6 +44,9 @@
 
 | 案例 ID | 測試識別 | 原始檔 |
 |---|---|---|
+| ACINS_S06_1 | `tests.test_installer_uninstall::test_ACINS_S06_1_preview_default_zero_writes_and_purge_requires_yes` | `tests/test_installer_uninstall.py` |
+| ACINS_S06_2 | `tests.test_installer_uninstall::test_ACINS_S06_2_yes_removes_only_agent_context_mcp_and_hooks_and_is_idempotent` | `tests/test_installer_uninstall.py` |
+| ACINS_S06_3 | `tests.test_installer_uninstall::test_ACINS_S06_3_yes_purge_config_removes_sources_local_only` | `tests/test_installer_uninstall.py` |
 
 ## ACINS_S07
 
