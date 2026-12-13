@@ -15,6 +15,7 @@
 | ACINS_S02_1 | `tests.test_installer_mcp_config::test_ACINS_S02_1_json_apply_preserves_servers_and_is_idempotent` | `tests/test_installer_mcp_config.py` |
 | ACINS_S02_2 | `tests.test_installer_mcp_config::test_ACINS_S02_2_toml_apply_preserves_tables_comments_and_is_idempotent` | `tests/test_installer_mcp_config.py` |
 | ACINS_S02_3 | `tests.test_installer_mcp_config::test_ACINS_S02_3_conflict_fail_closed_and_backup_override` | `tests/test_installer_mcp_config.py` |
+| ACINS_S02_4 | `tests.test_installer_mcp_wrapper::test_ACINS_S02_4_corrupt_files_and_multi_agent_conflict_fail_closed` | `tests/test_installer_mcp_wrapper.py` |
 
 ## ACINS_S03
 
