@@ -1,33 +1,42 @@
+# agent-context 本機設定範本（Agent-Neutral 預設配置）
+# 執行 ./install.sh 時會依所選 Agent 自動產生本機 sources.local.yaml；
+# 手動複製使用時，請將下列 /Users/example/... 換成實際本機絕對路徑。
+
 roots:
+  # 預設採用中立本機路徑；既有 ai-agent-config 使用者可於安裝時透過 --approved-memory-dir 覆寫
   - source_root_id: approved-memory
     kind: approved_memory
-    path: /ABSOLUTE/PATH/TO/ai-agent-config/memories/approved
+    path: /Users/example/.config/agent-context/memories/approved
     canonical: true
     required: true
+  # 既有 ai-agent-config 使用者可於安裝時透過 --review-memory-dir 覆寫
   - source_root_id: review-memory
     kind: review_memory
-    path: /ABSOLUTE/PATH/TO/ai-agent-config/memories/review
+    path: /Users/example/.config/agent-context/memories/review
     canonical: false
-    required: true
+    required: false
+
+  # 以下 Agent 專屬記憶來源預設為 required: false，以免未安裝特定 Agent 時阻塞重建索引；
+  # 透過 ./install.sh 安裝時，會自動將已選取 Agent 對應的來源設為 required: true。
   - source_root_id: claude-auto-memory
     kind: claude_auto_memory
-    path: /ABSOLUTE/PATH/TO/.claude/projects
+    path: /Users/example/.claude/projects
     canonical: false
-    required: true
+    required: false
   - source_root_id: codex-rollout-summaries
     kind: codex_rollout_summaries
-    path: /ABSOLUTE/PATH/TO/.codex/memories/rollout_summaries
+    path: /Users/example/.codex/memories/rollout_summaries
     canonical: false
-    required: true
+    required: false
   - source_root_id: codex-raw-memories
     kind: codex_raw_memories
-    path: /ABSOLUTE/PATH/TO/.codex/memories/raw_memories.md
+    path: /Users/example/.codex/memories/raw_memories.md
     canonical: false
-    required: true
+    required: false
 
 scan_roots:
   - scan_root_id: playground
-    path: /ABSOLUTE/PATH/TO/playground
+    path: /Users/example/playground
     max_depth: 5
     exclude_dirs:
       - node_modules
@@ -57,5 +66,5 @@ auto_hint:
   mode: "off"
   log_prompt_text: false
 
-state_dir: /ABSOLUTE/PATH/TO/.local/state/agent-context
-db_path: /ABSOLUTE/PATH/TO/.local/state/agent-context/index.db
+state_dir: /Users/example/.local/state/agent-context
+db_path: /Users/example/.local/state/agent-context/index.db

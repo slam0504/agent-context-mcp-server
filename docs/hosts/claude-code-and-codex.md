@@ -1,5 +1,7 @@
 # Claude Code 與 Codex 的 host 設定
 
+> 若需使用 Agent-Neutral 多 Agent 自動安裝與卸載流程（含 AGY、Claude Code、Codex 與 `agents.d/` 擴充架構），請見 [Agent-Neutral Host 整合指南](README.md) 與根目錄 `install.sh`／`uninstall.sh`。
+
 本文件說明如何把 agent-context 的 hooks 與 MCP server 接到 Claude Code、Codex，以及如何移除。內容以 Plan 4 Part C 的真實 host 驗證結果為界線：每一段都標明哪些設定在真實 host 上驗證過、哪些沒有。驗證結果的逐列紀錄在 `docs/superpowers/plans/2026-11-19-agent-context-plan-4-hooks-and-injection.md` 的「Part C 驗證結果」一節。
 
 範例路徑一律使用 `/Users/example/...`，請換成自己的絕對路徑。
