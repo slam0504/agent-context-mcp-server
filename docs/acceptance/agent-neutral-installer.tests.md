@@ -17,6 +17,8 @@
 
 | 案例 ID | 測試識別 | 原始檔 |
 |---|---|---|
+| ACINS_S03_1 | `tests.test_installer_sources::test_ACINS_S03_1_generates_and_validates_sources_local_yaml` | `tests/test_installer_sources.py` |
+| ACINS_S03_2 | `tests.test_installer_sources::test_ACINS_S03_2_conflict_fail_closed_and_backup_overwrite` | `tests/test_installer_sources.py` |
 
 ## ACINS_S04
 
