@@ -52,3 +52,4 @@
 
 | 案例 ID | 測試識別 | 原始檔 |
 |---|---|---|
+| ACINS_S07_1 | `tests.test_installer_docs::test_ACINS_S07_1_agent_neutral_docs_example_config_and_flag_parity` | `tests/test_installer_docs.py` |
