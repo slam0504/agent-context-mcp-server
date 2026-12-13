@@ -27,6 +27,9 @@
 
 | 案例 ID | 測試識別 | 原始檔 |
 |---|---|---|
+| ACINS_S05_1 | `tests.test_installer_steps::test_ACINS_S05_1_python_version_preflight_fails_below_313` | `tests/test_installer_steps.py` |
+| ACINS_S05_2 | `tests.test_installer_steps::test_ACINS_S05_2_venv_mcp_install_and_rebuild_steps` | `tests/test_installer_steps.py` |
+| ACINS_S05_3 | `tests.test_installer_steps::test_ACINS_S05_3_capability_gated_hooks_application` | `tests/test_installer_steps.py` |
 
 ## ACINS_S06
 
