@@ -1,9 +1,38 @@
 import hashlib
+import json
+import os
+from pathlib import Path
 
 from hypothesis import given
 from hypothesis import strategies as st
 
-from agent_context.query.parser import parse_query
+from agent_context.query.parser import (
+    MAX_COVERAGE_GRAMS,
+    MAX_FRAGMENTS,
+    MAX_QUERY_CHARS,
+    PARSER_VERSION,
+    parse_query,
+)
+from agent_context.query.ranker import NORMALIZATION, load_ranker_config, ranker_version
+
+REPO_CONFIG = Path(__file__).resolve().parents[2] / "config"
+
+
+def record_data_source(case_id: str, test_id: str, mode: str, detail: str) -> None:
+    """Append a BDD data-source audit record to $AC_RUN_DIR/data-sources.jsonl when running under ac_trace."""
+    run_dir = os.environ.get("AC_RUN_DIR", "").strip()
+    if not run_dir:
+        return
+    out_path = Path(run_dir) / "data-sources.jsonl"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "case": case_id,
+        "test": test_id,
+        "mode": mode,
+        "detail": detail,
+    }
+    with out_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
 def test_cjk_three_chars_is_one_fts_phrase():
@@ -78,3 +107,89 @@ def test_any_unicode_never_raises_and_is_bounded(text):
         assert len(q.normalized) <= 1000 and len(q.fragments) <= 16
         assert len(q.coverage_grams) <= 64
         q.normalized.encode("utf-8")  # no lone surrogate survives
+
+
+def test_ACTR_S01_1_skips_short_ascii_before_fragment_cap_and_bumps_parser_version():
+    record_data_source(
+        "ACTR_S01_1",
+        "tests.query.test_parser::test_ACTR_S01_1_skips_short_ascii_before_fragment_cap_and_bumps_parser_version",
+        "fake",
+        "direct parse_query and ranker_version pure function evaluation",
+    )
+    short_tokens = "aa ab ac ad ae af ag ah ai aj ak al am an ao ap"
+    query_text = f"{short_tokens} memory"
+    for mode in ("manual", "auto"):
+        q = parse_query(query_text, mode)
+        # AC-ASSERT: ACTR_S01_1 16 leading skipped short ASCII tokens do not evict searchable token memory and PARSER_VERSION is p2
+        assert "memory" in (q.fts_match or "")
+        assert getattr(q, "fragments_truncated", None) is False
+
+    assert PARSER_VERSION == "p2"
+    cfg = load_ranker_config(REPO_CONFIG)
+    expected_payload = {
+        "weights": dict(cfg.weights),
+        "bm25_like_only_neutral": cfg.bm25_like_only_neutral,
+        "recency_neutral": cfg.recency_neutral,
+        "recency_half_life_days": cfg.recency_half_life_days,
+        "candidate_pool": cfg.candidate_pool,
+        "manual_deadline_ms": cfg.manual_deadline_ms,
+        "parser": "p2",
+        "normalization": NORMALIZATION,
+    }
+    expected_canonical = json.dumps(expected_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    expected_version = "r1-" + hashlib.sha256(expected_canonical.encode("utf-8")).hexdigest()[:12]
+    actual_version = ranker_version(cfg)
+    assert actual_version != "r1-4c571dba4046"
+    assert actual_version == expected_version
+
+
+def test_ACTR_S01_2_searchable_cap_char_cap_and_all_skipped_flags():
+    record_data_source(
+        "ACTR_S01_2",
+        "tests.query.test_parser::test_ACTR_S01_2_searchable_cap_char_cap_and_all_skipped_flags",
+        "fake",
+        "synthetic boundary inputs for MAX_FRAGMENTS, MAX_QUERY_CHARS, and all-skipped queries",
+    )
+    words = [f"term{i:02d}" for i in range(20)]
+    q_many = parse_query(" ".join(words), "manual")
+    # AC-ASSERT: ACTR_S01_2 fragments_truncated, truncated, searchable_count, and parser cap constants match boundary spec
+    assert q_many.truncated is False
+    assert getattr(q_many, "fragments_truncated", None) is True
+    assert getattr(q_many, "searchable_count", None) == 16
+    assert [f.text for f in q_many.fragments if f.route != "skipped"] == words[:16]
+
+    q_long = parse_query("x" * 1500, "manual")
+    assert q_long.truncated is True
+    assert len(q_long.normalized) <= 1000
+
+    for mode in ("manual", "auto"):
+        q_short = parse_query("Go CI", mode)
+        assert q_short.fts_match is None
+        assert q_short.like_patterns == ()
+        assert getattr(q_short, "fragments_truncated", None) is False
+        assert getattr(q_short, "searchable_count", None) == 0
+
+    assert MAX_QUERY_CHARS == 1000
+    assert MAX_FRAGMENTS == 16
+    assert MAX_COVERAGE_GRAMS == 64
+
+
+@given(
+    st.text(),
+    st.lists(st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=2), min_size=0, max_size=25),
+    st.lists(st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=3, max_size=8), min_size=0, max_size=25),
+)
+def test_searchable_fragments_never_evicted_by_skipped_tokens(text, short_tokens, long_tokens):
+    expected = list(dict.fromkeys(long_tokens))
+    combined = " ".join([*short_tokens, *long_tokens])
+    for mode in ("auto", "manual"):
+        q_any = parse_query(text, mode)
+        assert 0 <= q_any.searchable_count <= MAX_FRAGMENTS
+        assert len(q_any.fragments) <= MAX_FRAGMENTS
+        assert len([f for f in q_any.fragments if f.route != "skipped"]) == q_any.searchable_count
+
+        q_prefixed = parse_query(combined, mode)
+        assert 0 <= q_prefixed.searchable_count <= MAX_FRAGMENTS
+        assert len(q_prefixed.fragments) <= MAX_FRAGMENTS
+        assert [f.text for f in q_prefixed.fragments if f.route != "skipped"] == expected[:MAX_FRAGMENTS]
+        assert q_prefixed.fragments_truncated is (len(expected) > MAX_FRAGMENTS)

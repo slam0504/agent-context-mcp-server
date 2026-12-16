@@ -4,6 +4,8 @@
 
 | 案例 ID | 測試識別 | 原始檔 |
 |---|---|---|
+| ACTR_S01_1 | `tests.query.test_parser::test_ACTR_S01_1_skips_short_ascii_before_fragment_cap_and_bumps_parser_version` | `tests/query/test_parser.py` |
+| ACTR_S01_2 | `tests.query.test_parser::test_ACTR_S01_2_searchable_cap_char_cap_and_all_skipped_flags` | `tests/query/test_parser.py` |
 
 ## ACTR_S02
 

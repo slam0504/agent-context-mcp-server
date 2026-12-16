@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal
 
-PARSER_VERSION = "p1"
+PARSER_VERSION = "p2"
 MAX_QUERY_CHARS = 1000
 MAX_FRAGMENTS = 16
 MAX_COVERAGE_GRAMS = 64
@@ -32,6 +32,8 @@ class ParsedQuery:
     like_patterns: tuple[str, ...]
     coverage_grams: tuple[str, ...]
     truncated: bool
+    fragments_truncated: bool = False
+    searchable_count: int = 0
 
 
 @lru_cache(maxsize=4096)
@@ -117,9 +119,23 @@ def parse_query(text: str, mode: Literal["auto", "manual"]) -> ParsedQuery:
     seen: dict[tuple[str, str], None] = {}
     for piece in _split(normalized):
         seen.setdefault(piece, None)
-    fragments = tuple(
-        Fragment(text=t, kind=k, route=_route(t, k, mode)) for t, k in list(seen)[:MAX_FRAGMENTS]
-    )
+    all_routed = [Fragment(text=t, kind=k, route=_route(t, k, mode)) for t, k in seen]
+    searchable = [f for f in all_routed if f.route != "skipped"]
+    fragments_truncated = len(searchable) > MAX_FRAGMENTS
+    searchable_count = min(len(searchable), MAX_FRAGMENTS)
+    skipped_budget = MAX_FRAGMENTS - searchable_count
+    kept: list[Fragment] = []
+    searchable_seen = 0
+    skipped_seen = 0
+    for f in all_routed:
+        if f.route != "skipped":
+            if searchable_seen < searchable_count:
+                kept.append(f)
+                searchable_seen += 1
+        elif skipped_seen < skipped_budget:
+            kept.append(f)
+            skipped_seen += 1
+    fragments = tuple(kept)
     fts = [f.text.replace('"', '""') for f in fragments if f.route == "fts"]
     return ParsedQuery(
         normalized=normalized,
@@ -128,4 +144,6 @@ def parse_query(text: str, mode: Literal["auto", "manual"]) -> ParsedQuery:
         like_patterns=tuple(_like_pattern(f.text) for f in fragments if f.route == "like"),
         coverage_grams=_sample_grams(fragments),
         truncated=truncated,
+        fragments_truncated=fragments_truncated,
+        searchable_count=searchable_count,
     )
