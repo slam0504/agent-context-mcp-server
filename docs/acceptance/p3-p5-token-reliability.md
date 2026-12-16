@@ -8,7 +8,7 @@
 | 項目 | 是否適用 | 對應情境或不適用原因 |
 |---|---|---|
 | 正常流程 | 適用 | ACP35_S01_1, ACP35_S02_1, ACP35_S03_1, ACP35_S04_1, ACP35_S04_2, ACP35_S05_1 |
-| 輸入邊界值 | 適用 | ACP35_S02_1（單層目錄不建執行緒池 vs 多層目錄上限 3 worker）, ACP35_S04_1（20 筆候選 `< 4096` bytes 不截斷 vs 超長 `prompt_text` 觸發 `_fit` 截斷仍保留頂層統計） |
+| 輸入邊界值 | 適用 | ACP35_S02_1（單層目錄不建執行緒池 vs 多層目錄上限 3 worker）, ACP35_S04_1（20 筆候選 `<= 8192` bytes 不截斷 vs 超長 `prompt_text` 觸發 `_fit` 截斷仍保留頂層統計） |
 | 無效輸入 | 適用 | ACP35_S05_1（`--out` 指向 `--frozen` 目錄內部，或要求對 `holdout` 執行門檻掃描時拒絕並回傳非 0 退出碼） |
 | 權限不足 | 適用 | ACP35_S01_1（子目錄無讀取權限或 `lstat` 失敗寫入 `SlugIndexError` 並使 `ownership_complete=False`）, ACP35_S03_1（跨專案、`excluded`、`manual-only` 於 `auto` 模式及同組跨範圍複本皆回傳逐字一致之 `not_found`） |
 | 外部相依失敗 | 適用 | ACP35_S01_1（列舉中項目消失 `FileNotFoundError` 靜默忽略）, ACP35_S02_2（任一層祖先 `directory_project_id` 拋出 `OSError` 時整組撤銷信任 `trusted=False`） |
@@ -70,12 +70,12 @@ Scenario: run_get 先以主鍵驗證目標文件可見範圍再僅對同內容�
 Scenario: Hook Shadow 決策紀錄精簡未入選候選並保留截斷前統計，且匯出與分析報表完整呈現截斷與略過分佈
   Given auto_hint 設為 shadow 模式，索引處於 clean（含最多 20 筆搜尋候選）或 running／requested 同步狀態
   When 觸發 UserPromptSubmit hook 寫入 shadow JSONL 並執行 export_negative_candidates 與 shadow_report 分析
-  Then 20 筆候選之一般搜尋決策小於 4096 bytes 不截斷且入選候選保留 score_breakdown、超長截斷時仍保留頂層拒絕與入選統計、負例匯出每筆含 truncated 旗標，且同步中維持不搜尋並按 observed_state 統計略過分佈
+  Then 20 筆候選之一般搜尋決策小於等於 8192 bytes 不截斷且入選候選完整原樣保留 score_breakdown、超長截斷時仍保留頂層拒絕與入選統計、負例匯出每筆含 truncated 旗標，且同步中維持不搜尋並按 observed_state 統計略過分佈
 ```
 
 | 案例 ID | 描述 | 預期結果 | 類型 | 行為狀態 | 自動化手段 | 資料計畫 |
 |---|---|---|---|---|---|---|
-| ACP35_S04_1 | 於 `shadow` 模式下對含 20 筆匹配文件之 `clean` 索引執行 `UserPromptSubmit` hook（一般長度 prompt 與觸發 `_fit` 裁切之超長 `prompt_text`），並測試 `running`/`requested` 非 `clean` 狀態 | 一般 20 筆候選單筆 JSONL `<= 4096` bytes 且 `truncated` 為 `False`；入選候選保留非空 `score_breakdown`，未入選候選保留 `source_root_id`、`relative_path`、`accepted=False`、`reject_reason` 與精簡 `score`/`coverage`（不含嵌套 `score_breakdown`）；頂層含裁切前 `candidate_total`、`accepted_sources`、`rejection_reasons` 且在超長 `prompt_text` 觸發 `truncated=True` 後仍完整保留；非 `clean` 狀態維持 `would_notify=True` 且不執行搜尋 | 邊界 | 新增 | integration | fake（於 `tmp_path` 建立 20+ 份測試文件索引並呼叫真實 hook 決策與 `shadowlog` 寫入驗證） |
+| ACP35_S04_1 | 於 `shadow` 模式下對含 20 筆匹配文件之 `clean` 索引執行 `UserPromptSubmit` hook（一般長度 prompt 與觸發 `_fit` 裁切之超長 `prompt_text`），並測試 `running`/`requested` 非 `clean` 狀態 | 一般 20 筆候選（含真實長路徑）單筆 JSONL `<= 8192` bytes（`SHADOW_RECORD_MAX_BYTES = 8192`）且 `truncated` 為 `False`；入選候選完整原樣保留 7 項特徵 `{raw, normalized, weight}` 之 `score_breakdown`，未入選候選保留 `source_root_id`、`relative_path`、`accepted=False`、`reject_reason` 與精簡 `score`/`coverage`（不含嵌套 `score_breakdown`）；頂層含裁切前 `candidate_total`、`accepted_sources`、`rejection_reasons` 且在超長 `prompt_text` 觸發 `truncated=True` 後仍完整保留；非 `clean` 狀態維持 `would_notify=True` 且不執行搜尋 | 邊界 | 新增 | integration | fake（於 `tmp_path` 建立 20+ 份測試文件索引並呼叫真實 hook 決策與 `shadowlog` 寫入驗證） |
 | ACP35_S04_2 | 對混合新格式（含未截斷、超長截斷與不同 `observed_state` 之 `would_notify`）與舊格式（無頂層統計欄位）之 shadow 目錄執行 `export_negative_candidates` 與 `scripts/shadow_report.py` CLI | 匯出檔案權限為 `0600`、預設不含 `prompt_text`，每筆匯出列皆含布林 `truncated` 欄位（舊格式安全回退 `False`）；`analyze_shadow_dir` 與 `shadow_report.py --format json` 即使面對尾端候選被裁切的紀錄仍能精確還原全部 `rejection_reasons` 與 `accepted_sources` 計數，並輸出 `would_notify` 各 `observed_state` 分佈 | 入口 | 新增 | integration | fake（於 `tmp_path` 構造新舊格式與截斷 shadow JSONL，呼叫 `export_negative_candidates` 與 `shadow_report.py` CLI 子程序驗證） |
 
 ## ACP35_S05 唯讀校準集 auto_hint 診斷工具與 §8.5 保留集防洩漏護欄
