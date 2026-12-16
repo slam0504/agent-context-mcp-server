@@ -194,43 +194,54 @@ def _descendant_dirs(root_path: Path, max_depth: int, exclude_dirs: Sequence[str
     # spec 3.8), a single unreadable subdirectory here must not blank out the entire
     # cross-source slug index — scan_roots are merged together, so one bad directory under
     # one scan_root would otherwise erase ownership resolution for every OTHER directory
-    # too. Instead, record the failure visibly (both iterdir() and lstat()/resolve() errors)
+    # too. Instead, record the failure visibly (both scandir() and stat()/resolve() errors)
     # and keep walking the rest of the tree; build_slug_index() wraps these (path, message)
     # pairs into SlugIndexError with the owning scan_root_id, collected into
     # SlugDirectoryIndex.errors, which inventory surfaces at the report level.
     #
-    # entry.is_symlink()/entry.is_dir() are deliberately NOT used here: on Python 3.14 both
-    # catch OSError internally and return False, so a PermissionError on stat() while
-    # classifying an entry would silently look identical to "this entry doesn't exist" or
-    # "this isn't a directory" — the entry would just vanish from the index with no error.
-    # entry.lstat() + stat.S_ISLNK/S_ISDIR classify from one explicit stat() call whose
-    # OSError we control directly.
+    # Path.is_symlink()/Path.is_dir() catch OSError internally on Python 3.14 and return
+    # False, while DirEntry.is_symlink()/DirEntry.is_dir() rely on cached readdir d_type
+    # without calling lstat — either way a PermissionError on stat() while classifying an
+    # entry could vanish silently with no error. entry.stat(follow_symlinks=False) +
+    # stat.S_ISLNK/S_ISDIR classify from one explicit lstat call whose OSError we control
+    # directly, discarding regular files on the fly without Path allocation or sorting.
+    # The ScandirIterator is closed before sorting surviving directories/errors or recursing
+    # so at most one directory descriptor is open at any depth.
     found: set[Path] = set()
     errors: list[tuple[Path, str]] = []
+    exclude_set = frozenset(exclude_dirs)
 
     def _walk(current: Path, depth: int) -> None:
         if depth > max_depth:
             return
+        events: list[tuple[str, Path, str | None]] = []
         try:
-            entries = sorted(current.iterdir())
+            with os.scandir(current) as it:
+                for entry in it:
+                    name = entry.name
+                    if name in exclude_set:
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        # Race: entry was listed by scandir() but is gone by the time we stat it.
+                        # Not an enumeration failure — the entry simply no longer exists.
+                        continue
+                    except OSError as exc:
+                        events.append((name, Path(entry.path), str(exc)))
+                        continue
+                    if stat.S_ISLNK(st.st_mode):
+                        continue
+                    if not stat.S_ISDIR(st.st_mode):
+                        continue
+                    events.append((name, Path(entry.path), None))
         except OSError as exc:
             errors.append((current, str(exc)))
             return
-        for entry in entries:
-            if entry.name in exclude_dirs:
-                continue
-            try:
-                st = entry.lstat()
-            except FileNotFoundError:
-                # Race: entry was listed by iterdir() but is gone by the time we stat it.
-                # Not an enumeration failure — the entry simply no longer exists.
-                continue
-            except OSError as exc:
-                errors.append((entry, str(exc)))
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                continue
-            if not stat.S_ISDIR(st.st_mode):
+        events.sort(key=lambda item: item[0])
+        for _, entry_path, stat_error in events:
+            if stat_error is not None:
+                errors.append((entry_path, stat_error))
                 continue
             try:
                 # strict=True: Path.resolve()'s own default silently swallows a
@@ -238,12 +249,12 @@ def _descendant_dirs(root_path: Path, max_depth: int, exclude_dirs: Sequence[str
                 # component — see canonical_path()'s own docstring — which would index
                 # this entry under a best-effort, possibly-wrong resolved identity instead
                 # of surfacing the failure.
-                resolved = canonical_path(entry, strict=True)
+                resolved = canonical_path(entry_path, strict=True)
             except OSError as exc:
-                errors.append((entry, str(exc)))
+                errors.append((entry_path, str(exc)))
                 continue
             found.add(resolved)
-            _walk(entry, depth + 1)
+            _walk(entry_path, depth + 1)
 
     _walk(root_path, 0)
     return found, errors

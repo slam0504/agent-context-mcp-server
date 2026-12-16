@@ -762,6 +762,8 @@ def test_index_paths_ignores_an_unreferenced_broken_scan_root_when_every_target_
 
 
 def test_index_paths_ignores_a_slug_index_error_when_every_target_is_processed(tmp_path, monkeypatch):
+    import os
+
     (tmp_path / "scan" / "blocked").mkdir(parents=True)
     scan_root = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
     root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
@@ -769,14 +771,14 @@ def test_index_paths_ignores_a_slug_index_error_when_every_target_is_processed(t
     _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
     assert sync.rebuild(config).outcome == "succeeded"
     _write(tmp_path / "approved" / "b.md", b"---\nname: b\n---\nBody two.\n")
-    real_iterdir = Path.iterdir
+    real_scandir = os.scandir
 
-    def _flaky_iterdir(self):
-        if self == tmp_path / "scan" / "blocked":
+    def _flaky_scandir(path="."):
+        if not isinstance(path, int) and Path(os.fsdecode(os.fspath(path))) == tmp_path / "scan" / "blocked":
             raise PermissionError("simulated permission error")
-        return real_iterdir(self)
+        return real_scandir(path)
 
-    monkeypatch.setattr(Path, "iterdir", _flaky_iterdir)
+    monkeypatch.setattr(os, "scandir", _flaky_scandir)
 
     result = sync.index_paths(config, [tmp_path / "approved" / "b.md"], cwd=tmp_path)
 

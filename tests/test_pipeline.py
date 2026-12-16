@@ -122,19 +122,21 @@ def test_plan_run_ownership_complete_is_false_independent_of_discovery_complete(
     # git repo's working tree (no early stop at .git), while observe_repos() stops
     # descending the moment it sees a .git marker. A permission error on a subdirectory
     # INSIDE the repo therefore breaks slug indexing without breaking repo discovery.
+    import os
+
     repo = tmp_path / "repo-a"
     gitutil.init_repo(repo)
     blocked = repo / "blocked"
     blocked.mkdir()
 
-    real_iterdir = Path.iterdir
+    real_scandir = os.scandir
 
-    def _flaky_iterdir(self):
-        if self == blocked:
+    def _flaky_scandir(path="."):
+        if not isinstance(path, int) and Path(os.fsdecode(os.fspath(path))) == blocked:
             raise PermissionError("simulated permission error")
-        return real_iterdir(self)
+        return real_scandir(path)
 
-    monkeypatch.setattr(Path, "iterdir", _flaky_iterdir)
+    monkeypatch.setattr(os, "scandir", _flaky_scandir)
     scan_root = ScanRoot(scan_root_id="pg", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
     discovered = [DiscoveredSource(kind="superpowers_docs", scan_root_id="pg")]
     config = _config(tmp_path, scan_roots=[scan_root], discovered_sources=discovered)

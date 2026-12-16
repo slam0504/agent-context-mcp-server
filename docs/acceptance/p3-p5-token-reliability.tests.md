@@ -4,6 +4,7 @@
 
 | 案例 ID | 測試識別 | 原始檔 |
 |---|---|---|
+| ACP35_S01_1 | `tests.ownership.test_slug_scandir::test_ACP35_S01_1_scandir_closes_iterator_before_recursion_skips_path_iterdir_and_preserves_error_semantics` | `tests/ownership/test_slug_scandir.py` |
 
 ## ACP35_S02
 

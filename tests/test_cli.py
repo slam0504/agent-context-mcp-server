@@ -160,6 +160,8 @@ def test_cli_inventory_returns_nonzero_on_slug_index_error_even_with_no_enumerat
     # slug_index_errors is a report-level failure independent of any single source's
     # enumeration_error (build_slug_index() runs off config.local.scan_roots regardless of
     # roots/discovered_sources) — the CLI must still exit non-zero for it.
+    import os
+
     config_dir, local_path = _write_minimal_project_config(tmp_path)
     local_data = yaml.safe_load(local_path.read_text(encoding="utf-8"))
     blocked = tmp_path / "blocked"
@@ -168,14 +170,14 @@ def test_cli_inventory_returns_nonzero_on_slug_index_error_even_with_no_enumerat
     local_data["scan_roots"] = [{"scan_root_id": "pg", "path": str(tmp_path), "max_depth": 5, "exclude_dirs": [], "follow_symlinks": False}]
     local_path.write_text(yaml.safe_dump(local_data), encoding="utf-8")
 
-    real_iterdir = Path.iterdir
+    real_scandir = os.scandir
 
-    def _flaky_iterdir(self):
-        if self == blocked:
+    def _flaky_scandir(path="."):
+        if not isinstance(path, int) and Path(os.fsdecode(os.fspath(path))) == blocked:
             raise PermissionError("simulated permission error")
-        return real_iterdir(self)
+        return real_scandir(path)
 
-    monkeypatch.setattr(Path, "iterdir", _flaky_iterdir)
+    monkeypatch.setattr(os, "scandir", _flaky_scandir)
 
     exit_code = main(["inventory", "--config-dir", str(config_dir), "--local-config", str(local_path), "--format", "json"])
 

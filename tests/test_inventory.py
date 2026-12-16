@@ -606,14 +606,14 @@ def test_run_inventory_surfaces_slug_index_errors(tmp_path, monkeypatch):
     blocked.mkdir()
     (blocked / "inner").mkdir()
 
-    real_iterdir = Path.iterdir
+    real_scandir = os.scandir
 
-    def _flaky_iterdir(self):
-        if self == blocked:
+    def _flaky_scandir(path="."):
+        if not isinstance(path, int) and Path(os.fsdecode(os.fspath(path))) == blocked:
             raise PermissionError("simulated permission error")
-        return real_iterdir(self)
+        return real_scandir(path)
 
-    monkeypatch.setattr(Path, "iterdir", _flaky_iterdir)
+    monkeypatch.setattr(os, "scandir", _flaky_scandir)
     scan_root = ScanRoot(scan_root_id="pg", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
     config = _config(tmp_path, scan_roots=[scan_root])
 
@@ -822,14 +822,14 @@ def test_report_to_json_includes_slug_index_errors(tmp_path, monkeypatch):
     blocked.mkdir()
     (blocked / "inner").mkdir()
 
-    real_iterdir = Path.iterdir
+    real_scandir = os.scandir
 
-    def _flaky_iterdir(self):
-        if self == blocked:
+    def _flaky_scandir(path="."):
+        if not isinstance(path, int) and Path(os.fsdecode(os.fspath(path))) == blocked:
             raise PermissionError("simulated permission error")
-        return real_iterdir(self)
+        return real_scandir(path)
 
-    monkeypatch.setattr(Path, "iterdir", _flaky_iterdir)
+    monkeypatch.setattr(os, "scandir", _flaky_scandir)
     scan_root = ScanRoot(scan_root_id="pg", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
     config = _config(tmp_path, scan_roots=[scan_root])
     report = run_inventory(config)
@@ -871,14 +871,14 @@ def test_report_to_markdown_contains_slug_index_errors_section(tmp_path, monkeyp
     blocked.mkdir()
     (blocked / "inner").mkdir()
 
-    real_iterdir = Path.iterdir
+    real_scandir = os.scandir
 
-    def _flaky_iterdir(self):
-        if self == blocked:
+    def _flaky_scandir(path="."):
+        if not isinstance(path, int) and Path(os.fsdecode(os.fspath(path))) == blocked:
             raise PermissionError("simulated permission error")
-        return real_iterdir(self)
+        return real_scandir(path)
 
-    monkeypatch.setattr(Path, "iterdir", _flaky_iterdir)
+    monkeypatch.setattr(os, "scandir", _flaky_scandir)
     scan_root = ScanRoot(scan_root_id="pg", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
     config = _config(tmp_path, scan_roots=[scan_root])
     report = run_inventory(config)
