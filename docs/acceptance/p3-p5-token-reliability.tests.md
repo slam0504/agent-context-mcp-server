@@ -28,3 +28,4 @@
 
 | 案例 ID | 測試識別 | 原始檔 |
 |---|---|---|
+| ACP35_S05_1 | `tests.evalkit.test_calibration_diag::test_ACP35_S05_1_calibration_autohint_diag_is_readonly_enforces_holdout_guardrails_and_diagnoses_misses` | `tests/evalkit/test_calibration_diag.py` |
