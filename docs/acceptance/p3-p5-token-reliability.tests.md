@@ -17,6 +17,7 @@
 
 | 案例 ID | 測試識別 | 原始檔 |
 |---|---|---|
+| ACP35_S03_1 | `tests.query.test_get::test_ACP35_S03_1_run_get_checks_primary_key_visibility_first_and_scopes_group_ranking_to_single_content_group` | `tests/query/test_get.py` |
 
 ## ACP35_S04
 
