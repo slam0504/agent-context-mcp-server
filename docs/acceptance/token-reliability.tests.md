@@ -16,6 +16,8 @@
 
 | 案例 ID | 測試識別 | 原始檔 |
 |---|---|---|
+| ACTR_S03_1 | `tests.runtime.test_doctor_cli::test_ACTR_S03_1_doctor_cli_reports_ingest_errors_while_state_stays_clean` | `tests/runtime/test_doctor_cli.py` |
+| ACTR_S03_2 | `tests.runtime.test_doctor_states::test_ACTR_S03_2_doctor_collect_handles_missing_incompatible_or_dropped_ingest_errors_table` | `tests/runtime/test_doctor_states.py` |
 
 ## ACTR_S04
 

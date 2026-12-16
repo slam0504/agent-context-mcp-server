@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -192,3 +193,66 @@ def test_importing_the_cli_does_not_load_doctor_or_the_sync_core(child_env):
 
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == "[]"
+
+
+def record_data_source(case_id: str, test_id: str, mode: str, detail: str) -> None:
+    """Append a BDD data-source audit record to $AC_RUN_DIR/data-sources.jsonl when running under ac_trace."""
+    run_dir = os.environ.get("AC_RUN_DIR", "").strip()
+    if not run_dir:
+        return
+    out_path = Path(run_dir) / "data-sources.jsonl"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"case": case_id, "test": test_id, "mode": mode, "detail": detail}
+    with out_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def test_ACTR_S03_1_doctor_cli_reports_ingest_errors_while_state_stays_clean(project, clock, capsys):
+    record_data_source(
+        "ACTR_S03_1",
+        "tests.runtime.test_doctor_cli::test_ACTR_S03_1_doctor_cli_reports_ingest_errors_while_state_stays_clean",
+        "fake",
+        "tmp_path repo with oversized and invalid-utf8 files rebuilt via sync.rebuild and inspected via cli doctor",
+    )
+    project.write_doc("a.md")
+    (project.approved / "oversized.md").write_bytes(b"x" * (1_048_576 + 1))
+    (project.approved / "bad_utf8.md").write_bytes(b"\xff\xfe")
+
+    result = sync.rebuild(project.load())
+    assert result.outcome == "completed_with_errors" and result.clean and result.ingest_errors == 2
+    project.layout.ensure_dirs()
+
+    code_json, out_json, err_json = _doctor(project, capsys, "--json")
+    code_text, out_text, err_text = _doctor(project, capsys)
+
+    # AC-ASSERT: ACTR_S03_1 doctor json and text expose ingest_errors summary and details while keeping state clean and exit 0
+    assert code_json == 0 and err_json == ""
+    data = json.loads(out_json)
+    assert data["state"] == "clean" and data["exit_code"] == 0
+    assert "ingest_errors" in data
+    ingest_errors = data["ingest_errors"]
+    assert ingest_errors["count"] == 2
+    assert ingest_errors["by_kind"] == {"too_large": 1, "utf8_decode": 1}
+    items = ingest_errors["items"]
+    assert len(items) == 2
+    assert items[0]["source_root_id"] == "approved-memory"
+    assert items[0]["relative_path"] == "bad_utf8.md"
+    assert items[0]["error_kind"] == "utf8_decode"
+    assert isinstance(items[0]["message"], str) and items[0]["message"] != ""
+    assert items[1]["source_root_id"] == "approved-memory"
+    assert items[1]["relative_path"] == "oversized.md"
+    assert items[1]["error_kind"] == "too_large"
+    assert isinstance(items[1]["message"], str) and "max_file_bytes" in items[1]["message"]
+
+    assert code_text == 0 and err_text == ""
+    text_lines = out_text.splitlines()
+    assert text_lines[0] == "state: clean"
+    assert text_lines[1] == "exit code: 0"
+    assert "ingest errors: 2 (too_large=1, utf8_decode=1)" in text_lines
+    for item in items:
+        expected_line = f"  {item['source_root_id']}/{item['relative_path']} [{item['error_kind']}]: {item['message']}"
+        assert expected_line in text_lines
+
+    report = doctor.collect(project.load(), clock=clock)
+    assert not doctor.render_text(report).endswith("\n")
+    assert not doctor.render_json(report).endswith("\n")

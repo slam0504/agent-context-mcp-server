@@ -194,6 +194,24 @@ class DiscoveryReport:
 
 
 @dataclass(frozen=True)
+class IngestErrorEntry:
+    source_root_id: str
+    relative_path: str
+    error_kind: str
+    message: str
+
+
+@dataclass(frozen=True)
+class IngestErrorsReport:
+    count: int
+    by_kind: dict[str, int]
+    items: tuple[IngestErrorEntry, ...]
+
+
+EMPTY_INGEST_ERRORS = IngestErrorsReport(count=0, by_kind={}, items=())
+
+
+@dataclass(frozen=True)
 class DoctorReport:
     generated_at: datetime
     state: str
@@ -215,6 +233,7 @@ class DoctorReport:
     source_roots: tuple[RootEnumeration, ...]
     discovery: DiscoveryReport
     suggestions: tuple[str, ...]
+    ingest_errors: IngestErrorsReport = EMPTY_INGEST_ERRORS
 
 
 @dataclass(frozen=True)
@@ -232,6 +251,7 @@ class _Index:
     roots: tuple[RootEnumeration, ...]
     manifest: dict[str, RepoEntry]
     has_baseline: bool
+    ingest_errors: IngestErrorsReport
 
 
 def exit_code(report: DoctorReport) -> int:
@@ -288,6 +308,7 @@ def collect(config: AppConfig, *, clock: Clock) -> DoctorReport:
         source_roots=roots,
         discovery=discovery,
         suggestions=(),
+        ingest_errors=index.ingest_errors if index is not None else EMPTY_INGEST_ERRORS,
     )
     return replace(report, suggestions=tuple(_suggestions(report, plan=plan)))
 
@@ -433,6 +454,7 @@ def _read_index(db_path: Path, now: datetime) -> tuple[_Index | None, str | None
     except (schema.SchemaMismatchError, schema.JournalModeError, sqlite3.Error, OSError) as exc:
         return None, str(exc)
     try:
+        conn.execute("BEGIN")
         meta = schema.read_meta(conn)
         root_rows = conn.execute(
             "SELECT source_root_id, kind, last_enum_status, last_enum_at FROM source_roots ORDER BY source_root_id"
@@ -441,18 +463,35 @@ def _read_index(db_path: Path, now: datetime) -> tuple[_Index | None, str | None
             "SELECT repo_identity, common_dir, scan_root_id, main_checkout_relative, status FROM repos "
             "ORDER BY repo_identity"
         ).fetchall()
+        ingest_rows = conn.execute(
+            "SELECT source_root_id, relative_path, error_kind, message FROM ingest_errors "
+            "ORDER BY source_root_id, relative_path"
+        ).fetchall()
         # A hand-edited index can hold a BLOB where the schema says text. It is caught while the rows
         # become report values, so it ends up in index_error and not later in a sort or a render.
         manifest = {entry.repo_identity: entry for entry in map(_repo_entry, repo_rows)}
         roots = tuple(_root(row, now) for row in root_rows)
+        ingest_items = tuple(_ingest_error_entry(row) for row in ingest_rows)
+        counts: dict[str, int] = {}
+        for item in ingest_items:
+            counts[item.error_kind] = counts.get(item.error_kind, 0) + 1
+        ingest_errors = IngestErrorsReport(
+            count=len(ingest_items),
+            by_kind={kind: counts[kind] for kind in sorted(counts)},
+            items=ingest_items,
+        )
     except (sqlite3.Error, TypeError, KeyError) as exc:
         return None, str(exc)
     finally:
-        conn.close()
+        try:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        finally:
+            conn.close()
     # A clean full sync (rebuild included) writes the whole manifest, so an empty manifest after
     # one is a real "no repos" baseline; before the first one it is "nothing recorded yet".
     has_baseline = bool(manifest) or meta["last_clean_generation"] is not None
-    return _Index(roots, manifest, has_baseline), None
+    return _Index(roots, manifest, has_baseline, ingest_errors), None
 
 
 def _text(value: object, where: str) -> str:
@@ -469,6 +508,15 @@ def _repo_entry(row: Sequence[object]) -> RepoEntry:
     return RepoEntry(
         _text(row[0], "repos.repo_identity"), _text(row[1], "repos.common_dir"), _text(row[2], "repos.scan_root_id"),
         _text_or_none(row[3], "repos.main_checkout_relative"), _text(row[4], "repos.status"),
+    )
+
+
+def _ingest_error_entry(row: Sequence[object]) -> IngestErrorEntry:
+    return IngestErrorEntry(
+        _text(row[0], "ingest_errors.source_root_id"),
+        _text(row[1], "ingest_errors.relative_path"),
+        _text(row[2], "ingest_errors.error_kind"),
+        _text(row[3], "ingest_errors.message"),
     )
 
 
@@ -795,7 +843,14 @@ def _json_default(value: object) -> str:
 
 def to_dict(report: DoctorReport) -> dict[str, object]:
     """The report's fields as plain data, plus the exit code; datetimes are left for render_json."""
-    return {**asdict(report), "exit_code": exit_code(report)}
+    data = asdict(report)
+    data["ingest_errors"] = {
+        "count": report.ingest_errors.count,
+        "by_kind": dict(report.ingest_errors.by_kind),
+        "items": [asdict(item) for item in report.ingest_errors.items],
+    }
+    data["exit_code"] = exit_code(report)
+    return data
 
 
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
@@ -897,6 +952,16 @@ def _discovery_lines(discovery: DiscoveryReport) -> list[str]:
     return lines
 
 
+def _ingest_error_lines(ingest_errors: IngestErrorsReport) -> list[str]:
+    if ingest_errors.count <= 0:
+        return []
+    summary = ", ".join(f"{kind}={count}" for kind, count in sorted(ingest_errors.by_kind.items()))
+    lines = [f"ingest errors: {ingest_errors.count} ({summary})"]
+    for item in ingest_errors.items:
+        lines.append(f"  {item.source_root_id}/{item.relative_path} [{item.error_kind}]: {item.message}")
+    return lines
+
+
 def render_text(report: DoctorReport) -> str:
     lines = [f"state: {report.state}" + (f" ({report.reason})" if report.reason else "")]
     lines.append(f"exit code: {exit_code(report)}")
@@ -933,6 +998,7 @@ def render_text(report: DoctorReport) -> str:
         for root in report.source_roots:
             when = "never enumerated" if root.last_enum_at is None else _since(root.age_seconds)
             lines.append(f"  {root.source_root_id}: {when} ({root.last_enum_status or '-'})")
+    lines.extend(_ingest_error_lines(report.ingest_errors))
     lines.extend(_discovery_lines(report.discovery))
     if report.suggestions:
         lines.append("suggestions:")
