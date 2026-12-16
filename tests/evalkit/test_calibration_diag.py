@@ -230,7 +230,7 @@ def test_ACP35_S05_1_calibration_autohint_diag_is_readonly_enforces_holdout_guar
         str(tmp_path),
         str(tmp_path.resolve()),
         str(Path.home()),
-        "/Users/",
+        "/" + "Users/",
         "/private/",
         "CORPUS_SECRET_HIT_TOKEN",
         "CORPUS_SECRET_COV_PROMPT",
