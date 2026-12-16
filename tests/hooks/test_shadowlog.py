@@ -273,14 +273,14 @@ def test_prune_removes_only_files_past_retention(tmp_path, layout):
     assert prune_shadow_logs(StateLayout(tmp_path / "missing"), now=now) == 0
 
 
-def _mixed(accepted_at, total=60, pad=100):
+def _mixed(accepted_at, total=60, pad=160):
     return [
         {"path": f"doc-{i}.md", "accepted": i in accepted_at, "pad": "c" * pad} for i in range(total)
     ]
 
 
 def test_truncation_drops_rejected_candidates_before_accepted_ones(tmp_path, layout):
-    accepted_at = {0, 3, 45, 58}  # accepted entries ranked far beyond what 4096 bytes would keep by tail order
+    accepted_at = {0, 3, 45, 58}  # accepted entries ranked far beyond what 8192 bytes would keep by tail order
     candidates = _mixed(accepted_at)
     record = {"record_type": "decision", "invocation_id": "mix", "candidates": candidates}
     append_shadow_record(layout, record, day=DAY)
@@ -299,8 +299,8 @@ def test_truncation_drops_rejected_candidates_before_accepted_ones(tmp_path, lay
 def test_truncation_removes_prompt_text_before_any_accepted_candidate(tmp_path, layout):
     accepted_at = set(range(0, 60, 6))
     record = {
-        "record_type": "decision", "invocation_id": "txt", "candidates": _mixed(accepted_at, pad=40),
-        "prompt_text": "p" * 3600,
+        "record_type": "decision", "invocation_id": "txt", "candidates": _mixed(accepted_at, pad=80),
+        "prompt_text": "p" * 7800,
     }
     append_shadow_record(layout, record, day=DAY)
 
@@ -333,3 +333,41 @@ def test_write_that_makes_no_progress_is_logged_instead_of_hanging(tmp_path, lay
 
     assert "append failed" in _log_text(layout) and "no progress" in _log_text(layout)
     assert len(calls) >= 2 and read_shadow_records(shadow_log_path(layout, DAY)).records == ()
+
+
+def test_truncation_preserves_pre_truncation_summary_fields_across_all_stages(tmp_path, layout):
+    base_stats = {
+        "candidate_total": 60,
+        "accepted_sources": ["approved-memory/doc-0.md", "approved-memory/doc-3.md"],
+        "rejection_reasons": {"max_hints": 40, "coverage": 18},
+    }
+    # Stage 1: rejected tail trimmed -> stats intact
+    stage1_rec = {
+        "record_type": "decision", "invocation_id": "s1",
+        "candidates": _mixed({0, 3}, total=60, pad=160), **base_stats,
+    }
+    append_shadow_record(layout, stage1_rec, day=DAY)
+
+    # Stage 2: prompt_text dropped -> stats intact
+    stage2_rec = {
+        "record_type": "decision", "invocation_id": "s2",
+        "candidates": _mixed(set(range(0, 60, 6)), total=60, pad=80),
+        "prompt_text": "p" * 7800, **base_stats,
+    }
+    append_shadow_record(layout, stage2_rec, day=DAY)
+
+    # Stage 3: accepted tail trimmed -> stats intact
+    stage3_rec = {
+        "record_type": "decision", "invocation_id": "s3",
+        "candidates": _mixed(set(range(60)), total=60, pad=160), **base_stats,
+    }
+    append_shadow_record(layout, stage3_rec, day=DAY)
+
+    records = read_shadow_records(shadow_log_path(layout, DAY)).records
+    assert len(records) == 3
+    for rec in records:
+        assert rec["truncated"] is True
+        assert rec["candidate_total"] == base_stats["candidate_total"]
+        assert rec["accepted_sources"] == base_stats["accepted_sources"]
+        assert rec["rejection_reasons"] == base_stats["rejection_reasons"]
+    assert "prompt_text" not in records[1]

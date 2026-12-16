@@ -23,6 +23,7 @@
 
 | 案例 ID | 測試識別 | 原始檔 |
 |---|---|---|
+| ACP35_S04_1 | `tests.hooks.test_prompt::test_ACP35_S04_1_shadow_decision_slims_rejected_candidates_fits_20_candidates_and_preserves_pre_truncation_stats` | `tests/hooks/test_prompt.py` |
 
 ## ACP35_S05
 

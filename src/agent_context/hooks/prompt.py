@@ -97,12 +97,22 @@ class _Call:
         self, *, skip_reason: str | None = None, would_notify: bool = False, candidates: list[dict[str, Any]] | None = None,
         dedup_applied: bool = False,
     ) -> None:
+        cands = candidates or []
+        accepted_sources: list[str] = []
+        rejection_reasons: dict[str, int] = {}
+        for c in cands:
+            if c.get("accepted"):
+                accepted_sources.append(f"{c['source_root_id']}/{c['relative_path']}")
+            else:
+                reason = c.get("reject_reason") or "unknown"
+                rejection_reasons[reason] = rejection_reasons.get(reason, 0) + 1
         record: dict[str, Any] = {
             "ts": self.clock.now().isoformat(), "record_type": "decision", "invocation_id": self.invocation_id,
             "session_hash": self.session_hash, "prompt_sha256": _sha256(self.prompt), "prompt_chars": len(self.prompt),
             "mode": self.mode, "observed_state": self.observed_state, "reason": self.reason,
-            "would_notify": would_notify, "would_inject": any(c["accepted"] for c in candidates or ()),
-            "candidates": candidates or [], "dedup_applied": dedup_applied, "skip_reason": skip_reason,
+            "would_notify": would_notify, "would_inject": bool(accepted_sources),
+            "candidates": cands, "candidate_total": len(cands), "accepted_sources": accepted_sources,
+            "rejection_reasons": rejection_reasons, "dedup_applied": dedup_applied, "skip_reason": skip_reason,
             "elapsed_ms": round(self.budget.elapsed_ms(), 1), "ranker_version": self.ranker_version,
             "hint_version": self.hint_version, "index_generation": self.index_generation, "truncated": False,
         }
@@ -188,10 +198,24 @@ def _choose(call: _Call, gate: OutputGate, session_id: str, results: list[Any], 
     for r in results:
         ident = (r.source_root_id, r.relative_path)
         accepted, reason = outcome.get(ident, (False, reasons.get(ident)))
-        candidates.append({
-            "source_root_id": r.source_root_id, "relative_path": r.relative_path, "score_breakdown": r.score_breakdown,
-            "accepted": accepted, "reject_reason": reason,
-        })
+        if accepted:
+            candidates.append({
+                "source_root_id": r.source_root_id,
+                "relative_path": r.relative_path,
+                "score_breakdown": r.score_breakdown,
+                "accepted": True,
+                "reject_reason": reason,
+            })
+        else:
+            coverage = (r.score_breakdown.get("coverage") or {}).get("normalized", 0.0)
+            candidates.append({
+                "source_root_id": r.source_root_id,
+                "relative_path": r.relative_path,
+                "accepted": False,
+                "reject_reason": reason,
+                "score": round(float(r.score), 4),
+                "coverage": round(float(coverage), 4),
+            })
     return sections, candidates
 
 

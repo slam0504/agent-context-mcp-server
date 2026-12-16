@@ -6,7 +6,10 @@ import json
 import os
 import subprocess
 import sys
+from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -14,11 +17,17 @@ from agent_context.hooks import entry, prompt
 from agent_context.hooks.budget import DeadlineAbandoned
 from agent_context.hooks.payload import HookCommon, UserPromptSubmit
 from agent_context.hooks.sessions import claim_hint, session_dir, sessions_root
-from agent_context.hooks.shadowlog import read_shadow_records, shadow_dir, shadow_log_path
+from agent_context.hooks.shadowlog import (
+    SHADOW_RECORD_MAX_BYTES,
+    read_shadow_records,
+    shadow_dir,
+    shadow_log_path,
+)
 from agent_context.ownership.slug import canonical_path
 from agent_context.query.errors import DEADLINE_EXCEEDED, INDEX_UNAVAILABLE, QueryError
 from agent_context.runtime.pending import new_marker, write_marker
 from agent_context.runtime.statefiles import SYSTEM_CLOCK
+from agent_context.runtime.status import StatusFile, write_status
 from agent_context.store import sync
 from agent_context.runtime.worklog import log_event  # noqa: F401  (documents where worker.log lines come from)
 from tests.hooks.prompt_support import (
@@ -578,3 +587,171 @@ def test_user_prompt_submit_on_a_damaged_index_exits_zero_with_blank_or_one_lega
                 assert set(hint) == {"hookEventName", "additionalContext"}
                 assert hint["hookEventName"] == "UserPromptSubmit"
                 assert isinstance(hint["additionalContext"], str)
+
+
+def _record_data_source(case_id: str, test_id: str, mode: str, detail: str) -> None:
+    """Append a BDD data-source audit record to $AC_RUN_DIR/data-sources.jsonl when running under ac_trace."""
+    run_dir = os.environ.get("AC_RUN_DIR", "").strip()
+    if not run_dir:
+        return
+    out_path = Path(run_dir) / "data-sources.jsonl"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"case": case_id, "test": test_id, "mode": mode, "detail": detail}
+    with out_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def test_ACP35_S04_1_shadow_decision_slims_rejected_candidates_fits_20_candidates_and_preserves_pre_truncation_stats(
+    ip, harness, monkeypatch,
+):
+    _record_data_source(
+        "ACP35_S04_1",
+        "tests.hooks.test_prompt::test_ACP35_S04_1_shadow_decision_slims_rejected_candidates_fits_20_candidates_and_preserves_pre_truncation_stats",
+        "fake",
+        "22+ synthetic documents with realistic long relative paths in tmp_path index exercising UserPromptSubmit shadow mode with 20 candidates, untouched accepted 7-feature score_breakdown, oversized prompt_text _fit truncation under 8192B, and running/requested non-clean states",
+    )
+    # Build 22 matching documents at ip.approved_dir top level (approved_memory uses include_globs=["*.md"])
+    # with realistic long filenames (69-200 chars, <= macOS NAME_MAX=255):
+    # 1 oversized eligible doc (too_long), 14 normal eligible docs (3 accepted + 11 max_hints),
+    # and 7 low-coverage docs (coverage).
+    long_stem = "zz-long-" + ("x" * 235)
+    long_desc = "zanzibar protocol " + ("d " * 90)
+    (ip.approved_dir / f"{long_stem}.md").write_text(
+        f"---\nname: {long_stem}\ndescription: {long_desc}\n---\n" + ("zanzibar protocol " * 17) + "\n",
+        encoding="utf-8",
+    )
+    for n in range(14):
+        stem = f"zz-doc-{n:02d}-detailed-reference-guide-for-auto-hint-calibration-notes"
+        (ip.approved_dir / f"{stem}.md").write_text(
+            f"---\nname: {stem}\n---\nzanzibar protocol note number {n}.\n",
+            encoding="utf-8",
+        )
+    for n in range(7):
+        stem = f"zz-cov-{n:02d}-partial-coverage-guidance-for-auto-hint-calibration-notes"
+        (ip.approved_dir / f"{stem}.md").write_text(
+            f"---\nname: {stem}\n---\nzanzibar partial match {n}.\n",
+            encoding="utf-8",
+        )
+    assert sync.reconcile(ip.config).outcome == "succeeded"
+
+    write_hint_config(ip, search_limit=20, max_hints=3, min_coverage=0.6, max_total_chars=940)
+
+    captured_results = {}
+    real_search = prompt._search
+
+    def capture_search(*args, **kwargs):
+        response = real_search(*args, **kwargs)
+        for r in response.results:
+            captured_results[(r.source_root_id, r.relative_path)] = r
+        return response
+
+    monkeypatch.setattr(prompt, "_search", capture_search)
+
+    # (a) 20 candidates with realistic long paths + full accepted score_breakdown fit in (4096, 8192] without truncation.
+    run_normal = harness.run(mode="shadow", prompt="zanzibar protocol")
+    assert run_normal.stdout == ""
+
+    log_file = shadow_log_path(ip.layout, T0.date())
+    decision_lines = [
+        line for line in log_file.read_text(encoding="utf-8").splitlines()
+        if line.strip() and json.loads(line).get("record_type") == "decision"
+    ]
+    assert len(decision_lines) == 1
+    raw_len = len(decision_lines[0].encode("utf-8"))
+    # AC-ASSERT: ACP35_S04_1 20-candidate shadow decision stays <= 8192 bytes with untouched accepted 7-feature score_breakdown, slimmed rejected candidates, and pre-truncation top-level stats
+    decision = json.loads(decision_lines[0])
+    assert len(decision["candidates"]) > 0
+    assert decision["truncated"] is False
+    assert len(decision["candidates"]) == 20
+    assert all(len(c["relative_path"]) >= 65 for c in decision["candidates"])
+
+    accepted = [c for c in decision["candidates"] if c["accepted"]]
+    rejected = [c for c in decision["candidates"] if not c["accepted"]]
+    assert len(accepted) == 3
+    assert len(rejected) == 17
+    expected_features = {
+        "bm25", "coverage", "authority", "current_project",
+        "weak_signal", "recency", "checkbox_progress",
+    }
+    for c in accepted:
+        sb = c["score_breakdown"]
+        assert isinstance(sb, dict)
+        assert set(sb) == expected_features
+        for detail in sb.values():
+            assert isinstance(detail, dict)
+            assert set(detail) == {"raw", "normalized", "weight"}
+        raw_result = captured_results[(c["source_root_id"], c["relative_path"])]
+        assert sb == raw_result.score_breakdown
+        weighted_sum = sum(d["normalized"] * d["weight"] for d in sb.values())
+        assert weighted_sum == pytest.approx(raw_result.score)
+    for c in rejected:
+        assert "score_breakdown" not in c
+        assert isinstance(c["source_root_id"], str) and c["source_root_id"]
+        assert isinstance(c["relative_path"], str) and c["relative_path"]
+        assert c["accepted"] is False
+        assert isinstance(c["reject_reason"], str) and c["reject_reason"]
+        assert isinstance(c["score"], (int, float))
+        assert isinstance(c["coverage"], (int, float))
+    assert len({c["reject_reason"] for c in rejected}) >= 2
+    assert SHADOW_RECORD_MAX_BYTES == 8192
+    assert 4096 < raw_len <= SHADOW_RECORD_MAX_BYTES
+
+    expected_accepted_sources = [f"{c['source_root_id']}/{c['relative_path']}" for c in accepted]
+    expected_rejection_reasons = dict(Counter(c["reject_reason"] for c in rejected))
+    assert decision["candidate_total"] == 20
+    assert decision["accepted_sources"] == expected_accepted_sources
+    assert decision["rejection_reasons"] == expected_rejection_reasons
+    assert sum(decision["rejection_reasons"].values()) == 17
+
+    # (b) Oversized prompt_text (> 10,000 chars) triggers shadowlog._fit truncation under 8192B while preserving top-level stats.
+    oversized_prompt = "zanzibar protocol " + ("a " * 5000)
+    assert len(oversized_prompt) > 10_000
+    run_truncated = harness.run(mode="shadow", prompt=oversized_prompt, log_prompt_text=True)
+    assert run_truncated.stdout == ""
+
+    decision_lines_b = [
+        line for line in log_file.read_text(encoding="utf-8").splitlines()
+        if line.strip() and json.loads(line).get("record_type") == "decision"
+    ]
+    assert len(decision_lines_b) == 2
+    assert len(decision_lines_b[-1].encode("utf-8")) <= SHADOW_RECORD_MAX_BYTES
+    decision2 = json.loads(decision_lines_b[-1])
+    assert decision2["truncated"] is True
+    assert "prompt_text" not in decision2
+    assert decision2["candidate_total"] == 20
+    assert decision2["accepted_sources"] == expected_accepted_sources
+    assert decision2["rejection_reasons"] == expected_rejection_reasons
+    assert sum(decision2["rejection_reasons"].values()) == 17
+
+    # (c) Non-clean sync states (requested / running) stay non-searching.
+    make_unsynced(ip)
+    run_requested = harness.run(mode="shadow", prompt="zanzibar protocol")
+    assert run_requested.stdout == ""
+    dec_requested = decisions(ip)[-1]
+    assert dec_requested["would_notify"] is True
+    assert dec_requested["would_inject"] is False
+    assert dec_requested["observed_state"] == "requested"
+    assert dec_requested["candidates"] == []
+    assert dec_requested["candidate_total"] == 0
+    assert dec_requested["accepted_sources"] == []
+    assert dec_requested["rejection_reasons"] == {}
+
+    running_status = replace(
+        StatusFile.initial(),
+        run_id="r-shadow-running",
+        state="running",
+        operation="reconcile",
+        started_at=T0,
+        heartbeat_at=T0,
+    )
+    write_status(ip.layout, running_status)
+    run_running = harness.run(mode="shadow", prompt="zanzibar protocol")
+    assert run_running.stdout == ""
+    dec_running = decisions(ip)[-1]
+    assert dec_running["would_notify"] is True
+    assert dec_running["would_inject"] is False
+    assert dec_running["observed_state"] == "running"
+    assert dec_running["candidates"] == []
+    assert dec_running["candidate_total"] == 0
+    assert dec_running["accepted_sources"] == []
+    assert dec_running["rejection_reasons"] == {}
