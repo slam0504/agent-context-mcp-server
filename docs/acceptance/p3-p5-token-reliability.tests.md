@@ -24,6 +24,7 @@
 | 案例 ID | 測試識別 | 原始檔 |
 |---|---|---|
 | ACP35_S04_1 | `tests.hooks.test_prompt::test_ACP35_S04_1_shadow_decision_slims_rejected_candidates_fits_20_candidates_and_preserves_pre_truncation_stats` | `tests/hooks/test_prompt.py` |
+| ACP35_S04_2 | `tests.evalkit.test_shadow_report_cli::test_ACP35_S04_2_export_negatives_includes_truncated_and_shadow_report_restores_pre_truncation_and_notify_state_stats` | `tests/evalkit/test_shadow_report_cli.py` |
 
 ## ACP35_S05
 
