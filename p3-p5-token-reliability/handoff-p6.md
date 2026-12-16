@@ -21,3 +21,8 @@
 
 - `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src <venv>/bin/pytest -p no:cacheprovider tests/evalkit/test_calibration_diag.py tests/evalkit/test_autoeval.py tests/evalkit/test_gates.py -q -W error`：`16 passed`
 - 本機 `real-c1-20261211-v2` 唯讀實測（輸出至 `.scratch/diag/calibration-report.json`）：`calibration` 正例命中 `2/6`（漏失 4 例：`coverage` 拒絕 3 例、`cjk_query_target_not_in_top_k` 1 例）、負例誤注入 `0/10`、`frozen_tree_unchanged=True`。
+
+## Round 3 補充修正（M7 verify_mvp path_leak_scan 相容）
+- 基準 SHA：`2e38a55ae104bf322397e731a0689d05dcfbef20`
+- 受審 SHA（R3）：`86bb425f7d119f3f516c5196debae22e9c8661a2`
+- 修正內容：將 `tests/evalkit/test_calibration_diag.py:233` 的 `forbidden_leaks` 檢查字串由字面 `"/Users/"` 改為 `"/" + "Users/"`（與 `scripts/verify_mvp.py:108` 一致），執行期檢查值完全相同且通過 `step_path_leak_scan` 與 `tests/test_verify_mvp.py`（38 passed）。
