@@ -11,6 +11,9 @@
 
 | 案例 ID | 測試識別 | 原始檔 |
 |---|---|---|
+| ACTR_S02_1 | `tests.query.test_get::test_ACTR_S02_1_truncated_multiline_segment_recomputes_covered_range` | `tests/query/test_get.py` |
+| ACTR_S02_2 | `tests.query.test_search::test_ACTR_S02_2_query_status_distinguishes_empty_and_truncated_states_with_zero_sql_on_skipped` | `tests/query/test_search.py` |
+| ACTR_S02_3 | `tests.query.test_integrity::test_ACTR_S02_3_ingest_integrity_counts_only_caller_visible_scope_without_path_leak` | `tests/query/test_integrity.py` |
 
 ## ACTR_S03
 

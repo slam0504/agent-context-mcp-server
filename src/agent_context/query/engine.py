@@ -22,6 +22,7 @@ from agent_context.query.context import ProjectContext
 from agent_context.query.errors import (
     DEADLINE_EXCEEDED, INDEX_UNAVAILABLE, INVALID_ARGUMENTS, NOT_FOUND, NOT_REPRESENTATIVE, QueryError,
 )
+from agent_context.query.integrity import IngestIntegrity, summarize_ingest_integrity
 from agent_context.query.parser import ParsedQuery, parse_query
 from agent_context.query.ranker import Candidate, RankerConfig, ranker_version, score_documents
 from agent_context.query.snapshot import Freshness, observe_freshness, read_snapshot
@@ -78,6 +79,9 @@ class SearchResult:
     doc_timestamp_source: str | None
 
 
+QueryStatus = Literal["ok", "no_searchable_terms", "truncated", "no_match"]
+
+
 @dataclass(frozen=True)
 class SearchResponse:
     results: list[SearchResult]
@@ -89,6 +93,20 @@ class SearchResponse:
     like_truncated: bool
     broader_scope_matches: int | None
     scored_at: str
+    query_status: QueryStatus = "ok"
+    ingest_integrity: IngestIntegrity | None = None
+
+
+def _compute_query_status(
+    parsed: ParsedQuery, *, results_count: int, like_truncated: bool
+) -> QueryStatus:
+    if parsed.fts_match is None and not parsed.like_patterns:
+        return "truncated" if (parsed.truncated or parsed.fragments_truncated) else "no_searchable_terms"
+    if parsed.truncated or parsed.fragments_truncated or like_truncated:
+        return "truncated"
+    if results_count == 0:
+        return "no_match"
+    return "ok"
 
 
 def _rep_cte(
@@ -289,7 +307,8 @@ def run_search(
     parsed = parse_query(query, mode)
     if (parsed.fts_match is None and not parsed.like_patterns) or (mode == "auto" and freshness.stale):
         return SearchResponse(
-            [], freshness, project_context, scope, ranker_version(ranker), parsed, False, None, now.isoformat()
+            [], freshness, project_context, scope, ranker_version(ranker), parsed, False, None, now.isoformat(),
+            query_status=_compute_query_status(parsed, results_count=0, like_truncated=False),
         )
 
     deadline = _Deadline(conn, ranker.manual_deadline_ms, deadline_at)
@@ -388,7 +407,8 @@ ORDER BY c.chunk_pk LIMIT ?"""
             conn, parsed, mode=mode, filters=filters, canonical_root_ids=canonical_root_ids, deadline=deadline
         )
     return SearchResponse(
-        results, freshness, project_context, scope, ranker_version(ranker), parsed, like_truncated, broader, now.isoformat()
+        results, freshness, project_context, scope, ranker_version(ranker), parsed, like_truncated, broader, now.isoformat(),
+        query_status=_compute_query_status(parsed, results_count=len(results), like_truncated=like_truncated),
     )
 
 
@@ -410,12 +430,21 @@ def search(
         freshness = observe_freshness(config, layout, meta, clock=clock)
         if freshness.observed_state == "unavailable":
             raise QueryError(INDEX_UNAVAILABLE, f"index unavailable: {freshness.reason or 'unavailable'}")
-        return run_search(
+        resp = run_search(
             conn, query=query, project_context=project_context, scope=scope, filters=filters, limit=limit, mode=mode,
             freshness=freshness, canonical_root_ids=frozenset(r.source_root_id for r in config.local.roots if r.canonical),
             ranker=ranker, now=clock.now(),
             deadline_at=deadline_at,
         )
+        integrity = summarize_ingest_integrity(
+            conn,
+            config=config,
+            project_context=project_context,
+            scope=scope,
+            mode=mode,
+            source_kinds=filters.source_kinds,
+        )
+        return dataclasses.replace(resp, ingest_integrity=integrity)
 
 
 @dataclass(frozen=True)
@@ -511,7 +540,10 @@ def run_get(
             remaining -= len(seg.text)
             continue
         if remaining > 0:
-            out.append(dataclasses.replace(seg, text=seg.text[:remaining]))
+            prefix = seg.text[:remaining]
+            newline_span = prefix.count("\n") - 1 if prefix.endswith("\n") else prefix.count("\n")
+            new_end_line = min(seg.end_line, max(seg.start_line, seg.start_line + newline_span))
+            out.append(dataclasses.replace(seg, text=prefix, end_line=new_end_line))
         truncated = True
         break
     covered = (min(g.start_line for g in out), max(g.end_line for g in out)) if out else None

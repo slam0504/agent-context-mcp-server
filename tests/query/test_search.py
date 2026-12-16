@@ -3,6 +3,8 @@ docstring for the document table) and, for pool-size tests, a small dedicated in
 from __future__ import annotations
 
 import dataclasses
+import json
+import os
 import shutil
 import sqlite3
 from datetime import datetime, timezone
@@ -475,3 +477,59 @@ def test_hostile_queries_never_raise_or_match_an_empty_pattern(s, query, mode):
     for stmt in statements:
         if "MATCH" in stmt:
             assert "MATCH ''" not in stmt and "MATCH ?" not in stmt, stmt
+
+
+def _record_data_source(case_id: str, test_id: str, mode: str, detail: str) -> None:
+    """Append a BDD data-source audit record to $AC_RUN_DIR/data-sources.jsonl when running under ac_trace."""
+    run_dir = os.environ.get("AC_RUN_DIR", "").strip()
+    if not run_dir:
+        return
+    out_path = Path(run_dir) / "data-sources.jsonl"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"case": case_id, "test": test_id, "mode": mode, "detail": detail}
+    with out_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def test_ACTR_S02_2_query_status_distinguishes_empty_and_truncated_states_with_zero_sql_on_skipped(s):
+    _record_data_source(
+        "ACTR_S02_2",
+        "tests.query.test_search::test_ACTR_S02_2_query_status_distinguishes_empty_and_truncated_states_with_zero_sql_on_skipped",
+        "fake",
+        "writer-indexed project with SQL trace callback for query_status states (no_searchable_terms, truncated, no_match, ok)",
+    )
+    # 1. All-short-terms query: 0 SQL statements executed and query_status == "no_searchable_terms"
+    statements: list[str] = []
+    s.conn.set_trace_callback(statements.append)
+    try:
+        resp_skipped = s.run("Go CI", mode="manual")
+    finally:
+        s.conn.set_trace_callback(None)
+    # AC-ASSERT: ACTR_S02_2 query_status distinguishes no_searchable_terms (0 SQL), truncated, no_match, and ok
+    assert statements == []
+    assert resp_skipped.results == []
+    assert resp_skipped.query_status == "no_searchable_terms"
+
+    # 2. Over 16 distinct valid terms (with matching and non-matching variants) and >1000 char query
+    many_with_hit = "small " + " ".join(f"extra{i:02d}" for i in range(16))
+    resp_trunc_hit = s.run(many_with_hit, mode="manual")
+    assert resp_trunc_hit.query_status == "truncated"
+
+    many_no_hit = " ".join(f"unmatched{i:02d}" for i in range(17))
+    resp_trunc_miss = s.run(many_no_hit, mode="manual")
+    assert resp_trunc_miss.results == []
+    assert resp_trunc_miss.query_status == "truncated"
+
+    long_query = "small " + ("z" * 1050)
+    resp_trunc_chars = s.run(long_query, mode="manual")
+    assert resp_trunc_chars.query_status == "truncated"
+
+    # 3. Valid searchable term with no matches
+    resp_no_match = s.run("nonexistent_zephyr_token", mode="manual")
+    assert resp_no_match.results == []
+    assert resp_no_match.query_status == "no_match"
+
+    # 4. Normal matching query
+    resp_ok = s.run("small reviewable commits", mode="manual")
+    assert len(resp_ok.results) >= 1
+    assert resp_ok.query_status == "ok"
