@@ -33,3 +33,4 @@
 
 | 案例 ID | 測試識別 | 原始檔 |
 |---|---|---|
+| ACTR_S05_1 | `tests.evalkit.test_replay_token_eval::test_ACTR_S05_1_readonly_immutable_replay_cli_verifies_zero_truncation_savings_and_frozen_hashes` | `tests/evalkit/test_replay_token_eval.py` |
