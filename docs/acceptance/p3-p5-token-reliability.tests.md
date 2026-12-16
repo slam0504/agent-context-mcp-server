@@ -10,6 +10,8 @@
 
 | 案例 ID | 測試識別 | 原始檔 |
 |---|---|---|
+| ACP35_S02_1 | `tests.ownership.test_resolver::test_ACP35_S02_1_session_context_resolves_ancestors_in_parallel_up_to_three_workers_and_skips_pool_on_single_dir` | `tests/ownership/test_resolver.py` |
+| ACP35_S02_2 | `tests.ownership.test_resolver::test_ACP35_S02_2_parallel_session_context_fails_closed_across_concurrent_ancestor_error` | `tests/ownership/test_resolver.py` |
 
 ## ACP35_S03
 
