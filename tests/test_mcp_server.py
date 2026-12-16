@@ -843,3 +843,409 @@ def test_malformed_trust_entry_refuses_to_start(indexed_project, entry, position
     # argparse's own wording for a rejected value; "unrecognized arguments" (the flag not existing
     # at all) does not contain it.
     assert "argument --trust-process-cwd-for" in completed.stderr
+
+
+def _record_data_source(case_id: str, test_id: str, mode: str, detail: str) -> None:
+    """Append a BDD data-source audit record to $AC_RUN_DIR/data-sources.jsonl when running under ac_trace."""
+    run_dir = os.environ.get("AC_RUN_DIR", "").strip()
+    if not run_dir:
+        return
+    out_path = Path(run_dir) / "data-sources.jsonl"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"case": case_id, "test": test_id, "mode": mode, "detail": detail}
+    with out_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def _assert_compact_json(result) -> dict:
+    assert len(result.content) == 1
+    raw = result.content[0].text
+    parsed = json.loads(raw)
+    assert raw == json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+    return parsed
+
+
+def test_ACTR_S04_1_compact_json_optional_compact_mode_and_locked_three_party_contract(server):
+    _record_data_source(
+        "ACTR_S04_1",
+        "tests.test_mcp_server::test_ACTR_S04_1_compact_json_optional_compact_mode_and_locked_three_party_contract",
+        "fake",
+        "real stdio MCP subprocess over indexed_project verifying compact JSON, optional compact=True, and locked contract fields",
+    )
+    from agent_context import mcp_server
+    from agent_context.workflow_adapter import contract
+
+    assert mcp_server._RESULT_FIELDS == contract.HIT_FIELDS
+    assert mcp_server._FRESHNESS_FIELDS == contract.FRESHNESS_FIELDS
+
+    async def steps(client):
+        tools = (await client.list_tools()).tools
+        default_res = await client.call_tool(
+            "search_context", {"query": "Always prefer small reviewable commits", "scope": "all"}
+        )
+        false_res = await client.call_tool(
+            "search_context", {"query": "Always prefer small reviewable commits", "scope": "all", "compact": False}
+        )
+        compact_res = await client.call_tool(
+            "search_context", {"query": "Always prefer small reviewable commits", "scope": "all", "compact": True}
+        )
+        get_res = await client.call_tool(
+            "get_context", {"source_root_id": "approved-memory", "relative_path": "global-style.md"}
+        )
+        return tools, default_res, false_res, compact_res, get_res
+
+    tools, default_res, false_res, compact_res, get_res = _session(server, steps)
+
+    search_tool = next(t for t in tools if t.name == "search_context")
+    props = search_tool.input_schema["properties"]
+    assert props["limit"]["default"] == 10
+    assert "compact" in props
+    assert props["compact"]["type"] == "boolean"
+    assert props["compact"]["default"] is False
+    assert "compact" not in search_tool.input_schema.get("required", [])
+
+    # AC-ASSERT: ACTR_S04_1 default search_context, compact=False, and get_context emit compact JSON and lock contract fields
+    assert not default_res.is_error
+    assert not false_res.is_error
+    assert not compact_res.is_error
+    assert not get_res.is_error
+
+    default_payload = _assert_compact_json(default_res)
+    false_payload = _assert_compact_json(false_res)
+    compact_payload = _assert_compact_json(compact_res)
+    get_payload = _assert_compact_json(get_res)
+
+    assert default_payload["results"]
+    assert false_payload["results"]
+    assert default_payload["results"] == false_payload["results"]
+    for hit in default_payload["results"]:
+        assert set(hit) == set(mcp_server._RESULT_FIELDS)
+    for hit in false_payload["results"]:
+        assert set(hit) == set(mcp_server._RESULT_FIELDS)
+    assert set(default_payload["freshness"]) == set(mcp_server._FRESHNESS_FIELDS)
+    assert len(default_payload["freshness"]) == 7
+    assert set(false_payload["freshness"]) == set(mcp_server._FRESHNESS_FIELDS)
+    assert set(get_payload["freshness"]) == set(mcp_server._FRESHNESS_FIELDS)
+
+    # AC-ASSERT: ACTR_S04_1 compact=True shrinks raw JSON and removes only score_breakdown
+    default_raw = default_res.content[0].text
+    compact_raw = compact_res.content[0].text
+    assert len(compact_raw) < len(default_raw)
+    expected_compact_fields = set(mcp_server._RESULT_FIELDS) - {"score_breakdown"}
+    assert len(expected_compact_fields) == 20
+    assert len(compact_payload["results"]) == len(false_payload["results"])
+    for full_hit, compact_hit in zip(false_payload["results"], compact_payload["results"], strict=True):
+        assert set(compact_hit) == expected_compact_fields
+        assert compact_hit == {k: v for k, v in full_hit.items() if k != "score_breakdown"}
+    assert set(compact_payload["freshness"]) == set(mcp_server._FRESHNESS_FIELDS)
+
+
+def test_ACTR_S04_2_mcp_query_status_scoped_integrity_scope_guards_not_found_and_descriptions(
+    tmp_path: Path, gitutil, write_bytes_file
+):
+    _record_data_source(
+        "ACTR_S04_2",
+        "tests.test_mcp_server::test_ACTR_S04_2_mcp_query_status_scoped_integrity_scope_guards_not_found_and_descriptions",
+        "fake",
+        "real stdio MCP subprocess with two git repos (alpha, beta), global approved_memory, max_file_bytes=128, UTF-8 error, and excluded overrides",
+    )
+    import yaml
+
+    from agent_context import mcp_server
+    from agent_context.config.loader import load_config
+    from agent_context.ownership.git import git_info
+    from agent_context.ownership.identity import identity_for_git_info, project_id_for_identity
+    from agent_context.runtime.statefiles import StateLayout
+    from agent_context.store import sync
+
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    shutil.copy(SHIPPED_CONFIG / "ranker.yaml", config_dir / "ranker.yaml")
+    policies = yaml.safe_load((SHIPPED_CONFIG / "source-policies.yaml").read_text(encoding="utf-8"))
+    policies["approved_memory"]["max_file_bytes"] = 128
+    policies["superpowers_docs"]["max_file_bytes"] = 128
+    (config_dir / "source-policies.yaml").write_text(yaml.safe_dump(policies), encoding="utf-8")
+
+    overrides = {
+        "documents": {
+            "approved-memory": {
+                "excluded-oversize.md": {"retrieval_policy": "excluded"},
+                "excluded-doc.md": {"retrieval_policy": "excluded"},
+            }
+        },
+        "project_aliases": {"claude_project_slug": {}},
+    }
+    (config_dir / "metadata-overrides.yaml").write_text(yaml.safe_dump(overrides), encoding="utf-8")
+
+    approved = tmp_path / "approved"
+    approved.mkdir()
+    (approved / "global-ok.md").write_text(
+        "---\nname: global-ok\n---\nGlobal guidance for commit hygiene.\n", encoding="utf-8"
+    )
+    (approved / "global-oversize.md").write_text(("Global oversize line.\n" * 12), encoding="utf-8")
+    write_bytes_file(approved / "global-bad-utf8.md", b"---\nname: bad\n---\n\xff\xfe\xfd\n")
+    (approved / "excluded-oversize.md").write_text(("Excluded oversize line.\n" * 12), encoding="utf-8")
+    (approved / "excluded-doc.md").write_text("---\nname: excluded-doc\n---\nHidden small doc.\n", encoding="utf-8")
+
+    scan = tmp_path / "scan"
+    repo_alpha = scan / "alpha"
+    repo_beta = scan / "beta"
+    gitutil.init_repo(repo_alpha)
+    gitutil.init_repo(repo_beta)
+
+    alpha_plans = repo_alpha / "docs" / "superpowers" / "plans"
+    alpha_plans.mkdir(parents=True)
+    (alpha_plans / "alpha-ok.md").write_text("# Alpha Plan\nAlpha guidance plan.\n", encoding="utf-8")
+    (alpha_plans / "alpha-oversize.md").write_text(("Alpha oversize plan.\n" * 12), encoding="utf-8")
+
+    beta_plans = repo_beta / "docs" / "superpowers" / "plans"
+    beta_plans.mkdir(parents=True)
+    (beta_plans / "beta-ok.md").write_text("# Beta Plan\nBeta guidance plan.\n", encoding="utf-8")
+    (beta_plans / "beta-oversize.md").write_text(("Beta oversize plan.\n" * 12), encoding="utf-8")
+    (beta_plans / "beta-extra-oversize.md").write_text(("Beta extra oversize.\n" * 12), encoding="utf-8")
+
+    state = tmp_path / "state"
+    local = {
+        "roots": [
+            {
+                "source_root_id": "approved-memory",
+                "kind": "approved_memory",
+                "path": str(approved),
+                "canonical": True,
+                "required": True,
+            }
+        ],
+        "scan_roots": [
+            {
+                "scan_root_id": "scan",
+                "path": str(scan),
+                "max_depth": 3,
+                "exclude_dirs": [],
+                "follow_symlinks": False,
+            }
+        ],
+        "discovered_sources": [{"kind": "superpowers_docs", "scan_root_id": "scan"}],
+        "wake": {},
+        "state_dir": str(state),
+        "db_path": str(state / "index.db"),
+    }
+    local_config = tmp_path / "sources.local.yaml"
+    local_config.write_text(yaml.safe_dump(local), encoding="utf-8")
+
+    config = load_config(config_dir, local_config)
+    StateLayout(state).ensure_dirs()
+    built = sync.rebuild(config)
+    assert built.outcome == "completed_with_errors" and built.clean is True
+    assert built.ingest_errors == 6
+
+    alpha_info = git_info(repo_alpha)
+    beta_info = git_info(repo_beta)
+    assert alpha_info is not None and beta_info is not None
+    alpha_identity = identity_for_git_info(alpha_info)
+    beta_identity = identity_for_git_info(beta_info)
+    alpha_id = project_id_for_identity(alpha_identity)
+    alpha_root_id = f"superpowers_docs:repo:{alpha_identity}"
+    beta_root_id = f"superpowers_docs:repo:{beta_identity}"
+
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[
+            "-m", "agent_context.cli", "mcp",
+            "--config-dir", str(config_dir),
+            "--local-config", str(local_config),
+        ],
+        env={"PYTHONPATH": SRC},
+        cwd=tmp_path,
+    )
+
+    seventeen_terms = "guidance " + " ".join(f"extra{i:02d}" for i in range(16))
+
+    async def steps(client):
+        tools = (await client.list_tools()).tools
+        res_skipped = await client.call_tool("search_context", {"query": "Go CI"})
+        res_truncated = await client.call_tool("search_context", {"query": seventeen_terms})
+        res_no_match = await client.call_tool("search_context", {"query": "nonexistent_zephyr_token"})
+        res_global_ok = await client.call_tool("search_context", {"query": "guidance"})
+        res_alpha_ok = await client.call_tool(
+            "search_context", {"query": "guidance", "cwd": str(repo_alpha), "scope": "default"}
+        )
+        res_conflict_search = await client.call_tool(
+            "search_context", {"query": "guidance", "cwd": str(repo_alpha), "project": alpha_id}
+        )
+        res_conflict_get = await client.call_tool(
+            "get_context",
+            {
+                "source_root_id": "approved-memory",
+                "relative_path": "global-ok.md",
+                "cwd": str(repo_alpha),
+                "project": alpha_id,
+            },
+        )
+        res_untrusted_rel = await client.call_tool(
+            "search_context", {"query": "guidance", "cwd": "rel/path"}
+        )
+        res_untrusted_missing = await client.call_tool(
+            "search_context", {"query": "guidance", "cwd": str(tmp_path / "missing")}
+        )
+        res_get_alpha_oversize = await client.call_tool(
+            "get_context",
+            {
+                "source_root_id": alpha_root_id,
+                "relative_path": "docs/superpowers/plans/alpha-oversize.md",
+                "cwd": str(repo_alpha),
+            },
+        )
+        res_get_beta_cross = await client.call_tool(
+            "get_context",
+            {
+                "source_root_id": beta_root_id,
+                "relative_path": "docs/superpowers/plans/beta-ok.md",
+                "cwd": str(repo_alpha),
+                "scope": "default",
+            },
+        )
+        res_get_excluded = await client.call_tool(
+            "get_context",
+            {"source_root_id": "approved-memory", "relative_path": "excluded-doc.md", "scope": "all"},
+        )
+        res_get_excluded_oversize = await client.call_tool(
+            "get_context",
+            {"source_root_id": "approved-memory", "relative_path": "excluded-oversize.md", "scope": "all"},
+        )
+        res_get_missing = await client.call_tool(
+            "get_context",
+            {"source_root_id": "approved-memory", "relative_path": "does-not-exist.md"},
+        )
+        return (
+            tools,
+            res_skipped,
+            res_truncated,
+            res_no_match,
+            res_global_ok,
+            res_alpha_ok,
+            res_conflict_search,
+            res_conflict_get,
+            res_untrusted_rel,
+            res_untrusted_missing,
+            res_get_alpha_oversize,
+            res_get_beta_cross,
+            res_get_excluded,
+            res_get_excluded_oversize,
+            res_get_missing,
+        )
+
+    (
+        tools,
+        res_skipped,
+        res_truncated,
+        res_no_match,
+        res_global_ok,
+        res_alpha_ok,
+        res_conflict_search,
+        res_conflict_get,
+        res_untrusted_rel,
+        res_untrusted_missing,
+        res_get_alpha_oversize,
+        res_get_beta_cross,
+        res_get_excluded,
+        res_get_excluded_oversize,
+        res_get_missing,
+    ) = _session(params, steps)
+
+    # AC-ASSERT: ACTR_S04_2 search_context and get_context descriptions advertise range, protocol, and freshness rules
+    search_tool = next(t for t in tools if t.name == "search_context")
+    get_tool = next(t for t in tools if t.name == "get_context")
+    for token in ("project_context", "limit=5", "start_line", "end_line"):
+        assert token in search_tool.description, token
+    for token in ("covered_range", "empty", "stale", "truncated", "index_generation"):
+        assert token in get_tool.description, token
+
+    # AC-ASSERT: ACTR_S04_2 query_status and visible-scope ingest_integrity with zero filename or tmp_path leaks
+    forbidden_fragments = (
+        "global-oversize.md",
+        "global-bad-utf8.md",
+        "excluded-oversize.md",
+        "excluded-doc.md",
+        "alpha-oversize.md",
+        "beta-oversize.md",
+        "beta-extra-oversize.md",
+        str(tmp_path),
+        str(tmp_path.resolve()),
+    )
+    expected_global_integrity = {"incomplete": True, "count": 2, "by_kind": {"too_large": 1, "utf8_decode": 1}}
+
+    for res, expected_status in (
+        (res_skipped, "no_searchable_terms"),
+        (res_truncated, "truncated"),
+        (res_no_match, "no_match"),
+        (res_global_ok, "ok"),
+    ):
+        assert not res.is_error
+        payload = _assert_compact_json(res)
+        assert payload["query_status"] == expected_status
+        assert payload["project_context"] == {"source": "none", "project_ids": [], "trusted": False}
+        assert set(payload["ingest_integrity"]) == {"incomplete", "count", "by_kind"}
+        assert payload["ingest_integrity"] == expected_global_integrity
+        raw = res.content[0].text
+        for fragment in forbidden_fragments:
+            assert fragment not in raw
+
+    skipped_payload = json.loads(res_skipped.content[0].text)
+    assert skipped_payload["results"] == []
+    no_match_payload = json.loads(res_no_match.content[0].text)
+    assert no_match_payload["results"] == []
+    global_ok_payload = json.loads(res_global_ok.content[0].text)
+    assert global_ok_payload["results"]
+    assert all(r["scope"] == "global" for r in global_ok_payload["results"])
+
+    assert not res_alpha_ok.is_error
+    alpha_payload = _assert_compact_json(res_alpha_ok)
+    assert alpha_payload["query_status"] == "ok"
+    assert alpha_payload["project_context"]["source"] == "cwd"
+    assert alpha_payload["project_context"]["trusted"] is True
+    assert alpha_id in alpha_payload["project_context"]["project_ids"]
+    assert set(alpha_payload["ingest_integrity"]) == {"incomplete", "count", "by_kind"}
+    assert alpha_payload["ingest_integrity"] == {"incomplete": True, "count": 3, "by_kind": {"too_large": 2, "utf8_decode": 1}}
+    assert set(alpha_payload["freshness"]) == set(mcp_server._FRESHNESS_FIELDS)
+    assert len(alpha_payload["freshness"]) == 7
+    assert alpha_payload["freshness"]["observed_state"] == "clean"
+    assert f"{alpha_root_id}/docs/superpowers/plans/alpha-ok.md" in _keys(alpha_payload)
+    assert not any("beta-ok.md" in k for k in _keys(alpha_payload))
+    for fragment in forbidden_fragments:
+        assert fragment not in res_alpha_ok.content[0].text
+
+    # AC-ASSERT: ACTR_S04_2 cwd+project conflict returns compact error and untrusted cwd stays global-only
+    for conflict_res in (res_conflict_search, res_conflict_get):
+        assert conflict_res.is_error is True
+        conflict_payload = _assert_compact_json(conflict_res)
+        assert conflict_payload["error"]["code"] == "conflicting_project_arguments"
+        assert str(tmp_path) not in conflict_res.content[0].text
+        assert str(tmp_path.resolve()) not in conflict_res.content[0].text
+
+    for untrusted_res in (res_untrusted_rel, res_untrusted_missing):
+        assert not untrusted_res.is_error
+        untrusted_payload = _assert_compact_json(untrusted_res)
+        assert untrusted_payload["project_context"] == {"source": "cwd", "project_ids": [], "trusted": False}
+        assert untrusted_payload["scope"] == "default"
+        assert untrusted_payload["results"]
+        assert all(r["scope"] == "global" for r in untrusted_payload["results"])
+        assert not any("alpha-ok.md" in k or "beta-ok.md" in k for k in _keys(untrusted_payload))
+        assert untrusted_payload["ingest_integrity"] == expected_global_integrity
+        for fragment in forbidden_fragments:
+            assert fragment not in untrusted_res.content[0].text
+
+    # AC-ASSERT: ACTR_S04_2 get_context returns identical not_found across unindexed, cross-project, excluded, and missing
+    expected_not_found = {"error": {"code": "not_found", "message": "document not found"}}
+    for nf_res in (
+        res_get_alpha_oversize,
+        res_get_beta_cross,
+        res_get_excluded,
+        res_get_excluded_oversize,
+        res_get_missing,
+    ):
+        assert nf_res.is_error is True
+        nf_payload = _assert_compact_json(nf_res)
+        assert nf_payload == expected_not_found
+        for fragment in forbidden_fragments:
+            assert fragment not in nf_res.content[0].text
+

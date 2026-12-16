@@ -8,6 +8,7 @@ Responses are built from an explicit allowlist and never contain an absolute pat
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import sys
@@ -56,7 +57,11 @@ def _search_description(trusting: bool) -> str:
     return (
         "Search the agent-context index (manual mode). Pass cwd (absolute path) or project, not both; "
         f"{_neither_clause('searched', trusting)} scope=default is the project plus global, "
-        "scope=all must be explicit. limit is 1-20 (default 10); larger values are rejected."
+        "scope=all must be explicit. limit is 1-20 (default 10); larger values are rejected. "
+        "Responses include project_context (source, project_ids, trusted), query_status, and "
+        "visible-scope ingest_integrity; pass compact=True to omit score_breakdown only. "
+        "Recommended protocol: search with limit=5 first, then read candidate hits via get_context "
+        "with the same cwd or project and explicit start_line and end_line."
     )
 
 
@@ -67,7 +72,10 @@ def _get_description(trusting: bool) -> str:
         f"{_neither_clause('readable', trusting)} Segments are indexed content, not the original file. "
         "Give both start_line and end_line to keep only segments overlapping that range. "
         "`segments` can be empty (for example no segment overlaps the requested range); then `covered_range` "
-        "is null and the document's start_line/end_line are 0/0."
+        "is null and the document's start_line/end_line are 0/0. "
+        "Check freshness.stale, truncated, empty segments, and freshness.index_generation: re-verify "
+        "citations if index_generation changes, and expand surrounding lines or read the original file "
+        "when truncated or checking rules, conflicts, or negations."
     )
 
 
@@ -119,13 +127,25 @@ def _common(response: Any) -> dict[str, Any]:
     }
 
 
-def search_payload(response: Any) -> dict[str, Any]:
+def search_payload(response: Any, *, compact: bool = False) -> dict[str, Any]:
+    if not isinstance(compact, bool):
+        raise QueryError(INVALID_ARGUMENTS, "compact must be a boolean")
+    results = [_result(r) for r in response.results]
+    if compact:
+        results = [{k: v for k, v in item.items() if k != "score_breakdown"} for item in results]
+    ingest_integrity = (
+        dataclasses.asdict(response.ingest_integrity)
+        if response.ingest_integrity is not None
+        else {"incomplete": False, "count": 0, "by_kind": {}}
+    )
     return {
-        "results": [_result(r) for r in response.results],
+        "results": results,
         **_common(response),
         "ranker_version": response.ranker_version,
         "like_truncated": response.like_truncated,
         "broader_scope_matches": response.broader_scope_matches,
+        "query_status": response.query_status,
+        "ingest_integrity": ingest_integrity,
     }
 
 
@@ -141,7 +161,10 @@ def get_payload(response: Any) -> dict[str, Any]:
 
 
 def _text(data: object, *, is_error: bool) -> CallToolResult:
-    return CallToolResult(content=[TextContent(type="text", text=json.dumps(data, ensure_ascii=False))], is_error=is_error)
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(data, ensure_ascii=False, separators=(",", ":")))],
+        is_error=is_error,
+    )
 
 
 def _error(code: str, message: str) -> CallToolResult:
@@ -197,6 +220,7 @@ def build_server(
         project: str | None = None,
         source_kinds: list[str] | None = None,
         limit: int = 10,
+        compact: bool = False,
     ) -> CallToolResult:
         def run() -> dict[str, Any]:
             context = context_for(ctx, cwd, project)
@@ -205,7 +229,7 @@ def build_server(
                 query, context, scope, filters, limit, "manual",
                 config=config, layout=layout, ranker=ranker, clock=clock,
             )
-            return search_payload(response)
+            return search_payload(response, compact=compact)
 
         return _guarded(run)
 

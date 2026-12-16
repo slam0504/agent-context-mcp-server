@@ -3,6 +3,8 @@ dedicated indexes (built through the real writer) for long-line and chunk-bounda
 from __future__ import annotations
 
 import dataclasses
+import json
+import os
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -309,3 +311,91 @@ def test_get_rejects_unknown_scope(g, scope):
 @pytest.mark.parametrize("mode", ["MANUAL", "x", "", None])
 def test_get_rejects_unknown_mode(g, mode):
     assert _code(lambda: g.run("review-memory", "manual-only.md", mode=mode)).code == INVALID_ARGUMENTS
+
+
+def _record_data_source(case_id: str, test_id: str, mode: str, detail: str) -> None:
+    """Append a BDD data-source audit record to $AC_RUN_DIR/data-sources.jsonl when running under ac_trace."""
+    run_dir = os.environ.get("AC_RUN_DIR", "").strip()
+    if not run_dir:
+        return
+    out_path = Path(run_dir) / "data-sources.jsonl"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"case": case_id, "test": test_id, "mode": mode, "detail": detail}
+    with out_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def test_ACTR_S02_1_truncated_multiline_segment_recomputes_covered_range(tmp_path, clock):
+    _record_data_source(
+        "ACTR_S02_1",
+        "tests.query.test_get::test_ACTR_S02_1_truncated_multiline_segment_recomputes_covered_range",
+        "fake",
+        "writer-indexed multi-line segment truncation via run_get at single-line, newline-boundary, and zero-remaining boundaries",
+    )
+    preface_lines = ["# Preface heading\n"] + [f"preface line {i:02d} filler\n" for i in range(5, 15)]
+    section_line_15 = "## Section fifteen heading over twenty five chars"
+    section_line_16 = "body line 16 padding text for truncation check"
+    section_lines = [section_line_15, section_line_16] + [
+        f"body line {i:02d} padding text for truncation check" for i in range(17, 25)
+    ]
+    next_lines = ["## Section twenty five heading over twenty five chars"] + [
+        f"tail line {i:02d} padding text for truncation check" for i in range(26, 31)
+    ]
+    assert len(section_line_15) >= 25 and len(section_line_16) >= 25
+    body = "".join(preface_lines) + "\n".join(section_lines) + "\n" + "\n".join(next_lines)
+
+    gen = _index(tmp_path, {"multi.md": body}, clock)
+    getter = next(gen)
+    try:
+        full = getter.run("only", "multi.md")
+        assert [(seg.start_line, seg.end_line) for seg in full.segments] == [(4, 14), (15, 24), (25, 30)]
+
+        # Scenario A: max_chars=20 truncates inside line 15 with no newline in prefix
+        # AC-ASSERT: ACTR_S02_1 partial first-line truncation reports Segment.end_line == 15 and covered_range == (15, 15)
+        resp_a = getter.run("only", "multi.md", line_range=(15, 24), max_chars=20)
+        assert resp_a.truncated is True
+        assert len(resp_a.segments) == 1
+        assert len(resp_a.segments[0].text) == 20
+        assert "\n" not in resp_a.segments[0].text
+        assert resp_a.segments[0].start_line == 15
+        assert resp_a.segments[0].end_line == 15
+        assert resp_a.covered_range == (15, 15)
+        assert resp_a.document.start_line == 15
+        assert resp_a.document.end_line == 15
+
+        # Scenario B: max_chars ends right after line 16's trailing '\n' (covers lines 15-16, not 17)
+        newline_boundary = len(section_line_15) + 1 + len(section_line_16) + 1
+        resp_b = getter.run("only", "multi.md", line_range=(15, 24), max_chars=newline_boundary)
+        assert resp_b.truncated is True
+        assert len(resp_b.segments) == 1
+        assert resp_b.segments[0].text.endswith("\n")
+        assert resp_b.segments[0].text.count("\n") == 2
+        assert resp_b.segments[0].start_line == 15
+        assert resp_b.segments[0].end_line == 16
+        assert resp_b.covered_range == (15, 16)
+        assert resp_b.document.start_line == 15
+        assert resp_b.document.end_line == 16
+
+        # Scenario C: across two segments, exact fit on first segment leaves remaining == 0 for second segment
+        seg_15_24 = full.segments[1]
+        resp_c_zero = getter.run("only", "multi.md", line_range=(15, 30), max_chars=len(seg_15_24.text))
+        assert resp_c_zero.truncated is True
+        assert len(resp_c_zero.segments) == 1
+        assert resp_c_zero.segments[0].start_line == 15
+        assert resp_c_zero.segments[0].end_line == 24
+        assert resp_c_zero.covered_range == (15, 24)
+        assert resp_c_zero.document.start_line == 15
+        assert resp_c_zero.document.end_line == 24
+
+        # Scenario C2: across two segments, partial truncation of second segment's first line
+        resp_c_part = getter.run("only", "multi.md", line_range=(15, 30), max_chars=len(seg_15_24.text) + 10)
+        assert resp_c_part.truncated is True
+        assert len(resp_c_part.segments) == 2
+        assert (resp_c_part.segments[0].start_line, resp_c_part.segments[0].end_line) == (15, 24)
+        assert (resp_c_part.segments[1].start_line, resp_c_part.segments[1].end_line) == (25, 25)
+        assert len(resp_c_part.segments[1].text) == 10 and "\n" not in resp_c_part.segments[1].text
+        assert resp_c_part.covered_range == (15, 25)
+        assert resp_c_part.document.start_line == 15
+        assert resp_c_part.document.end_line == 25
+    finally:
+        gen.close()

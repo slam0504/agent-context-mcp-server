@@ -4,15 +4,17 @@ directory that cannot be listed, a missing, older, newer or foreign index)."""
 import copy
 import errno
 import json
+import os
 import shutil
 import sqlite3
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
-from agent_context.runtime import status as status_module
-from agent_context.runtime.doctor import collect, exit_code, render_json, render_text
+from agent_context.runtime import doctor, status as status_module
+from agent_context.runtime.doctor import collect, exit_code, render_json, render_text, to_dict
 from agent_context.runtime.pending import create_request, new_marker, write_marker
 from agent_context.runtime.statefiles import format_utc
 from agent_context.runtime.status import StatusFile, TrackState, write_status
@@ -84,6 +86,7 @@ def _expected(project, clock, **changes):
             "ownership_changed": [], "ambiguous": [], "scan_root_errors": [], "git_errors": [], "identity_error": None,
             "error": None,
         },
+        "ingest_errors": {"by_kind": {}, "count": 0, "items": []},
     }
     return _merge(base, changes)
 
@@ -538,3 +541,129 @@ def test_the_text_report_lists_the_failed_sources_of_a_track(project, clock):
 
     assert "  reason: transaction_failed (boom)" in text.splitlines()
     assert "  failed_sources: src-a, src-b" in text.splitlines()
+
+
+def record_data_source(case_id: str, test_id: str, mode: str, detail: str) -> None:
+    """Append a BDD data-source audit record to $AC_RUN_DIR/data-sources.jsonl when running under ac_trace."""
+    run_dir = os.environ.get("AC_RUN_DIR", "").strip()
+    if not run_dir:
+        return
+    out_path = Path(run_dir) / "data-sources.jsonl"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"case": case_id, "test": test_id, "mode": mode, "detail": detail}
+    with out_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def _unlink_db(db_path: Path) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        db_path.with_name(db_path.name + suffix).unlink(missing_ok=True)
+
+
+def test_ACTR_S03_2_doctor_collect_handles_missing_incompatible_or_dropped_ingest_errors_table(
+    project, clock, make_db,
+):
+    record_data_source(
+        "ACTR_S03_2",
+        "tests.runtime.test_doctor_states::test_ACTR_S03_2_doctor_collect_handles_missing_incompatible_or_dropped_ingest_errors_table",
+        "fake",
+        "tmp_path doctor.collect against missing DB, mismatched schema_version, and dropped ingest_errors table",
+    )
+
+    # (a) 刪除 DB (no_index)
+    _build(project, clock)
+    _unlink_db(project.db_path)
+    r_missing = collect(project.load(), clock=clock)
+
+    # (b) schema_version 不相容 (schema_newer)
+    make_db(project.db_path, schema_version=999)
+    r_newer = collect(project.load(), clock=clock)
+
+    # (c) DROP TABLE ingest_errors
+    _unlink_db(project.db_path)
+    _build(project, clock)
+    conn = sqlite3.connect(project.db_path)
+    conn.execute("DROP TABLE ingest_errors")
+    conn.commit()
+    conn.close()
+    r_dropped = collect(project.load(), clock=clock)
+
+    # AC-ASSERT: ACTR_S03_2 doctor.collect safely falls back to empty ingest_errors on missing, incompatible, or damaged DB
+    assert hasattr(r_missing, "ingest_errors"), "DoctorReport must expose ingest_errors"
+    assert hasattr(r_newer, "ingest_errors"), "DoctorReport must expose ingest_errors"
+    assert hasattr(r_dropped, "ingest_errors"), "DoctorReport must expose ingest_errors"
+
+    empty_json = {"count": 0, "by_kind": {}, "items": []}
+    for report in (r_missing, r_newer, r_dropped):
+        assert report.ingest_errors.count == 0
+        assert report.ingest_errors.by_kind == {}
+        assert report.ingest_errors.items == ()
+        assert to_dict(report)["ingest_errors"] == empty_json
+        assert json.loads(render_json(report))["ingest_errors"] == empty_json
+
+    assert (r_missing.state, r_missing.reason, exit_code(r_missing)) == ("unavailable", "no_index", 1)
+    assert (r_newer.state, r_newer.reason, exit_code(r_newer)) == ("unavailable", "schema_newer", 1)
+    assert r_dropped.state == "clean" and exit_code(r_dropped) == 0
+
+
+def test_read_index_holds_single_read_snapshot_across_concurrent_writer_commit(project, clock, monkeypatch):
+    _build(project, clock)
+
+    opened_conns: list[sqlite3.Connection] = []
+    orig_open_reader = doctor.schema.open_reader
+    orig_read_meta = doctor.schema.read_meta
+    writer_committed = False
+
+    def tracking_open_reader(db_path: Path) -> sqlite3.Connection:
+        conn = orig_open_reader(db_path)
+        opened_conns.append(conn)
+        return conn
+
+    def read_meta_then_concurrent_commit(conn: sqlite3.Connection):
+        nonlocal writer_committed
+        meta = orig_read_meta(conn)
+        if not conn.in_transaction or writer_committed:
+            return meta
+        writer = schema.open_writer(project.db_path)
+        try:
+            writer.execute("BEGIN")
+            writer.execute(
+                "INSERT INTO ingest_errors "
+                "(source_root_id, relative_path, canonical_path, error_kind, message, ingest_fingerprint, first_seen, last_seen) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "approved-memory",
+                    "concurrent_late.md",
+                    str(project.approved / "concurrent_late.md"),
+                    "too_large",
+                    "concurrent writer committed after BEGIN snapshot",
+                    "fp-late",
+                    format_utc(clock.now()),
+                    format_utc(clock.now()),
+                ),
+            )
+            writer.execute("COMMIT")
+            writer_committed = True
+        finally:
+            writer.close()
+        return meta
+
+    monkeypatch.setattr(doctor.schema, "open_reader", tracking_open_reader)
+    monkeypatch.setattr(doctor.schema, "read_meta", read_meta_then_concurrent_commit)
+
+    report = collect(project.load(), clock=clock)
+
+    assert writer_committed
+    assert report.index_error is None
+    assert report.ingest_errors.count == 0
+    assert report.ingest_errors.by_kind == {}
+    assert report.ingest_errors.items == ()
+    assert len(opened_conns) >= 1
+    for conn in opened_conns:
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+
+    monkeypatch.undo()
+    next_report = collect(project.load(), clock=clock)
+    assert next_report.ingest_errors.count == 1
+    assert next_report.ingest_errors.items[0].relative_path == "concurrent_late.md"

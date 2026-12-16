@@ -34,7 +34,7 @@ agent-context workflow sentinel ...   # 固定 exit 64（唯讀模式不支援�
 - **stdout**：恆為單行單一 JSON：`{"ok": bool, "payload": {...}, "role": "<role>"}`（`sort_keys=True`、`ensure_ascii=False`）。
 - **stderr**：成功（exit 0）為空；失敗時僅輸出單行 `<CODE>: <訊息>`。
 - **路徑隱私**：不提供 `--show-paths`；輸出永遠不含 `canonical_path` 鍵。`mask_paths()` 採 fail-closed 遮罩：保留 RFC 3986 `http://`／`https://` 與合法相對路徑，先替換 `known_paths`，其餘任何 `file:/...` 或分隔符後的絕對路徑一律遮罩至行尾為 `<path>`。
-- **MCP 對應**：需要互動工具查詢時，唯讀角色允許呼叫既有 MCP 工具 `search_context` 與 `get_context`（同受 allowlist 與路徑隱私約束）。
+- **MCP 對應**：需要互動工具查詢時，唯讀角色允許呼叫既有 MCP 工具 `search_context` 與 `get_context`（同受 allowlist 與路徑隱私約束）。MCP 回應採用緊湊 JSON（`separators=(",", ":")`），`search_context` 頂層提供 `query_status` 與呼叫端可見範圍之 `ingest_integrity`（零檔名／路徑），並支援選用 `compact=True`（僅省略 `score_breakdown`），預設結果欄位與 `HIT_FIELDS`／`FRESHNESS_FIELDS` 維持鎖定不變。
 
 ### 2. 退出碼與錯誤碼對照表（對齊 `tw_adapter.py`）
 

@@ -1,6 +1,7 @@
 """Read-only query library over the agent-context index (Plan 3)."""
 from agent_context.query.engine import (
     GetResponse,
+    QueryStatus,
     SearchFilters,
     SearchResponse,
     SearchResult,
@@ -8,6 +9,7 @@ from agent_context.query.engine import (
     get,
     search,
 )
+from agent_context.query.integrity import IngestIntegrity
 from agent_context.query.parser import (
     MAX_COVERAGE_GRAMS,
     MAX_FRAGMENTS,
@@ -25,6 +27,8 @@ __all__ = [
     "PARSER_VERSION",
     "Fragment",
     "GetResponse",
+    "IngestIntegrity",
+    "QueryStatus",
     "SearchFilters",
     "SearchResponse",
     "SearchResult",
