@@ -1,45 +1,41 @@
 ## 1. 審查範圍與依據
 
-本次功能核對未發現已確認的程式缺陷，但 **M7 必要的核准鏈驗證證據尚未齊備，不能核定結案**。
+本次未發現阻塞問題；前次缺少完整核准鏈證據的問題已解除。
 
-- 基準：`ee05b57`；受審 HEAD：`db49fd5cda8237b8d3428fe1f21ad0fd4c6b797a`。
-- 已讀指定需求、160 行規劃、反偷懶檢查清單及審查包，並核對實作、測試差異與保存結果。
-- 工作樹乾淨；全程未修改檔案、未執行 git 寫入。
-- 以下程式路徑相對於目標工作目錄；`R` 代表本次提供的 `scratch/tw-p3-p5-token-reliability/` 完整路徑。
+- 已完整閱讀指定的需求、160 行里程碑規劃、48 行檢查清單及108 行審查包，並核對實作、測試差異與保存結果。
+- 基準：`ee05b57`；受審 HEAD：`db49fd5cda8237b8d3428fe1f21ad0fd4c6b797a`。工作樹乾淨。
+- 全程未修改檔案、未執行 git 寫入，未存取禁止讀取的受保護目錄。
+- 以下程式路徑相對於目標工作目錄；`R` 代表 `/Users/eason/.gemini/antigravity-cli/brain/66be624c-047a-4f56-b057-d3fa2b1f3757/scratch/tw-p3-p5-token-reliability`。
 
 ## 2. 驗收標準逐項核對
 
-| 項目 | 核對結果與證據 |
+| 驗收項目 | 核對結果與證據 |
 |---|---|
-| AC-1：掃描等價性、描述元關閉及錯誤處理 | 實作符合。`src/agent_context/ownership/slug.py:219` 使用 `scandir`，`:225` 明確禁止追蹤符號連結，`:241` 離開 iterator 後才排序及遞迴。`tests/ownership/test_slug_scandir.py:257` 驗證未使用 `Path.iterdir`、同時開啟數為 1，`:273` 驗證錯誤及 `ownership_complete=False`。跨模組測試差異僅遷移錯誤注入位置，未移除原斷言。保存通過證據：`R/acceptance-run-final.md:48`。 |
-| AC-2：受限平行解析及整組撤銷信任 | 實作符合。`src/agent_context/ownership/resolver.py:301` 保留單層直接執行，`:306` 限制最多 3 workers，`:314` 在 pool 完整結束後處理錯誤，`:325` 回傳空集合及不可信狀態。測試 `tests/ownership/test_resolver.py:961`、`:1085` 驗證併發、執行緒收斂及首／中／末層失敗。保存證據：`R/acceptance-run-final.md:51`。 |
-| AC-3：主鍵先查、單群組排序及安全語意 | 符合。`src/agent_context/query/engine.py:531` 先檢查目標可見性，`:547` 限定內容群組，再判定代表文件。本次實測 `PYTHONPATH=src /Users/eason/.cache/agent-context-py314-venv/bin/python -B -m pytest -s -p no:cacheprovider tests/query/test_get.py::test_run_get_in_memory_cross_matrix_matches_full_table_reference_oracle -q -W error` exit **0**，1 passed；測試逐欄比較原全表查詢語意，見 `tests/query/test_get.py:826`。 |
-| AC-4：Shadow 瘦身、截斷前統計及匯出相容性 | 實作與保存測試符合。`src/agent_context/hooks/prompt.py:201` 原樣保留入選評分，`:210` 精簡未入選資料；`:114` 保存截斷前統計。`src/agent_context/hooks/shadowlog.py:64` 保留裁切順序；`src/agent_context/evalkit/shadow.py:227` 優先讀取完整統計，`:518` 補齊布林 `truncated`。20 筆候選及非 clean 狀態斷言見 `tests/hooks/test_prompt.py:664`、`:726`；新舊格式及匯出權限見 `tests/evalkit/test_shadow_report_cli.py:364`。保存證據：`R/acceptance-run-final.md:60`。 |
-| AC-5：唯讀校準診斷及保留集隔離 | 符合本次可驗證部分。`scripts/calibration_autohint_diag.py:374` 使用唯讀 immutable URI，`:380`、`:384` 設定 PRAGMA，`:389`、`:421` 執行單一 BEGIN／ROLLBACK；`:522` 拒絕非 calibration，`:539`、`:545` 拒絕凍結目錄及共享 inode 輸出。本次以 `python -B -c` 在記憶體直接執行 `_run_diagnostics`，exit **0**：16 筆 auto 案例、4 筆漏失；245 個檔案前後雜湊及權限一致，目錄均為 `0700`、檔案均為 `0600`。 |
-| AC-6：全庫回歸及嚴格延遲 | 保存結果符合：`R/logs/m7-r2-verify.log:1` 為 **3073 passed、0 skipped**；`:5` 為 p95 **150.151ms**，deadline 技術性略過率 **0/100**；`:10` 為 8/8 PASS、exit 0。本次獨立收集為 **3073 tests**，數量吻合；另重跑契約、文件契約、匯入及評估門檻共 **20 passed，exit 0**。路徑掃描及預設 off 亦直接重算通過：306 檔、0 命中。 |
-| 修改邊界及既有契約 | 原生 git 比較基準與 HEAD，`config/`、schema、三方契約及指定匯入測試無差異，exit **0**；`git diff --check ee05b57 HEAD` exit **0**。 |
-| BDD 完整驗收 | `R/acceptance-run-final.md:7` 記錄 7/7 案例通過，`:12` 綁定目前 HEAD。本次解析保存的 `.scratch/ac-runs/f2b90338/junit.xml`：163 項、0 failures／errors／skipped，其中 7 項為 ACP35 案例。 |
-| 本機記憶引用 | 授權的 `agent_context.cli workflow auditor --report …/context-map.md --local-config …` 實測 exit **0**，6 個引用有效，無 failures／warnings。 |
-| 最終核准鏈驗證 | **尚未核定。** `R/milestones.md:135` 要求完整 `--verify-chain`；目前提供的最終報告只有核准版本標示，未附該指令結果。 |
+| **AC-1：掃描等價性、FD 安全與錯誤處理** | 符合。`src/agent_context/ownership/slug.py:219` 使用 `scandir`，`:225` 明確執行不追蹤符號連結的 stat，`:241` 在 iterator 關閉後才處理遞迴。`tests/ownership/test_slug_scandir.py:257` 驗證不呼叫 `Path.iterdir`、同時開啟數為 1；`:273` 驗證錯誤及 `ownership_complete=False`。抽查跨模組差異，錯誤注入遷移未降低既有斷言。保存通過證據：`R/acceptance-run-final.md:48`。 |
+| **AC-2：最多三執行緒、失敗整組撤銷信任** | 符合。`src/agent_context/ownership/resolver.py:301` 保留單層直接執行，`:306` 限制最多三個 worker，`:314` 在全部任務結束後處理錯誤，`:325` 回傳空集合及不可信狀態。測試 `tests/ownership/test_resolver.py:961`、`:1085` 覆蓋併發、收斂與首／中／末層失敗。保存通過證據：`R/acceptance-run-final.md:51`、`:54`。 |
+| **AC-3：目標可見性先查、單群組排序** | 符合。`src/agent_context/query/engine.py:531` 先查主鍵及可見性，`:547` 限定群組，再判定代表文件。`tests/query/test_get.py:826` 逐欄比較原全表查詢語意，`:992` 核對組合總數。本次獨立重跑記憶體內交叉矩陣，共 **2,560 組**符合參考結果；連同匯入邊界與三方契約測試，**9 passed、exit 0**。 |
+| **AC-4：Shadow 瘦身、完整統計與匯出** | 符合。`src/agent_context/hooks/prompt.py:201` 原樣保留入選評分，`:210` 精簡未入選資料，`:114` 保存截斷前統計。`src/agent_context/hooks/shadowlog.py:64` 保留裁切順序；`src/agent_context/evalkit/shadow.py:227` 優先使用完整統計，`:518` 補齊 `truncated`。20 筆候選、七項評分及同步期間不搜尋的斷言見 `tests/hooks/test_prompt.py:664`、`:678`、`:729`；匯出權限及新舊格式見 `tests/evalkit/test_shadow_report_cli.py:364`。保存通過證據：`R/acceptance-run-final.md:60`、`:63`。 |
+| **AC-5：唯讀校準診斷與保留集隔離** | 符合。`scripts/calibration_autohint_diag.py:374` 使用 immutable 唯讀 URI，`:380`、`:384` 設定 PRAGMA，`:389`、`:421` 維持單一讀取交易；`:522` 拒絕非 calibration，`:539`、`:545` 防止輸出破壞凍結集。本次直接唯讀執行 `_run_diagnostics`，**exit 0**：16 筆案例、4 筆漏失，全部檔案雜湊與目錄 `0700`／檔案 `0600` 權限前後相同。CLI 保存通過證據：`R/acceptance-run-final.md:66`。 |
+| **AC-6：全庫回歸與嚴格延遲** | 保存結果符合。`R/verify-mvp-strict.json:14` 記錄 **3073 passed，0 failures／errors／skipped**；`:634` 記錄無 deadline p95 **147.302ms**；`:643` 記錄技術性略過 **0/100**；`:672` 無路徑洩漏；`:680` 預設 `off`。八步全部通過及 exit 0 見 `R/logs/m7-r3-verify.log:1` 至 `:10`。 |
+
+另完成以下核對：
+
+- **核准鏈**：本次直接重跑 `ac_trace.py --verify-chain`，輸入本次提供的 v1、v2 核准紀錄，**exit 0，兩版均通過**；保存結果見 `R/verify-chain-final.md:3`。前次阻塞已解除。
+- **修改邊界**：基準至 HEAD 的 `config/`、schema、三方契約及指定匯入測試無差異；原生 git 比較 **exit 0**，`git diff --check ee05b57 HEAD` **exit 0**。
+- **本機記憶引用**：授權的 `workflow auditor --report R/context-map.md --local-config …` 實測 **exit 0**，六個引用有效，無 failures／warnings。
 
 ## 3. 問題清單
 
-- **[阻塞] 結案所需的完整核准鏈驗證證據未齊備。**  
-  依據：`R/milestones.md:135` 明列 `ac_trace.py --verify-chain`；`R/acceptance-run-final.md:15` 僅標示核准版本 v2，不能替代核准鏈驗證。已提供的執行腳本只列出 v1 驗證，見 `R/setup_p3_p5_base.sh:13`。請補交包含 v1、v2 的完整指令、輸出與結束碼，放在允許讀取的審查目錄。這是必要完成條件的證據缺口，並非已確認的程式缺陷。
-
-- **[建議] 將 SQLite URI、PRAGMA 與交易次數追蹤納入自動化測試。**  
-  `tests/evalkit/test_calibration_diag.py:188` 主要檢查報告旗標；直接觀察真實連線可提高回歸偵測能力。
-
-- **[領域提醒] 本次通過功能檢查不代表可開啟 auto_hint。**  
-  真實校準集仍只有 2/6 正例命中，缺少人工確認 shadow 負例及過期配對，見 `R/diag/calibration-report.json:11`、`:24`、`:27`。依非目標決策，不將這些啟用缺口列為阻塞。
-
-已依雙層規則判定；未另發現符合重大三條件的設計缺陷。審查包標示的 `raise SystemExit(main())` 是正常 CLI 入口，不構成阻塞。
+- **[阻塞] 無。** 已依雙層規則判定，未發現第一層硬阻塞，亦未發現同時符合重大三條件的未決策缺陷。
+- **[建議]** 校準診斷測試可直接追蹤 SQLite 連線 URI、PRAGMA 與交易次數，提高回歸偵測能力。目前 `tests/evalkit/test_calibration_diag.py:188` 主要核對報告旗標；本次另以實作及真實唯讀執行補充查證。
+- **[領域提醒]** 真實 calibration 仍僅 **2/6 正例命中**，且缺少人工確認 shadow 負例及過期配對。這些是工具應揭露的啟用缺口，本次通過不代表可開啟 `auto_hint`；依需求的非目標決策，不列為阻塞。
 
 ## 4. 未驗證項目與原因
 
-- 未重新執行全庫回歸、完整 Hook／匯出 CLI 與嚴格延遲流程，因其會建立測試資料及輸出；上述完整結果引用保存證據。
-- 首次 pytest 因輸出擷取需要暫存檔而 exit 1；停用擷取後，11 項通過，另 6 項因 `tmp_path` 無法建立而在準備階段失敗。這些屬沙盒限制，未認定為產品測試失敗。
-- 未重跑 `--verify-chain`：核准紀錄位於 `request.md:21` 禁止讀取的 records 目錄，未越界存取。
-- 未執行修改實作的變異測試；也未將標示「事後回放」的紀錄當成歷史 TDD 執行順序證明。
+- 未重新執行完整 3073 項測試、嚴格延遲基準及會寫入檔案的 Hook／匯出 CLI；這些流程需要建立測試資料與輸出，違反本次嚴格唯讀限制。完整結果依據已開啟核對的保存紀錄。
+- 未執行會修改實作的變異測試。
+- 標示「事後回放」的紅燈紀錄僅用於核對失敗內容，未視為歷史 TDD 執行順序的獨立證明。
+- 本次凍結集不變檢查證明本次唯讀診斷前後一致，未據此推論所有歷史操作均未修改資料。
+- MCP 查驗曾因工具核准介面不可用而取消；後續已透過使用者允許的唯讀 CLI 完成引用查驗。
 
-審計結論：需修正
+審計結論：通過
