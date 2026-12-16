@@ -26,6 +26,8 @@
 
 | 案例 ID | 測試識別 | 原始檔 |
 |---|---|---|
+| ACTR_S04_1 | `tests.test_mcp_server::test_ACTR_S04_1_compact_json_optional_compact_mode_and_locked_three_party_contract` | `tests/test_mcp_server.py` |
+| ACTR_S04_2 | `tests.test_mcp_server::test_ACTR_S04_2_mcp_query_status_scoped_integrity_scope_guards_not_found_and_descriptions` | `tests/test_mcp_server.py` |
 
 ## ACTR_S05
 
