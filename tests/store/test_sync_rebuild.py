@@ -152,19 +152,21 @@ def test_rebuild_aborts_when_an_unreferenced_scan_root_is_broken(tmp_path):
 
 
 def test_rebuild_aborts_when_slug_indexing_is_incomplete(tmp_path, monkeypatch):
+    import os
+
     (tmp_path / "scan" / "blocked").mkdir(parents=True)
     root = SourceRoot(source_root_id="approved-memory", kind="approved_memory", path=tmp_path / "approved", canonical=True, required=True)
     scan_root = ScanRoot(scan_root_id="scan", path=tmp_path / "scan", max_depth=5, exclude_dirs=(), follow_symlinks=False)
     config = _config(tmp_path, roots=[root], scan_roots=[scan_root])
     _write(tmp_path / "approved" / "a.md", b"---\nname: a\n---\nBody.\n")
-    real_iterdir = Path.iterdir
+    real_scandir = os.scandir
 
-    def _flaky_iterdir(self):
-        if self == tmp_path / "scan" / "blocked":
+    def _flaky_scandir(path="."):
+        if not isinstance(path, int) and Path(os.fsdecode(os.fspath(path))) == tmp_path / "scan" / "blocked":
             raise PermissionError("simulated permission error")
-        return real_iterdir(self)
+        return real_scandir(path)
 
-    monkeypatch.setattr(Path, "iterdir", _flaky_iterdir)
+    monkeypatch.setattr(os, "scandir", _flaky_scandir)
 
     result = sync.rebuild(config)
 

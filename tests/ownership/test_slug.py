@@ -75,19 +75,21 @@ def test_build_slug_index_respects_max_depth(tmp_path):
 
 
 def test_build_slug_index_records_error_for_nested_unreadable_directory_instead_of_silently_dropping_it(tmp_path, monkeypatch):
+    import os
+
     (tmp_path / "good").mkdir()
     blocked = tmp_path / "blocked"
     blocked.mkdir()
     (blocked / "inner").mkdir()
 
-    real_iterdir = Path.iterdir
+    real_scandir = os.scandir
 
-    def _flaky_iterdir(self):
-        if self == blocked:
+    def _flaky_scandir(path="."):
+        if not isinstance(path, int) and Path(os.fsdecode(os.fspath(path))) == blocked:
             raise PermissionError("simulated permission error")
-        return real_iterdir(self)
+        return real_scandir(path)
 
-    monkeypatch.setattr(Path, "iterdir", _flaky_iterdir)
+    monkeypatch.setattr(os, "scandir", _flaky_scandir)
     scan_root = ScanRoot(scan_root_id="pg", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
 
     index = build_slug_index([scan_root])
@@ -130,18 +132,61 @@ def test_build_slug_index_records_error_for_blocked_entry_lstat(tmp_path, monkey
     # internally and return False, so a PermissionError from the underlying lstat() while
     # classifying "blocked" would, under the old boolean-query code, be silently absorbed
     # as "not a directory" and the entry would just vanish from the index with no error.
+    import os
+
     (tmp_path / "good").mkdir()
     blocked_entry = tmp_path / "blocked"
     blocked_entry.mkdir()
 
-    real_lstat = Path.lstat
+    class _BlockedEntry:
+        def __init__(self, inner):
+            self._inner = inner
 
-    def _flaky_lstat(self, *args, **kwargs):
-        if self == blocked_entry:
-            raise PermissionError("simulated permission error")
-        return real_lstat(self, *args, **kwargs)
+        @property
+        def name(self):
+            return self._inner.name
 
-    monkeypatch.setattr(Path, "lstat", _flaky_lstat)
+        @property
+        def path(self):
+            return self._inner.path
+
+        def __fspath__(self):
+            return self._inner.path
+
+        def stat(self, *, follow_symlinks=True):
+            if not follow_symlinks and Path(self._inner.path) == blocked_entry:
+                raise PermissionError("simulated permission error")
+            return self._inner.stat(follow_symlinks=follow_symlinks)
+
+        def __getattr__(self, item):
+            return getattr(self._inner, item)
+
+    class _WrappedScandir:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
+
+        def close(self):
+            self._inner.close()
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return _BlockedEntry(next(self._inner))
+
+    real_scandir = os.scandir
+
+    def _flaky_scandir(path="."):
+        return _WrappedScandir(real_scandir(path))
+
+    monkeypatch.setattr(os, "scandir", _flaky_scandir)
     scan_root = ScanRoot(scan_root_id="pg", path=tmp_path, max_depth=5, exclude_dirs=(), follow_symlinks=False)
 
     index = build_slug_index([scan_root])

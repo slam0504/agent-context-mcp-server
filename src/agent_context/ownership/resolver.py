@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -297,7 +298,21 @@ class ProjectResolver:
             # otherwise untrustworthy. claude_slug() itself is pure (regex on a string, no
             # I/O), so computing it from each already-canonicalized `d` is free.
             dirs = _self_and_ancestor_dirs(cwd)
-            project_ids = {directory_project_id(d) for d in dirs}
+            if len(dirs) <= 1:
+                project_ids = {directory_project_id(d) for d in dirs}
+            else:
+                project_ids = set()
+                first_os_error: OSError | None = None
+                with ThreadPoolExecutor(max_workers=min(3, len(dirs))) as pool:
+                    futures = [pool.submit(directory_project_id, d) for d in dirs]
+                    for future in futures:
+                        try:
+                            project_ids.add(future.result())
+                        except OSError as exc:
+                            if first_os_error is None:
+                                first_os_error = exc
+                if first_os_error is not None:
+                    raise first_os_error
             for d in dirs:
                 alias = self._overrides.claude_slug_aliases.get(claude_slug(d))
                 if alias is not None:

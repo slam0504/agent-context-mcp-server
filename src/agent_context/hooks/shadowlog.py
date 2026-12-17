@@ -24,7 +24,7 @@ from typing import Any
 from agent_context.runtime.statefiles import SYSTEM_CLOCK, Clock, StateLayout
 from agent_context.runtime.worklog import log_event
 
-SHADOW_RECORD_MAX_BYTES = 4096
+SHADOW_RECORD_MAX_BYTES = 8192
 SHADOW_DAILY_CAP_BYTES = 5 * 1024 * 1024
 SHADOW_RETENTION_DAYS = 14
 
@@ -62,9 +62,11 @@ def _encode(record: Mapping[str, Any]) -> bytes:
 
 
 def _fit(record: Mapping[str, Any]) -> bytes | None:
-    """Shrink order (R14): drop rejected candidates from the tail, then `prompt_text`, then accepted
-    candidates from the tail. Candidates are dicts; `accepted` is the key prompt.py writes, and an
-    entry without a truthy `accepted` counts as rejected. Never returns a partial record."""
+    """Shrink order (R14 / C4): drop rejected candidates from the tail, then `prompt_text`, then
+    accepted candidates from the tail. Pre-truncation summary keys (`candidate_total`,
+    `accepted_sources`, `rejection_reasons`) are never removed or overwritten. Candidates are
+    dicts; `accepted` is the key prompt.py writes, and an entry without a truthy `accepted` counts
+    as rejected. Never returns a partial record."""
     data = _encode(record)
     if len(data) <= SHADOW_RECORD_MAX_BYTES:
         return data

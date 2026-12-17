@@ -10,10 +10,12 @@ import pytest
 
 from agent_context.evalkit.shadow import (
     ShadowReport,
+    _summarize_decisions,
     analyze_shadow_dir,
     export_negative_candidates,
     percentile,
     render_shadow_markdown,
+    write_private_text,
 )
 
 # Independent copy of D14 undetectable loss boundaries from docs/hosts/claude-code-and-codex.md.
@@ -101,10 +103,12 @@ def test_empty_directory_returns_zero_report_with_undetectable_boundaries(tmp_pa
     assert report.unmatched_begins == 0
     assert report.loss_detected is False
     assert report.latency_ms == {"count": 0, "min": None, "p50": None, "p95": None, "max": None}
+    assert report.decisions["would_notify_by_state"] == {}
     assert report.candidates == {
         "total": 0,
         "accepted": 0,
         "rejected": 0,
+        "accepted_sources": {},
         "rejection_reasons": {},
         "top_candidates": [],
     }
@@ -380,3 +384,37 @@ def test_export_negative_candidates_permissions_and_prompt_privacy(tmp_path: Pat
     assert set(by_id) == {"inj", "with-text"}
     assert "prompt_text" not in by_id["inj"]
     assert by_id["with-text"]["prompt_text"] == "explicitly logged prompt"
+
+
+def test_write_private_text_overwrites_0644_to_0600_atomically_without_tmp_leftovers(tmp_path: Path) -> None:
+    target = tmp_path / "existing.txt"
+    target.write_text("stale", encoding="utf-8")
+    os.chmod(target, 0o644)
+    peer = tmp_path / "hardlinked_peer.txt"
+    os.link(target, peer)
+
+    old_umask = os.umask(0o022)
+    try:
+        write_private_text(target, "fresh secret\n")
+    finally:
+        os.umask(old_umask)
+
+    assert target.read_text(encoding="utf-8") == "fresh secret\n"
+    assert peer.read_text(encoding="utf-8") == "stale"
+    assert target.stat().st_ino != peer.stat().st_ino
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == ["existing.txt", "hardlinked_peer.txt"]
+
+
+def test_summarize_decisions_buckets_missing_or_none_observed_state_under_unknown() -> None:
+    summary = _summarize_decisions(
+        [
+            {"record_type": "decision", "would_notify": True},
+            {"record_type": "decision", "would_notify": True, "observed_state": None},
+            {"record_type": "decision", "would_notify": True, "observed_state": ""},
+            {"record_type": "decision", "would_notify": True, "observed_state": "running"},
+        ]
+    )
+
+    assert summary["would_notify"] == 4
+    assert summary["would_notify_by_state"] == {"unknown": 3, "running": 1}

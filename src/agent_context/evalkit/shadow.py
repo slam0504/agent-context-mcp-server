@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import tempfile
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -64,17 +65,23 @@ def percentile(sorted_samples: Sequence[float], q: float) -> float:
 
 
 def write_private_text(out_path: Path, text: str) -> None:
-    """Write text to `out_path` with strict 0o600 permissions (parent dir 0o700)."""
+    """Write text to `out_path` atomically with strict 0o600 permissions (parent dir 0o700)."""
     out_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=out_path.parent)
+    tmp_path = Path(tmp_name)
     try:
-        os.chmod(out_path, 0o600)
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             fd = -1
             handle.write(text)
-    finally:
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, out_path)
+    except BaseException:
         if fd >= 0:
             os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _parse_shadow_day(day_str: str) -> date | None:
@@ -151,6 +158,7 @@ def _summarize_decisions(decision_records: Sequence[Mapping[str, Any]]) -> dict[
     no_hint = 0
     skipped = 0
     skip_reasons: Counter[str] = Counter()
+    would_notify_by_state: Counter[str] = Counter()
 
     for rec in decision_records:
         is_inject = bool(rec.get("would_inject"))
@@ -159,6 +167,9 @@ def _summarize_decisions(decision_records: Sequence[Mapping[str, Any]]) -> dict[
             would_inject += 1
         if is_notify:
             would_notify += 1
+            obs = rec.get("observed_state")
+            state_key = obs if isinstance(obs, str) and obs else "unknown"
+            would_notify_by_state[state_key] += 1
 
         skip_reason = rec.get("skip_reason")
         if isinstance(skip_reason, str) and skip_reason:
@@ -170,6 +181,7 @@ def _summarize_decisions(decision_records: Sequence[Mapping[str, Any]]) -> dict[
             no_hint += 1
 
     sorted_skips = dict(sorted(skip_reasons.items(), key=lambda item: (-item[1], item[0])))
+    sorted_notify_states = dict(sorted(would_notify_by_state.items(), key=lambda item: (-item[1], item[0])))
     outcomes = {
         "would_inject": would_inject,
         "would_notify": would_notify,
@@ -179,6 +191,7 @@ def _summarize_decisions(decision_records: Sequence[Mapping[str, Any]]) -> dict[
     return {
         "would_inject": would_inject,
         "would_notify": would_notify,
+        "would_notify_by_state": sorted_notify_states,
         "no_hint": no_hint,
         "skipped": skipped,
         "outcomes": outcomes,
@@ -186,14 +199,65 @@ def _summarize_decisions(decision_records: Sequence[Mapping[str, Any]]) -> dict[
     }
 
 
+def _has_pre_truncation_summary(rec: Mapping[str, Any]) -> bool:
+    cand_total = rec.get("candidate_total")
+    if not isinstance(cand_total, int) or isinstance(cand_total, bool) or cand_total < 0:
+        return False
+    acc_sources = rec.get("accepted_sources")
+    if not isinstance(acc_sources, list) or not all(isinstance(s, str) and s for s in acc_sources):
+        return False
+    rej_reasons = rec.get("rejection_reasons")
+    if not isinstance(rej_reasons, Mapping):
+        return False
+    return all(
+        isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0
+        for k, v in rej_reasons.items()
+    )
+
+
 def _summarize_candidates(decision_records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     total = 0
     accepted = 0
     rejected = 0
+    accepted_sources: Counter[str] = Counter()
     rejection_reasons: Counter[str] = Counter()
     by_doc: dict[str, list[int]] = {}
 
     for rec in decision_records:
+        if _has_pre_truncation_summary(rec):
+            cand_total: int = rec["candidate_total"]
+            acc_sources: list[str] = rec["accepted_sources"]
+            rej_reasons: Mapping[str, int] = rec["rejection_reasons"]
+
+            rec_accepted = len(acc_sources)
+            rec_rejected_from_reasons = sum(rej_reasons.values())
+            rec_rejected = max(cand_total - rec_accepted, rec_rejected_from_reasons)
+            rec_total = rec_accepted + rec_rejected
+            if cand_total - rec_accepted > rec_rejected_from_reasons:
+                rejection_reasons["unknown"] += cand_total - rec_accepted - rec_rejected_from_reasons
+
+            total += rec_total
+            accepted += rec_accepted
+            rejected += rec_rejected
+
+            for src in acc_sources:
+                accepted_sources[src] += 1
+                counts = by_doc.setdefault(src, [0, 0, 0])
+                counts[0] += 1
+                counts[1] += 1
+
+            for reason, cnt in rej_reasons.items():
+                if cnt > 0:
+                    rejection_reasons[reason if reason else "unknown"] += cnt
+
+            if isinstance(raw_cands := rec.get("candidates"), list):
+                for cand in raw_cands:
+                    if isinstance(cand, Mapping) and not bool(cand.get("accepted")):
+                        counts = by_doc.setdefault(_candidate_label(cand), [0, 0, 0])
+                        counts[0] += 1
+                        counts[2] += 1
+            continue
+
         raw_cands = rec.get("candidates")
         if not isinstance(raw_cands, list):
             continue
@@ -206,6 +270,7 @@ def _summarize_candidates(decision_records: Sequence[Mapping[str, Any]]) -> dict
             counts[0] += 1
             if bool(cand.get("accepted")):
                 accepted += 1
+                accepted_sources[label] += 1
                 counts[1] += 1
             else:
                 rejected += 1
@@ -221,11 +286,13 @@ def _summarize_candidates(decision_records: Sequence[Mapping[str, Any]]) -> dict
             key=lambda item: (-item[1][0], -item[1][1], item[0]),
         )[:_MAX_TOP_CANDIDATES]
     ]
+    sorted_accepted = dict(sorted(accepted_sources.items(), key=lambda item: (-item[1], item[0])))
     sorted_reasons = dict(sorted(rejection_reasons.items(), key=lambda item: (-item[1], item[0])))
     return {
         "total": total,
         "accepted": accepted,
         "rejected": rejected,
+        "accepted_sources": sorted_accepted,
         "rejection_reasons": sorted_reasons,
         "top_candidates": top_candidates,
     }
@@ -387,6 +454,10 @@ def render_shadow_markdown(report: ShadowReport) -> str:
         lines += ["", "### Skip Reasons", "", "| 原因 | 次數 |", "|---|---|"]
         for reason, count in dec["skip_reasons"].items():
             lines.append(f"| `{reason}` | {count} |")
+    if dec.get("would_notify_by_state"):
+        lines += ["", "### Would-Notify Observed States", "", "| 狀態 | 次數 |", "|---|---|"]
+        for state, count in dec["would_notify_by_state"].items():
+            lines.append(f"| `{state}` | {count} |")
 
     lines += [
         "",
@@ -398,6 +469,10 @@ def render_shadow_markdown(report: ShadowReport) -> str:
         lines += ["", "### 高頻候選文件", "", "| 文件 | 總出現 | accepted | rejected |", "|---|---|---|---|"]
         for item in cand["top_candidates"]:
             lines.append(f"| `{item['document']}` | {item['total']} | {item['accepted']} | {item['rejected']} |")
+    if cand.get("accepted_sources"):
+        lines += ["", "### Accepted Sources", "", "| 來源 | 次數 |", "|---|---|"]
+        for source, count in cand["accepted_sources"].items():
+            lines.append(f"| `{source}` | {count} |")
     if cand["rejection_reasons"]:
         lines += ["", "### Rejection Reasons", "", "| 原因 | 次數 |", "|---|---|"]
         for reason, count in cand["rejection_reasons"].items():
@@ -440,6 +515,7 @@ def export_negative_candidates(shadow_dir: Path, out_path: Path) -> int:
             "prompt_sha256": rec.get("prompt_sha256"),
             "prompt_chars": rec.get("prompt_chars"),
             "would_inject": bool(rec.get("would_inject")),
+            "truncated": bool(rec.get("truncated", False)),
             "candidates": rec.get("candidates") if isinstance(rec.get("candidates"), list) else [],
         }
         if "prompt_text" in rec:

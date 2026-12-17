@@ -604,17 +604,19 @@ def test_an_incomplete_ownership_replaces_the_advice_and_a_real_rebuild_refuses(
 ):
     # build_slug_index walks into a repo's working tree while repo discovery stops at .git, so a directory inside the
     # repo that cannot be listed breaks ownership without breaking discovery.
+    import os
+
     repo = _repo(gitutil, tmp_path, "repo-a")
     blocked = repo / "blocked"
     blocked.mkdir()
-    real_iterdir = Path.iterdir
+    real_scandir = os.scandir
 
-    def flaky(self):
-        if self == blocked:
+    def flaky(path="."):
+        if not isinstance(path, int) and Path(os.fsdecode(os.fspath(path))) == blocked:
             raise PermissionError("simulated permission error")
-        return real_iterdir(self)
+        return real_scandir(path)
 
-    monkeypatch.setattr(Path, "iterdir", flaky)
+    monkeypatch.setattr(os, "scandir", flaky)
     config = _scan_config(project, tmp_path, _scan(tmp_path), discovered=())
     project.write_doc("a.md")
 

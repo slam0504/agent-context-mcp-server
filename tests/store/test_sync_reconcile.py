@@ -464,14 +464,16 @@ def test_reconcile_maps_a_manifest_or_meta_transaction_failure_to_transaction_fa
 def _block_directory(monkeypatch, blocked: Path) -> None:
     """Makes listing `blocked` raise, so slug indexing records an error for it while every
     source root still enumerates normally."""
-    real_iterdir = Path.iterdir
+    import os
 
-    def _flaky_iterdir(self):
-        if self == blocked:
+    real_scandir = os.scandir
+
+    def _flaky_scandir(path="."):
+        if not isinstance(path, int) and Path(os.fsdecode(os.fspath(path))) == blocked:
             raise PermissionError("simulated permission error")
-        return real_iterdir(self)
+        return real_scandir(path)
 
-    monkeypatch.setattr(Path, "iterdir", _flaky_iterdir)
+    monkeypatch.setattr(os, "scandir", _flaky_scandir)
 
 
 def test_reconcile_with_an_unreferenced_broken_scan_root_is_partial_not_succeeded(tmp_path):

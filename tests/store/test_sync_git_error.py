@@ -184,6 +184,7 @@ def test_an_unreadable_scan_root_no_source_uses_is_counted_next_to_its_failed_so
 
 
 def test_an_incomplete_ownership_is_counted_and_comes_after_the_discovery_part(tmp_path, gitutil, monkeypatch):
+    import os
     from pathlib import Path
 
     head = _make_repo(tmp_path, gitutil)
@@ -191,14 +192,14 @@ def test_an_incomplete_ownership_is_counted_and_comes_after_the_discovery_part(t
     blocked.mkdir()
     config = _config(tmp_path, referenced=False)
     assert sync.rebuild(_config(tmp_path, referenced=True)).outcome == "succeeded"
-    real_iterdir = Path.iterdir
+    real_scandir = os.scandir
 
-    def flaky(self):
-        if self == blocked:
+    def flaky(path="."):
+        if not isinstance(path, int) and Path(os.fsdecode(os.fspath(path))) == blocked:
             raise PermissionError("simulated permission error")
-        return real_iterdir(self)
+        return real_scandir(path)
 
-    monkeypatch.setattr(Path, "iterdir", flaky)
+    monkeypatch.setattr(os, "scandir", flaky)
 
     ownership_only = sync.reconcile(config)
 

@@ -1,6 +1,10 @@
+import concurrent.futures
 import hashlib
 import json
+import os
 from pathlib import Path
+import threading
+import time
 
 import pytest
 
@@ -879,3 +883,209 @@ def test_two_resolvers_with_different_errors_for_the_same_directory_get_differen
 
     assert fp_a == expected_fingerprint(error_claim_a.evidence)
     assert fp_b == expected_fingerprint(error_claim_b.evidence)
+
+
+def _record_data_source(case_id: str, test_id: str, mode: str, detail: str) -> None:
+    """Append a BDD data-source audit record to $AC_RUN_DIR/data-sources.jsonl when running under ac_trace."""
+    run_dir = os.environ.get("AC_RUN_DIR", "").strip()
+    if not run_dir:
+        return
+    out_path = Path(run_dir) / "data-sources.jsonl"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"case": case_id, "test": test_id, "mode": mode, "detail": detail}
+    with out_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def test_ACP35_S02_1_session_context_resolves_ancestors_in_parallel_up_to_three_workers_and_skips_pool_on_single_dir(
+    tmp_path, monkeypatch
+):
+    import agent_context.ownership.resolver as resolver_module
+
+    _record_data_source(
+        "ACP35_S02_1",
+        "tests.ownership.test_resolver::test_ACP35_S02_1_session_context_resolves_ancestors_in_parallel_up_to_three_workers_and_skips_pool_on_single_dir",
+        "fake",
+        "4-level directory tree and symlinked alias directory under tmp_path with thread-barrier probe on directory_project_id",
+    )
+
+    deep_cwd = tmp_path / "a" / "b" / "c" / "d"
+    deep_cwd.mkdir(parents=True)
+    ancestors = resolver_module._self_and_ancestor_dirs(deep_cwd)
+    assert len(ancestors) >= 4
+
+    real_directory_project_id = resolver_module.directory_project_id
+    alias_target = ancestors[1]
+    alias_slug = claude_slug(alias_target)
+    expected_project_ids = frozenset(
+        {real_directory_project_id(d) for d in ancestors} | {"alias-proj-s02"}
+    )
+
+    resolver = ProjectResolver(_overrides(claude_slug_aliases={alias_slug: "alias-proj-s02"}))
+
+    lock = threading.Lock()
+    barrier = threading.Barrier(2, timeout=0.4)
+    in_flight = 0
+    max_concurrent = 0
+    call_count = 0
+    worker_thread_ids: set[int] = set()
+    worker_threads: set[threading.Thread] = set()
+
+    def _probing_directory_project_id(d: Path) -> str:
+        nonlocal in_flight, max_concurrent, call_count
+        with lock:
+            call_count += 1
+            my_call = call_count
+            in_flight += 1
+            if in_flight > max_concurrent:
+                max_concurrent = in_flight
+            worker_thread_ids.add(threading.get_ident())
+            worker_threads.add(threading.current_thread())
+        try:
+            if my_call <= 2:
+                try:
+                    barrier.wait()
+                except threading.BrokenBarrierError:
+                    pass
+            return real_directory_project_id(d)
+        finally:
+            with lock:
+                in_flight -= 1
+
+    caller_thread = threading.current_thread()
+    with monkeypatch.context() as mp:
+        mp.setattr(resolver_module, "directory_project_id", _probing_directory_project_id)
+        ctx = resolver.session_context(deep_cwd)
+
+    # AC-ASSERT: ACP35_S02_1 multi-ancestor session_context runs 2..3 concurrent workers, leaves no orphan threads, and skips pool for <=1 dir
+    assert 2 <= max_concurrent <= 3
+    assert len(worker_thread_ids) <= 3
+    assert ctx.trusted is True
+    assert ctx.error is None
+    assert ctx.project_ids == expected_project_ids
+    assert [t for t in worker_threads if t is not caller_thread and t.is_alive()] == []
+
+    # Single-dir path (len(dirs) <= 1) must not create a ThreadPoolExecutor.
+    single_dir = tmp_path / "single"
+    single_dir.mkdir()
+    single_resolver = ProjectResolver(_overrides())
+    expected_single = frozenset({real_directory_project_id(single_dir.resolve())})
+
+    def _forbid_pool(*args, **kwargs):
+        raise AssertionError("ThreadPoolExecutor must not be instantiated when len(dirs) <= 1")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(resolver_module, "_self_and_ancestor_dirs", lambda _cwd: [single_dir.resolve()])
+        mp.setattr(concurrent.futures, "ThreadPoolExecutor", _forbid_pool)
+        if hasattr(resolver_module, "ThreadPoolExecutor"):
+            mp.setattr(resolver_module, "ThreadPoolExecutor", _forbid_pool)
+        single_ctx = single_resolver.session_context(single_dir)
+
+    assert single_ctx.trusted is True
+    assert single_ctx.error is None
+    assert single_ctx.project_ids == expected_single
+
+    # Alias lookup must remain pure in-memory and never trigger extra canonical_path calls (>2).
+    real_dir = tmp_path / "real_target"
+    real_dir.mkdir()
+    link_dir = tmp_path / "link_target"
+    link_dir.symlink_to(real_dir)
+    cwd_real = real_dir / "proj"
+    cwd_real.mkdir()
+    cwd_raw = link_dir / "proj"
+    canonical = cwd_real.resolve()
+    alias_resolver = ProjectResolver(_overrides(claude_slug_aliases={claude_slug(canonical): "alias-only-mem"}))
+
+    real_canonical_path = resolver_module.canonical_path
+    hits_lock = threading.Lock()
+    hits = {"count": 0}
+
+    def _counting_canonical_path(path, *args, **kwargs):
+        if os.fspath(path) in (str(canonical), str(cwd_raw)):
+            with hits_lock:
+                hits["count"] += 1
+        return real_canonical_path(path, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(resolver_module, "canonical_path", _counting_canonical_path)
+        alias_ctx = alias_resolver.session_context(cwd_raw)
+
+    assert hits["count"] <= 2
+    assert alias_ctx.trusted is True
+    assert "alias-only-mem" in alias_ctx.project_ids
+
+
+def test_ACP35_S02_2_parallel_session_context_fails_closed_across_concurrent_ancestor_error(
+    tmp_path, monkeypatch
+):
+    import agent_context.ownership.resolver as resolver_module
+
+    _record_data_source(
+        "ACP35_S02_2",
+        "tests.ownership.test_resolver::test_ACP35_S02_2_parallel_session_context_fails_closed_across_concurrent_ancestor_error",
+        "fake",
+        "5-dir ancestor chain under tmp_path injecting PermissionError at first, middle, and last positions with 2-party barrier",
+    )
+
+    chain_dirs: list[Path] = []
+    cur = tmp_path / "l0" / "l1" / "l2" / "l3" / "l4"
+    cur.mkdir(parents=True)
+    for _ in range(5):
+        chain_dirs.append(cur.resolve())
+        cur = cur.parent
+
+    real_directory_project_id = resolver_module.directory_project_id
+    resolver = ProjectResolver(_overrides())
+
+    cases = [
+        (0, 1),  # first fails while second succeeds concurrently
+        (2, 0),  # middle fails while first succeeds concurrently
+        (4, 3),  # last fails while fourth succeeds concurrently
+    ]
+
+    for error_idx, succeed_idx in cases:
+        fail_dir = chain_dirs[error_idx]
+        succeed_dir = chain_dirs[succeed_idx]
+
+        lock = threading.Lock()
+        barrier = threading.Barrier(2, timeout=0.3)
+        in_flight = 0
+        concurrent_overlap = False
+
+        def _faulty_directory_project_id(d: Path) -> str:
+            nonlocal in_flight, concurrent_overlap
+            with lock:
+                in_flight += 1
+                if in_flight >= 2:
+                    concurrent_overlap = True
+            try:
+                if d == fail_dir:
+                    try:
+                        barrier.wait()
+                    except threading.BrokenBarrierError:
+                        pass
+                    raise PermissionError("blocked ancestor")
+                if d == succeed_dir:
+                    try:
+                        barrier.wait()
+                    except threading.BrokenBarrierError:
+                        pass
+                    # Keep succeeding worker briefly in-flight after fail_dir raises to verify convergence.
+                    time.sleep(0.02)
+                return real_directory_project_id(d)
+            finally:
+                with lock:
+                    in_flight -= 1
+
+        with monkeypatch.context() as mp:
+            mp.setattr(resolver_module, "_self_and_ancestor_dirs", lambda _cwd: list(chain_dirs))
+            mp.setattr(resolver_module, "directory_project_id", _faulty_directory_project_id)
+            ctx = resolver.session_context(chain_dirs[0])
+
+        # AC-ASSERT: ACP35_S02_2 concurrent ancestor OSError converges all workers and fails closed with empty project_ids and trusted=False
+        assert concurrent_overlap is True
+        assert in_flight == 0
+        assert ctx.trusted is False
+        assert ctx.project_ids == frozenset()
+        assert ctx.error is not None
+        assert "blocked ancestor" in ctx.error

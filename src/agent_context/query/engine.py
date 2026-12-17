@@ -109,21 +109,37 @@ def _compute_query_status(
     return "ok"
 
 
-def _rep_cte(
-    *, scope: str, mode: str, source_kinds: frozenset[str] | None, project_ids: frozenset[str], canonical_root_ids: frozenset[str]
-) -> tuple[str, list[Any]]:
-    """`rep` rows with rn = 1 are the eligible representatives; duplicate_count counts eligible copies."""
-    params: list[Any] = [
-        json.dumps(sorted(canonical_root_ids)),
-        json.dumps(list(_MANUAL_POLICIES if mode == "manual" else _AUTO_POLICIES)),
-    ]
+def _eligibility_where(
+    *, scope: str, mode: str, source_kinds: frozenset[str] | None, project_ids: frozenset[str]
+) -> tuple[list[str], list[Any]]:
     where = ["d.effective_retrieval_policy IN (SELECT value FROM json_each(?))"]
+    params: list[Any] = [json.dumps(list(_MANUAL_POLICIES if mode == "manual" else _AUTO_POLICIES))]
     if scope == "default":
         where.append("(d.scope = 'global' OR d.project_id IN (SELECT value FROM json_each(?)))")
         params.append(json.dumps(sorted(project_ids)))
     if source_kinds is not None:
         where.append("d.source_kind IN (SELECT value FROM json_each(?))")
         params.append(json.dumps(sorted(source_kinds)))
+    return where, params
+
+
+def _rep_cte(
+    *,
+    scope: str,
+    mode: str,
+    source_kinds: frozenset[str] | None,
+    project_ids: frozenset[str],
+    canonical_root_ids: frozenset[str],
+    content_group_id: str | None = None,
+) -> tuple[str, list[Any]]:
+    """`rep` rows with rn = 1 are the eligible representatives; duplicate_count counts eligible copies."""
+    where, elig_params = _eligibility_where(
+        scope=scope, mode=mode, source_kinds=source_kinds, project_ids=project_ids
+    )
+    params: list[Any] = [json.dumps(sorted(canonical_root_ids)), *elig_params]
+    if content_group_id is not None:
+        where.append("d.content_group_id = ?")
+        params.append(content_group_id)
     # is_main_checkout below re-encodes the repo source_root_id format (kind ':repo:' identity). Its owner is
     # adapters/discovery.py repo_source_root_id(); the query package may not import it, so keep them in sync
     # (tests/query/test_search.py::test_main_checkout_copy_wins_the_representative_tie fails if they drift).
@@ -507,22 +523,37 @@ def run_get(
         ):
             raise QueryError(INVALID_ARGUMENTS, "line_range must be two integers with 1 <= start <= end")
         line_range = (line_range[0], line_range[1])
-    cte, params = _rep_cte(
-        scope=scope, mode=mode, source_kinds=None, project_ids=project_context.project_ids,
-        canonical_root_ids=canonical_root_ids,
+    elig_where, elig_params = _eligibility_where(
+        scope=scope, mode=mode, source_kinds=None, project_ids=project_context.project_ids
     )
-    # Eligibility first (same CTE as search): a hidden document and a missing one are indistinguishable.
-    rows = _fetch(conn, f"{cte} SELECT * FROM rep WHERE source_root_id = ? AND relative_path = ?",
-                  [*params, source_root_id, relative_path])
-    if not rows:
+    # Primary-key visibility check first: hidden and missing documents fail identically with NOT_FOUND
+    # before ranking any sibling copies in the content group.
+    target_rows = _fetch(
+        conn,
+        f"SELECT d.content_group_id FROM documents d "
+        f"WHERE d.source_root_id = ? AND d.relative_path = ? AND {' AND '.join(elig_where)}",
+        [source_root_id, relative_path, *elig_params],
+    )
+    if not target_rows:
         raise QueryError(NOT_FOUND, "document not found")
-    row = rows[0]
-    if row["rn"] != 1:
-        rep_row = _fetch(conn, f"{cte} SELECT source_root_id, relative_path FROM rep WHERE content_group_id = ? AND rn = 1",
-                         [*params, row["content_group_id"]])[0]
+    target_group_id = target_rows[0]["content_group_id"]
+
+    cte, params = _rep_cte(
+        scope=scope,
+        mode=mode,
+        source_kinds=None,
+        project_ids=project_context.project_ids,
+        canonical_root_ids=canonical_root_ids,
+        content_group_id=target_group_id,
+    )
+    group_rows = _fetch(conn, f"{cte} SELECT * FROM rep WHERE rn = 1", params)
+    if not group_rows:
+        raise QueryError(NOT_FOUND, "document not found")
+    row = group_rows[0]
+    if (row["source_root_id"], row["relative_path"]) != (source_root_id, relative_path):
         raise QueryError(
             NOT_REPRESENTATIVE,
-            f"document is not the representative of its content group; use {rep_row['source_root_id']}:{rep_row['relative_path']}",
+            f"document is not the representative of its content group; use {row['source_root_id']}:{row['relative_path']}",
         )
 
     # Spec 7.5: only manual queries may read a stale snapshot; auto mode keeps the access checks above
