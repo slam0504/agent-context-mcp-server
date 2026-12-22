@@ -288,6 +288,77 @@ def test_non_interactive_and_no_tty_never_block_and_default_standalone(isolated_
     assert proc2.returncode == 0, proc2.stderr
     assert not roles_conf.exists()
 
+    # Case 3: No TTY with open idle pipe (subprocess.PIPE, no data/EOF) must not block
+    p_open = subprocess.Popen(
+        [
+            BASH_BIN,
+            str(INSTALL_SH),
+            "--dry-run",
+            "--home",
+            str(home),
+            "--python",
+            str(venv_py),
+            "--skip-venv",
+            "--skip-rebuild",
+        ],
+        cwd=REPO_ROOT,
+        env=_clean_env(home),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        p_open.wait(timeout=5.0)
+        rc_open = p_open.returncode
+    except subprocess.TimeoutExpired:
+        p_open.kill()
+        raise AssertionError("install.sh blocked on open idle stdin pipe (no TTY)")
+    finally:
+        if p_open.stdin:
+            p_open.stdin.close()
+        if p_open.stdout:
+            p_open.stdout.close()
+        if p_open.stderr:
+            p_open.stderr.close()
+    assert rc_open == 2, f"expected exit 2 (missing --agents in non-interactive), got {rc_open}"
+
+    # Case 4: No TTY with open idle pipe + --agents claude exits 0 in standalone mode without blocking
+    p_open_ok = subprocess.Popen(
+        [
+            BASH_BIN,
+            str(INSTALL_SH),
+            "--agents",
+            "claude",
+            "--dry-run",
+            "--home",
+            str(home),
+            "--python",
+            str(venv_py),
+            "--skip-venv",
+            "--skip-rebuild",
+        ],
+        cwd=REPO_ROOT,
+        env=_clean_env(home),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        p_open_ok.wait(timeout=5.0)
+        rc_open_ok = p_open_ok.returncode
+    except subprocess.TimeoutExpired:
+        p_open_ok.kill()
+        raise AssertionError("install.sh --agents claude blocked on open idle stdin pipe (no TTY)")
+    finally:
+        if p_open_ok.stdin:
+            p_open_ok.stdin.close()
+        if p_open_ok.stdout:
+            p_open_ok.stdout.close()
+        if p_open_ok.stderr:
+            p_open_ok.stderr.close()
+    assert rc_open_ok == 0, f"expected exit 0 on open idle pipe with --agents, got {rc_open_ok}"
+    assert not roles_conf.exists()
+
 
 def test_bidirectional_link_idempotent_sha256_and_status_zero_conflict(isolated_env) -> None:
     root, home = isolated_env

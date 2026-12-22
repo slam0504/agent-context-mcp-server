@@ -274,6 +274,41 @@ _ac_cli_collect_agent_list() {
     done
 }
 
+# Non-TTY open-pipe guard helper (Bash 3.2 safe, avoids SC2229)
+AC_CLI_STDIN_TIMED_OUT=0
+_ac_cli_read_line() {
+    local _var="$1"
+    local _val=""
+    if [ -t 0 ]; then
+        if IFS= read -r _val; then
+            printf -v "$_var" '%s' "$_val"
+            return 0
+        fi
+        printf -v "$_var" '%s' ""
+        return 1
+    fi
+    if [ "${AC_CLI_STDIN_TIMED_OUT:-0}" -eq 1 ]; then
+        printf -v "$_var" '%s' ""
+        return 1
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        if ! python3 -c 'import select, sys; r, _, _ = select.select([0], [], [], 0.05); sys.exit(0 if r else 1)' 2>/dev/null; then
+            AC_CLI_STDIN_TIMED_OUT=1
+            printf -v "$_var" '%s' ""
+            return 1
+        fi
+    fi
+    local _rc=0
+    IFS= read -r -t 1 _val || _rc=$?
+    if [ "$_rc" -ne 0 ] && [ -z "$_val" ]; then
+        AC_CLI_STDIN_TIMED_OUT=1
+        printf -v "$_var" '%s' ""
+        return 1
+    fi
+    printf -v "$_var" '%s' "$_val"
+    return "$_rc"
+}
+
 ac_cli_prompt_agents() {
     AC_SELECTED_AGENTS=""
 
@@ -312,7 +347,7 @@ ac_cli_prompt_agents() {
 
     printf 'Select agents (comma-separated numbers or IDs): '
     local raw_agents="" read_rc=0
-    IFS= read -r raw_agents || read_rc=$?
+    _ac_cli_read_line raw_agents || read_rc=$?
     if [ "$read_rc" -ne 0 ] && [ -z "$raw_agents" ]; then
         printf '\nError: no agent selection provided\n' >&2
         return 2
@@ -438,7 +473,7 @@ ac_cli_prompt_hooks() {
 
     printf 'Enable hooks for supported agents (%s)? [y/N]: ' "$hooks_agents"
     local answer=""
-    IFS= read -r answer || true
+    _ac_cli_read_line answer || true
     answer=$(ac_trim_ws "$answer")
     case "$answer" in
         [Yy]|[Yy][Ee][Ss])

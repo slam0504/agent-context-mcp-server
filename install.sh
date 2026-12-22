@@ -2296,6 +2296,16 @@ main() {
         exit "$rc"
     fi
 
+    # Non-TTY open idle pipe guard: avoid blocking on read when stdin is not a TTY
+    # and has no immediately buffered data/EOF (preserves piped-script tests).
+    if [ "${AC_OPT_NON_INTERACTIVE:-0}" -eq 0 ] && [ ! -t 0 ]; then
+        if command -v python3 >/dev/null 2>&1; then
+            if ! python3 -c 'import select, sys; r, _, _ = select.select([0], [], [], 0.05); sys.exit(0 if r else 1)' 2>/dev/null; then
+                AC_OPT_NON_INTERACTIVE=1
+            fi
+        fi
+    fi
+
     # Interactive or flag-driven agent, hooks, and cross-tool link selection
     rc=0
     ac_cli_prompt_agents || rc=$?
