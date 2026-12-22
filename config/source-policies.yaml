@@ -84,7 +84,7 @@ superpowers_docs:
     - "docs/superpowers/plans/*.md"
     - "docs/superpowers/specs/*.md"
   exclude_globs: []
-  max_file_bytes: 1048576
+  max_file_bytes: 4194304
   chunked: false
   status_map: {}
 

@@ -59,6 +59,7 @@ ac_cli_reset_options() {
     AC_OPT_STATE_DIR=""
     AC_OPT_DB_PATH=""
     AC_OPT_HOOKS=""
+    AC_OPT_LINK=""
     AC_OPT_SKIP_VENV=0
     AC_OPT_SKIP_REBUILD=0
     AC_OPT_NON_INTERACTIVE=0
@@ -68,6 +69,12 @@ ac_cli_reset_options() {
     AC_OPT_HELP=0
     AC_SELECTED_AGENTS=""
     AC_SELECTED_HOOKS=""
+    AC_SELECTED_LINK=""
+    AC_LINK_ROLES_CONF=""
+    AC_LINK_ROOT=""
+    AC_LINK_PYTHON=""
+    AC_LINK_CONFIG_DIR=""
+    AC_LINK_LOCAL_CONFIG=""
 }
 
 _ac_cli_set_value_option() {
@@ -105,6 +112,8 @@ ac_cli_parse_args() {
 
     local saw_with_hooks=0
     local saw_no_hooks=0
+    local saw_link=0
+    local saw_no_link=0
     local arg opt_name opt_val
 
     while [ "$#" -gt 0 ]; do
@@ -143,6 +152,16 @@ ac_cli_parse_args() {
                 AC_OPT_HOOKS="no"
                 shift
                 ;;
+            --link)
+                saw_link=1
+                AC_OPT_LINK="yes"
+                shift
+                ;;
+            --no-link)
+                saw_no_link=1
+                AC_OPT_LINK="no"
+                shift
+                ;;
             --skip-venv)
                 AC_OPT_SKIP_VENV=1
                 shift
@@ -171,7 +190,7 @@ ac_cli_parse_args() {
                 AC_OPT_HELP=1
                 shift
                 ;;
-            --with-hooks=*|--no-hooks=*|--skip-venv=*|--skip-rebuild=*|--non-interactive=*|\
+            --with-hooks=*|--no-hooks=*|--link=*|--no-link=*|--skip-venv=*|--skip-rebuild=*|--non-interactive=*|\
             --dry-run=*|--backup=*|--status=*|--help=*)
                 opt_name="${arg%%=*}"
                 printf 'Error: option %s does not accept a value\n' "$opt_name" >&2
@@ -190,6 +209,11 @@ ac_cli_parse_args() {
 
     if [ "$saw_with_hooks" -eq 1 ] && [ "$saw_no_hooks" -eq 1 ]; then
         printf 'Error: --with-hooks and --no-hooks cannot be used together\n' >&2
+        return 2
+    fi
+
+    if [ "$saw_link" -eq 1 ] && [ "$saw_no_link" -eq 1 ]; then
+        printf 'Error: --link and --no-link cannot be used together\n' >&2
         return 2
     fi
 
@@ -250,6 +274,41 @@ _ac_cli_collect_agent_list() {
     done
 }
 
+# Non-TTY open-pipe guard helper (Bash 3.2 safe, avoids SC2229)
+AC_CLI_STDIN_TIMED_OUT=0
+_ac_cli_read_line() {
+    local _var="$1"
+    local _val=""
+    if [ -t 0 ]; then
+        if IFS= read -r _val; then
+            printf -v "$_var" '%s' "$_val"
+            return 0
+        fi
+        printf -v "$_var" '%s' ""
+        return 1
+    fi
+    if [ "${AC_CLI_STDIN_TIMED_OUT:-0}" -eq 1 ]; then
+        printf -v "$_var" '%s' ""
+        return 1
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        if ! python3 -c 'import select, sys; r, _, _ = select.select([0], [], [], 0.05); sys.exit(0 if r else 1)' 2>/dev/null; then
+            AC_CLI_STDIN_TIMED_OUT=1
+            printf -v "$_var" '%s' ""
+            return 1
+        fi
+    fi
+    local _rc=0
+    IFS= read -r -t 1 _val || _rc=$?
+    if [ "$_rc" -ne 0 ] && [ -z "$_val" ]; then
+        AC_CLI_STDIN_TIMED_OUT=1
+        printf -v "$_var" '%s' ""
+        return 1
+    fi
+    printf -v "$_var" '%s' "$_val"
+    return "$_rc"
+}
+
 ac_cli_prompt_agents() {
     AC_SELECTED_AGENTS=""
 
@@ -288,7 +347,7 @@ ac_cli_prompt_agents() {
 
     printf 'Select agents (comma-separated numbers or IDs): '
     local raw_agents="" read_rc=0
-    IFS= read -r raw_agents || read_rc=$?
+    _ac_cli_read_line raw_agents || read_rc=$?
     if [ "$read_rc" -ne 0 ] && [ -z "$raw_agents" ]; then
         printf '\nError: no agent selection provided\n' >&2
         return 2
@@ -414,7 +473,7 @@ ac_cli_prompt_hooks() {
 
     printf 'Enable hooks for supported agents (%s)? [y/N]: ' "$hooks_agents"
     local answer=""
-    IFS= read -r answer || true
+    _ac_cli_read_line answer || true
     answer=$(ac_trim_ws "$answer")
     case "$answer" in
         [Yy]|[Yy][Ee][Ss])
@@ -428,6 +487,465 @@ ac_cli_prompt_hooks() {
             return 2
             ;;
     esac
+    return 0
+}
+
+ac_cli_roles_conf_path() {
+    local home_dir="${1:-}"
+    if [ -n "${WORKFLOW_CONFIG:-}" ]; then
+        ac_strip_trailing_slash "$WORKFLOW_CONFIG"
+        return 0
+    fi
+    local clean_home
+    clean_home=$(ac_strip_trailing_slash "$home_dir")
+    printf '%s/.config/workflow/roles.conf\n' "$clean_home"
+}
+
+ac_cli_roles_conf_get() {
+    local file="${1:-}"
+    local key="${2:-}"
+    if [ -z "$file" ] || [ -z "$key" ] || [ ! -f "$file" ] || [ ! -r "$file" ]; then
+        return 1
+    fi
+
+    local line k v found=0 result="" trimmed
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        trimmed=$(ac_trim_ws "$line")
+        case "$trimmed" in
+            ""|\#*) continue ;;
+        esac
+        case "$line" in
+            *=*)
+                k="${line%%=*}"
+                v="${line#*=}"
+                if [ "$k" = "$key" ]; then
+                    found=1
+                    result="$v"
+                fi
+                ;;
+        esac
+    done < "$file"
+
+    if [ "$found" -eq 1 ] && [ -n "$result" ]; then
+        printf '%s\n' "$result"
+        return 0
+    fi
+    return 1
+}
+
+_ac_cli_is_system_python() {
+    local py_path="${1:-}"
+    [ -n "$py_path" ] || return 1
+    local stripped
+    stripped=$(ac_strip_trailing_slash "$py_path")
+    case "$stripped" in
+        /usr/bin/python|/usr/bin/python[0-9]*|/bin/python|/bin/python[0-9]*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+ac_cli_detect_from_mcp() {
+    local home_dir="${1:-}"
+    [ -n "$home_dir" ] || return 0
+
+    local py_bin
+    py_bin=$(ac_python_bin 2>/dev/null) || return 0
+
+    PYTHONDONTWRITEBYTECODE=1 "$py_bin" -B -I - "$home_dir" <<'PY'
+import json
+import os
+import re
+import sys
+
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+
+home = sys.argv[1].rstrip("/") or "/"
+sys_py_re = re.compile(r"^/(?:usr/)?bin/python[^/]*$", re.ASCII)
+
+candidates = [
+    ("json", os.path.join(home, ".claude.json")),
+    ("toml", os.path.join(home, ".codex", "config.toml")),
+    ("json", os.path.join(home, ".gemini", "antigravity", "mcp_config.json")),
+]
+
+found = {}
+
+def _is_safe(val):
+    if not isinstance(val, str) or not val.strip():
+        return False
+    return not any(ch in val for ch in ("\n", "\r", "\x00"))
+
+def _extract_entry(entry):
+    if not isinstance(entry, dict):
+        return
+    cmd = entry.get("command")
+    if "ac_python" not in found and _is_safe(cmd) and not sys_py_re.fullmatch(cmd.rstrip("/")):
+        found["ac_python"] = cmd
+    args = entry.get("args")
+    if isinstance(args, list):
+        for i, tok in enumerate(args):
+            if tok == "--config-dir" and i + 1 < len(args) and "ac_config_dir" not in found:
+                if _is_safe(args[i + 1]):
+                    found["ac_config_dir"] = args[i + 1]
+            elif tok == "--local-config" and i + 1 < len(args) and "ac_local_config" not in found:
+                if _is_safe(args[i + 1]):
+                    found["ac_local_config"] = args[i + 1]
+    env = entry.get("env")
+    if isinstance(env, dict):
+        pypath = env.get("PYTHONPATH")
+        if "ac_root" not in found and _is_safe(pypath):
+            cleaned = pypath.rstrip("/")
+            if cleaned.endswith("/src"):
+                found["ac_root"] = cleaned[:-4] or "/"
+
+for fmt, path in candidates:
+    if not os.path.isfile(path):
+        continue
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+    except OSError:
+        continue
+    if fmt == "json":
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        servers = data.get("mcpServers") if isinstance(data, dict) else None
+        if isinstance(servers, dict) and "agent-context" in servers:
+            _extract_entry(servers["agent-context"])
+    elif fmt == "toml" and tomllib is not None:
+        try:
+            data = tomllib.loads(raw)
+        except Exception:
+            continue
+        servers = data.get("mcp_servers") if isinstance(data, dict) else None
+        if isinstance(servers, dict) and "agent-context" in servers:
+            _extract_entry(servers["agent-context"])
+
+for key in ("ac_root", "ac_python", "ac_config_dir", "ac_local_config"):
+    if key in found:
+        sys.stdout.write(f"{key}={found[key]}\n")
+PY
+}
+
+ac_cli_resolve_link_defaults() {
+    local repo_root="${1:-}"
+    local home_dir="${2:-}"
+
+    local clean_root clean_home
+    clean_root=$(ac_strip_trailing_slash "$repo_root")
+    clean_home=$(ac_strip_trailing_slash "$home_dir")
+
+    local roles_conf
+    roles_conf=$(ac_cli_roles_conf_path "$clean_home")
+    AC_LINK_ROLES_CONF="$roles_conf"
+
+    local r_root="" r_python="" r_config_dir="" r_local_config=""
+    if [ -f "$roles_conf" ] && [ -r "$roles_conf" ]; then
+        r_root=$(ac_cli_roles_conf_get "$roles_conf" ac_root 2>/dev/null || true)
+        r_python=$(ac_cli_roles_conf_get "$roles_conf" ac_python 2>/dev/null || true)
+        r_config_dir=$(ac_cli_roles_conf_get "$roles_conf" ac_config_dir 2>/dev/null || true)
+        r_local_config=$(ac_cli_roles_conf_get "$roles_conf" ac_local_config 2>/dev/null || true)
+    fi
+    if _ac_cli_is_system_python "$r_python"; then
+        r_python=""
+    fi
+
+    local m_root="" m_python="" m_config_dir="" m_local_config=""
+    local mcp_out line k v nl=$'\n'
+    mcp_out=$(ac_cli_detect_from_mcp "$clean_home" 2>/dev/null || true)
+    local rest="$mcp_out"
+    while [ -n "$rest" ]; do
+        case "$rest" in
+            *"$nl"*)
+                line="${rest%%"$nl"*}"
+                rest="${rest#*"$nl"}"
+                ;;
+            *)
+                line="$rest"
+                rest=""
+                ;;
+        esac
+        case "$line" in
+            *=*)
+                k="${line%%=*}"
+                v="${line#*=}"
+                case "$k" in
+                    ac_root) m_root="$v" ;;
+                    ac_python) m_python="$v" ;;
+                    ac_config_dir) m_config_dir="$v" ;;
+                    ac_local_config) m_local_config="$v" ;;
+                esac
+                ;;
+        esac
+    done
+    if _ac_cli_is_system_python "$m_python"; then
+        m_python=""
+    fi
+
+    # Priority 1 (explicit flags) > 2 (roles.conf) > 3 (existing MCP) > 4 (candidate probe)
+    if [ -n "$r_root" ]; then
+        AC_LINK_ROOT=$(ac_strip_trailing_slash "$r_root")
+    elif [ -n "$m_root" ]; then
+        AC_LINK_ROOT=$(ac_strip_trailing_slash "$m_root")
+    else
+        AC_LINK_ROOT="$clean_root"
+    fi
+
+    local default_venv
+    default_venv=$(ac_strip_trailing_slash "${AC_OPT_VENV:-${AC_LINK_ROOT}/.venv}")
+
+    if [ -n "${AC_OPT_PYTHON:-}" ]; then
+        AC_LINK_PYTHON="$AC_OPT_PYTHON"
+    elif [ -n "${AC_OPT_VENV:-}" ]; then
+        AC_LINK_PYTHON="${default_venv}/bin/python"
+    elif [ -n "$r_python" ]; then
+        AC_LINK_PYTHON="$r_python"
+    elif [ -n "$m_python" ]; then
+        AC_LINK_PYTHON="$m_python"
+    else
+        AC_LINK_PYTHON="${default_venv}/bin/python"
+    fi
+
+    if [ -n "${AC_OPT_CONFIG_DIR:-}" ]; then
+        AC_LINK_CONFIG_DIR=$(ac_strip_trailing_slash "$AC_OPT_CONFIG_DIR")
+    elif [ -n "$r_config_dir" ]; then
+        AC_LINK_CONFIG_DIR=$(ac_strip_trailing_slash "$r_config_dir")
+    elif [ -n "$m_config_dir" ]; then
+        AC_LINK_CONFIG_DIR=$(ac_strip_trailing_slash "$m_config_dir")
+    else
+        AC_LINK_CONFIG_DIR="${AC_LINK_ROOT}/config"
+    fi
+
+    if [ -n "${AC_OPT_LOCAL_CONFIG:-}" ]; then
+        AC_LINK_LOCAL_CONFIG="$AC_OPT_LOCAL_CONFIG"
+    elif [ -n "$r_local_config" ]; then
+        AC_LINK_LOCAL_CONFIG="$r_local_config"
+    elif [ -n "$m_local_config" ]; then
+        AC_LINK_LOCAL_CONFIG="$m_local_config"
+    else
+        AC_LINK_LOCAL_CONFIG="${clean_home}/.config/agent-context/sources.local.yaml"
+    fi
+
+    return 0
+}
+
+ac_cli_prompt_link() {
+    local repo_root="${1:-}"
+    local home_dir="${2:-}"
+
+    AC_SELECTED_LINK="no"
+    AC_LINK_ROLES_CONF=""
+    AC_LINK_ROOT=""
+    AC_LINK_PYTHON=""
+    AC_LINK_CONFIG_DIR=""
+    AC_LINK_LOCAL_CONFIG=""
+
+    if [ "${AC_OPT_LINK:-}" = "no" ]; then
+        AC_SELECTED_LINK="no"
+        return 0
+    fi
+
+    local is_interactive=0
+    if [ "${AC_OPT_NON_INTERACTIVE:-0}" -eq 0 ] && [ -t 0 ]; then
+        is_interactive=1
+    fi
+
+    if [ "${AC_OPT_LINK:-}" = "yes" ]; then
+        AC_SELECTED_LINK="yes"
+    elif [ "$is_interactive" -eq 0 ]; then
+        AC_SELECTED_LINK="no"
+        return 0
+    else
+        printf '是否串接其他工具（是／否） [否]: '
+        local answer=""
+        IFS= read -r answer || answer=""
+        answer=$(ac_trim_ws "$answer")
+        case "$answer" in
+            ""|"否"|[Nn]|[Nn][Oo])
+                AC_SELECTED_LINK="no"
+                return 0
+                ;;
+            "是"|[Yy]|[Yy][Ee][Ss])
+                AC_SELECTED_LINK="yes"
+                ;;
+            *)
+                printf '\nError: invalid link answer: %s (expected 是/否 or y/n)\n' "$answer" >&2
+                return 2
+                ;;
+        esac
+    fi
+
+    ac_cli_resolve_link_defaults "$repo_root" "$home_dir" || return $?
+
+    if [ "$is_interactive" -eq 1 ]; then
+        local input_val=""
+        printf 'workflow roles.conf [%s]: ' "$AC_LINK_ROLES_CONF"
+        IFS= read -r input_val || input_val=""
+        input_val=$(ac_trim_ws "$input_val")
+        if [ -n "$input_val" ]; then
+            AC_LINK_ROLES_CONF=$(ac_strip_trailing_slash "$input_val")
+        fi
+
+        if [ -z "${AC_OPT_PYTHON:-}" ]; then
+            printf 'ac_python [%s]: ' "$AC_LINK_PYTHON"
+            IFS= read -r input_val || input_val=""
+            input_val=$(ac_trim_ws "$input_val")
+            if [ -n "$input_val" ]; then
+                AC_LINK_PYTHON="$input_val"
+            fi
+        fi
+
+        if [ -z "${AC_OPT_CONFIG_DIR:-}" ]; then
+            printf 'ac_config_dir [%s]: ' "$AC_LINK_CONFIG_DIR"
+            IFS= read -r input_val || input_val=""
+            input_val=$(ac_trim_ws "$input_val")
+            if [ -n "$input_val" ]; then
+                AC_LINK_CONFIG_DIR=$(ac_strip_trailing_slash "$input_val")
+            fi
+        fi
+
+        if [ -z "${AC_OPT_LOCAL_CONFIG:-}" ]; then
+            printf 'ac_local_config [%s]: ' "$AC_LINK_LOCAL_CONFIG"
+            IFS= read -r input_val || input_val=""
+            input_val=$(ac_trim_ws "$input_val")
+            if [ -n "$input_val" ]; then
+                AC_LINK_LOCAL_CONFIG="$input_val"
+            fi
+        fi
+    fi
+
+    return 0
+}
+
+ac_cli_sync_roles_conf() {
+    local roles_conf="${1:-}"
+    local ac_root="${2:-}"
+    local ac_python="${3:-}"
+    local ac_config_dir="${4:-}"
+    local ac_local_config="${5:-}"
+    local dry_run="${6:-0}"
+
+    if [ -z "$roles_conf" ] || [ -z "$ac_root" ] || [ -z "$ac_python" ] || [ -z "$ac_config_dir" ] || [ -z "$ac_local_config" ]; then
+        printf 'Error: ac_cli_sync_roles_conf requires non-empty arguments\n' >&2
+        return 2
+    fi
+
+    local py_bin
+    py_bin=$(ac_python_bin) || return $?
+
+    local status
+    status=$(PYTHONDONTWRITEBYTECODE=1 "$py_bin" -B -I - \
+        "$roles_conf" "$ac_root" "$ac_python" "$ac_config_dir" "$ac_local_config" "$dry_run" <<'PY'
+import os
+import stat
+import sys
+import tempfile
+
+roles_conf, ac_root, ac_python, ac_config_dir, ac_local_config, dry_run_s = sys.argv[1:7]
+dry_run = dry_run_s == "1"
+
+updates = [
+    ("ac_root", ac_root),
+    ("ac_python", ac_python),
+    ("ac_config_dir", ac_config_dir),
+    ("ac_local_config", ac_local_config),
+]
+update_map = dict(updates)
+
+for k, v in updates:
+    if any(ch in v for ch in ("\n", "\r", "\x00", "$", chr(96))):
+        sys.stderr.write(f"Error: unsafe character in {k}\n")
+        raise SystemExit(2)
+
+existed = os.path.exists(roles_conf)
+existing_text = ""
+if existed:
+    if os.path.isdir(roles_conf):
+        sys.stderr.write(f"Error: roles.conf path is a directory: {roles_conf}\n")
+        raise SystemExit(3)
+    with open(roles_conf, "r", encoding="utf-8", newline="") as fh:
+        existing_text = fh.read()
+
+    seen = set()
+    new_lines = []
+    for raw_line in existing_text.splitlines(keepends=True):
+        stripped = raw_line.rstrip("\r\n")
+        eol = raw_line[len(stripped):] or "\n"
+        lstripped = stripped.lstrip()
+        if not lstripped or lstripped.startswith("#") or "=" not in stripped:
+            new_lines.append(raw_line)
+            continue
+        k, _v = stripped.split("=", 1)
+        if k in update_map:
+            if k not in seen:
+                new_lines.append(f"{k}={update_map[k]}{eol}")
+                seen.add(k)
+        else:
+            new_lines.append(raw_line)
+
+    if new_lines and not new_lines[-1].endswith(("\n", "\r")):
+        new_lines[-1] = new_lines[-1] + "\n"
+    for k, v in updates:
+        if k not in seen:
+            new_lines.append(f"{k}={v}\n")
+    new_text = "".join(new_lines)
+else:
+    lines = ["# workflow roles configuration\n"]
+    for k, v in updates:
+        lines.append(f"{k}={v}\n")
+    new_text = "".join(lines)
+
+if existed and new_text == existing_text:
+    sys.stdout.write("unchanged\n")
+    raise SystemExit(0)
+
+if dry_run:
+    sys.stdout.write("would-update\n" if existed else "would-create\n")
+    raise SystemExit(0)
+
+parent = os.path.dirname(roles_conf) or "."
+os.makedirs(parent, exist_ok=True)
+existing_mode = None
+if existed:
+    try:
+        existing_mode = stat.S_IMODE(os.stat(roles_conf).st_mode)
+    except OSError:
+        existing_mode = None
+
+fd, tmp_path = tempfile.mkstemp(prefix=".roles.conf.", suffix=".tmp", dir=parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+        fh.write(new_text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp_path, existing_mode if existing_mode is not None else 0o644)
+    os.replace(tmp_path, roles_conf)
+except BaseException:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
+
+sys.stdout.write("updated\n" if existed else "created\n")
+PY
+    ) || return $?
+
+    if [ "$dry_run" = "1" ]; then
+        printf '[DRY-RUN] roles.conf: %s %s\n' "$status" "$roles_conf"
+    else
+        printf '[OK] roles.conf: %s %s\n' "$status" "$roles_conf"
+    fi
     return 0
 }
 

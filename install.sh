@@ -560,6 +560,7 @@ _ac_install_preflight_path_overlaps() {
     local local_config="${4:-}"
     local selected_hooks="${5:-no}"
     local db_path="${6:-}"
+    local roles_conf="${7:-}"
 
     local -a target_pairs=("sources" "$local_config")
     local rest="$agents_csv" agent cfg_path
@@ -584,6 +585,10 @@ _ac_install_preflight_path_overlaps() {
     fi
 
     target_pairs+=("db" "$db_path")
+
+    if [ -n "$roles_conf" ]; then
+        target_pairs+=("roles_conf" "$roles_conf")
+    fi
 
     PYTHONDONTWRITEBYTECODE=1 "$helper_py" -B -I -c '
 import os, sys
@@ -2234,26 +2239,74 @@ main() {
     venv_dir=$(ac_strip_trailing_slash "${AC_OPT_VENV:-${repo_root}/.venv}")
 
     if [ "$AC_OPT_STATUS" -eq 1 ]; then
-        local status_python
+        local status_roles_conf status_roles_root="" status_roles_python="" status_roles_config_dir="" status_roles_local_config=""
+        status_roles_conf=$(ac_cli_roles_conf_path "$effective_home")
+        if [ -f "$status_roles_conf" ] && [ -r "$status_roles_conf" ]; then
+            status_roles_root=$(ac_cli_roles_conf_get "$status_roles_conf" ac_root 2>/dev/null || true)
+            status_roles_python=$(ac_cli_roles_conf_get "$status_roles_conf" ac_python 2>/dev/null || true)
+            status_roles_config_dir=$(ac_cli_roles_conf_get "$status_roles_conf" ac_config_dir 2>/dev/null || true)
+            status_roles_local_config=$(ac_cli_roles_conf_get "$status_roles_conf" ac_local_config 2>/dev/null || true)
+        fi
+        if _ac_cli_is_system_python "$status_roles_python"; then
+            status_roles_python=""
+        fi
+
+        local status_root="$repo_root"
+        if [ -n "$status_roles_root" ]; then
+            status_root=$(ac_strip_trailing_slash "$status_roles_root")
+        fi
+
+        local status_python status_config_dir status_local_config
         if [ -n "$AC_OPT_PYTHON" ]; then
             status_python="$AC_OPT_PYTHON"
         elif [ -n "${AC_INSTALL_PYTHON:-}" ]; then
             status_python="$AC_INSTALL_PYTHON"
+        elif [ -n "$AC_OPT_VENV" ]; then
+            status_python="${venv_dir}/bin/python"
+        elif [ -n "$status_roles_python" ]; then
+            status_python="$status_roles_python"
         else
             status_python="${venv_dir}/bin/python"
         fi
+
+        if [ -n "$AC_OPT_CONFIG_DIR" ]; then
+            status_config_dir="$config_dir"
+        elif [ -n "$status_roles_config_dir" ]; then
+            status_config_dir=$(ac_strip_trailing_slash "$status_roles_config_dir")
+        else
+            status_config_dir="$config_dir"
+        fi
+
+        if [ -n "$AC_OPT_LOCAL_CONFIG" ]; then
+            status_local_config="$local_config"
+        elif [ -n "$status_roles_local_config" ]; then
+            status_local_config="$status_roles_local_config"
+        else
+            status_local_config="$local_config"
+        fi
+
         rc=0
         ac_cli_run_status \
-            "$repo_root" \
+            "$status_root" \
             "$effective_home" \
             "$status_python" \
-            "$config_dir" \
-            "$local_config" \
+            "$status_config_dir" \
+            "$status_local_config" \
             "$AC_OPT_AGENTS" || rc=$?
         exit "$rc"
     fi
 
-    # Interactive or flag-driven agent and hooks selection
+    # Non-TTY open idle pipe guard: avoid blocking on read when stdin is not a TTY
+    # and has no immediately buffered data/EOF (preserves piped-script tests).
+    if [ "${AC_OPT_NON_INTERACTIVE:-0}" -eq 0 ] && [ ! -t 0 ]; then
+        if command -v python3 >/dev/null 2>&1; then
+            if ! python3 -c 'import select, sys; r, _, _ = select.select([0], [], [], 0.05); sys.exit(0 if r else 1)' 2>/dev/null; then
+                AC_OPT_NON_INTERACTIVE=1
+            fi
+        fi
+    fi
+
+    # Interactive or flag-driven agent, hooks, and cross-tool link selection
     rc=0
     ac_cli_prompt_agents || rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -2264,6 +2317,32 @@ main() {
     ac_cli_prompt_hooks "$AC_SELECTED_AGENTS" || rc=$?
     if [ "$rc" -ne 0 ]; then
         exit "$rc"
+    fi
+
+    rc=0
+    ac_cli_prompt_link "$repo_root" "$effective_home" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        exit "$rc"
+    fi
+
+    local ac_root="$repo_root"
+    if [ "$AC_SELECTED_LINK" = "yes" ]; then
+        if [ -n "$AC_LINK_ROOT" ]; then
+            ac_root=$(ac_strip_trailing_slash "$AC_LINK_ROOT")
+        fi
+        if [ -n "$AC_LINK_CONFIG_DIR" ]; then
+            config_dir=$(ac_strip_trailing_slash "$AC_LINK_CONFIG_DIR")
+        fi
+        if [ -n "$AC_LINK_LOCAL_CONFIG" ]; then
+            local_config="$AC_LINK_LOCAL_CONFIG"
+        fi
+        if [ -z "$AC_OPT_VENV" ] && [ -n "$AC_LINK_PYTHON" ]; then
+            case "$AC_LINK_PYTHON" in
+                */bin/python)
+                    venv_dir=$(ac_strip_trailing_slash "${AC_LINK_PYTHON%/bin/python}")
+                    ;;
+            esac
+        fi
     fi
 
     local source_kinds_csv
@@ -2287,9 +2366,12 @@ main() {
     fi
 
     # Preflight 1: Python 3.13+ and target venv/interpreter
-    local base_python ac_python
+    local base_python ac_python requested_python="$AC_OPT_PYTHON"
+    if [ -z "$requested_python" ] && [ "$AC_SELECTED_LINK" = "yes" ] && [ -n "$AC_LINK_PYTHON" ] && [ -e "$AC_LINK_PYTHON" ]; then
+        requested_python="$AC_LINK_PYTHON"
+    fi
     rc=0
-    base_python=$(ac_step_check_python "$AC_OPT_PYTHON") || rc=$?
+    base_python=$(ac_step_check_python "$requested_python") || rc=$?
     if [ "$rc" -ne 0 ]; then
         exit "$rc"
     fi
@@ -2297,6 +2379,8 @@ main() {
     if [ "${AC_INSTALL_SKIP_VENV:-0}" = "1" ]; then
         if [ -n "$AC_OPT_PYTHON" ]; then
             ac_python="$base_python"
+        elif [ "$AC_SELECTED_LINK" = "yes" ] && [ -n "$AC_LINK_PYTHON" ]; then
+            ac_python="$AC_LINK_PYTHON"
         elif [ -e "${venv_dir}/bin/python" ]; then
             rc=0
             ac_step_check_python "${venv_dir}/bin/python" >/dev/null || rc=$?
@@ -2338,6 +2422,11 @@ main() {
         db_path="${state_dir}/index.db"
     fi
 
+    local link_roles_conf=""
+    if [ "$AC_SELECTED_LINK" = "yes" ] && [ -n "$AC_LINK_ROLES_CONF" ]; then
+        link_roles_conf="$AC_LINK_ROLES_CONF"
+    fi
+
     # Preflight 1b: reject overlapping output target paths (both dry-run and real run)
     rc=0
     _ac_install_preflight_path_overlaps \
@@ -2346,7 +2435,8 @@ main() {
         "$effective_home" \
         "$local_config" \
         "$AC_SELECTED_HOOKS" \
-        "$db_path" || rc=$?
+        "$db_path" \
+        "$link_roles_conf" || rc=$?
     if [ "$rc" -ne 0 ]; then
         exit "$rc"
     fi
@@ -2467,7 +2557,7 @@ main() {
     ac_mcp_preflight_agents \
         "$AC_SELECTED_AGENTS" \
         "$effective_home" \
-        "$repo_root" \
+        "$ac_root" \
         "$ac_python" \
         "$config_dir" \
         "$local_config" \
@@ -2484,12 +2574,21 @@ main() {
             "$AC_SELECTED_AGENTS" \
             "$effective_home" \
             "$ac_python" \
-            "$repo_root" \
+            "$ac_root" \
             "$config_dir" \
             "$local_config" \
             "$AC_OPT_BACKUP" \
             "$check_writable" \
             "$helper_py" || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+        fi
+    fi
+
+    # Preflight 5: workflow roles.conf target path (only when cross-tool linking is enabled)
+    if [ "$AC_SELECTED_LINK" = "yes" ] && [ -n "$AC_LINK_ROLES_CONF" ]; then
+        rc=0
+        _ac_install_preflight_file_path "$AC_LINK_ROLES_CONF" "$check_writable" "$helper_py" || rc=$?
         if [ "$rc" -ne 0 ]; then
             exit "$rc"
         fi
@@ -2556,7 +2655,7 @@ main() {
 
     # Write Step 2: venv and package installation
     rc=0
-    ac_step_setup_venv "$repo_root" "$venv_dir" "$base_python" "$AC_OPT_DRY_RUN" || rc=$?
+    ac_step_setup_venv "$ac_root" "$venv_dir" "$base_python" "$AC_OPT_DRY_RUN" || rc=$?
     if [ "$rc" -ne 0 ]; then
         _ac_install_rollback_all "$_AC_RB_DIR" "$_AC_RB_COUNT" "$helper_py" "$rc" "venv" || true
         exit "$rc"
@@ -2567,7 +2666,7 @@ main() {
     ac_mcp_apply_agents \
         "$AC_SELECTED_AGENTS" \
         "$effective_home" \
-        "$repo_root" \
+        "$ac_root" \
         "$ac_python" \
         "$config_dir" \
         "$local_config" \
@@ -2588,7 +2687,7 @@ main() {
         "$AC_SELECTED_AGENTS" \
         "$effective_home" \
         "$ac_python" \
-        "$repo_root" \
+        "$ac_root" \
         "$config_dir" \
         "$local_config" \
         "$hooks_enabled_flag" \
@@ -2604,7 +2703,7 @@ main() {
         rc=0
         ac_step_rebuild_index \
             "$ac_python" \
-            "$repo_root" \
+            "$ac_root" \
             "$config_dir" \
             "$local_config" \
             "$AC_OPT_DRY_RUN" || rc=$?
@@ -2621,7 +2720,7 @@ main() {
             "$db_path" \
             "$local_config" \
             "$ac_python" \
-            "$repo_root" \
+            "$ac_root" \
             "$config_dir" || step5_rc=$?
         if [ "$step5_rc" -eq 91 ]; then
             _AC_RB_PRESERVE=1
@@ -2630,6 +2729,21 @@ main() {
         if [ "$step5_rc" -ne 0 ]; then
             _ac_install_rollback_all "$_AC_RB_DIR" "$_AC_RB_COUNT" "$helper_py" "$step5_rc" "rebuild" || true
             exit "$step5_rc"
+        fi
+    fi
+
+    # Write Step 6: Sync cross-tool link fields to workflow roles.conf (only when linking is enabled)
+    if [ "$AC_SELECTED_LINK" = "yes" ] && [ -n "$AC_LINK_ROLES_CONF" ]; then
+        rc=0
+        ac_cli_sync_roles_conf \
+            "$AC_LINK_ROLES_CONF" \
+            "$ac_root" \
+            "$ac_python" \
+            "$config_dir" \
+            "$local_config" \
+            "$AC_OPT_DRY_RUN" || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            exit "$rc"
         fi
     fi
 
