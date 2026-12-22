@@ -155,6 +155,86 @@ def _strip_trailing_slash(val: str) -> str:
     return val
 
 
+def _norm_lexical_path(val: str) -> str:
+    """Normalize a path lexically (normpath + strip trailing slash) without resolving symlinks."""
+    stripped = _strip_trailing_slash(val)
+    if stripped.startswith("/"):
+        norm = os.path.normpath(stripped)
+        if norm.startswith("//") and not norm.startswith("///"):
+            norm = "/" + norm.lstrip("/")
+        return _strip_trailing_slash(norm)
+    return stripped
+
+
+def _norm_general_path(val: str) -> str:
+    """Normalize a non-interpreter path using realpath + trailing slash removal."""
+    lexical = _norm_lexical_path(val)
+    if lexical.startswith("/"):
+        try:
+            return _strip_trailing_slash(os.path.realpath(lexical))
+        except OSError:
+            return lexical
+    return lexical
+
+
+def _entries_equivalent(existing, expected: dict) -> bool:
+    """Compare MCP server entries per docs/link-contract.md Section 6.1.
+
+    - command (ac_python): lexical normpath ONLY (never realpath, to preserve venv identity).
+    - --config-dir, --local-config, env.PYTHONPATH: realpath + trailing slash normalization.
+    - All other fields, keys, and arg positions: exact equality.
+    """
+    if not isinstance(existing, dict) or not isinstance(expected, dict):
+        return False
+    if set(existing.keys()) != set(expected.keys()):
+        return False
+
+    ex_cmd = existing.get("command")
+    exp_cmd = expected.get("command")
+    if not isinstance(ex_cmd, str) or not isinstance(exp_cmd, str):
+        return False
+    if _norm_lexical_path(ex_cmd) != _norm_lexical_path(exp_cmd):
+        return False
+
+    ex_args = existing.get("args")
+    exp_args = expected.get("args")
+    if not isinstance(ex_args, list) or not isinstance(exp_args, list):
+        return False
+    if len(ex_args) != len(exp_args):
+        return False
+    for idx, (ex_tok, exp_tok) in enumerate(zip(ex_args, exp_args)):
+        if not isinstance(ex_tok, str) or not isinstance(exp_tok, str):
+            return False
+        if idx > 0 and exp_args[idx - 1] in ("--config-dir", "--local-config"):
+            if _norm_general_path(ex_tok) != _norm_general_path(exp_tok):
+                return False
+        elif ex_tok != exp_tok:
+            return False
+
+    ex_env = existing.get("env")
+    exp_env = expected.get("env")
+    if not isinstance(ex_env, dict) or not isinstance(exp_env, dict):
+        return False
+    if set(ex_env.keys()) != set(exp_env.keys()):
+        return False
+    for key, exp_val in exp_env.items():
+        ex_val = ex_env[key]
+        if not isinstance(ex_val, str) or not isinstance(exp_val, str):
+            return False
+        if key == "PYTHONPATH":
+            if _norm_general_path(ex_val) != _norm_general_path(exp_val):
+                return False
+        elif ex_val != exp_val:
+            return False
+
+    for key in expected:
+        if key not in ("command", "args", "env"):
+            if existing[key] != expected[key]:
+                return False
+
+    return True
+
+
 def _is_disallowed_system_python(val: str) -> bool:
     stripped = _strip_trailing_slash(val)
     normalized = posixpath.normpath(stripped)
@@ -248,11 +328,14 @@ def build_expected_entry(
     if not _is_abs_path(ac_local_config):
         raise ValueError("ac_local_config must be a non-empty absolute path")
 
-    root_norm = _strip_trailing_slash(ac_root)
+    # Lexical normpath only for ac_python (never realpath, to keep venv symlinks distinct).
+    python_norm = _norm_lexical_path(ac_python)
+    root_norm = _norm_lexical_path(ac_root)
     if ac_config_dir is not None:
-        config_dir = _strip_trailing_slash(ac_config_dir)
+        config_dir = _norm_lexical_path(ac_config_dir)
     else:
         config_dir = "/config" if root_norm == "/" else f"{root_norm}/config"
+    local_config_norm = _norm_lexical_path(ac_local_config)
     pythonpath = "/src" if root_norm == "/" else f"{root_norm}/src"
 
     args = [
@@ -263,16 +346,16 @@ def build_expected_entry(
         "--config-dir",
         config_dir,
         "--local-config",
-        _strip_trailing_slash(ac_local_config),
+        local_config_norm,
     ]
 
-    for token in [ac_python, *args, pythonpath]:
+    for token in [python_norm, *args, pythonpath]:
         for kw in FORBIDDEN_KEYWORDS:
             if kw in str(token):
                 raise ValueError(f"forbidden keyword '{kw}' is not allowed in MCP entry")
 
     return {
-        "command": ac_python,
+        "command": python_norm,
         "args": args,
         "env": {"PYTHONPATH": pythonpath},
     }
@@ -623,7 +706,7 @@ def handle_json(
 
     mcp_servers = data.get("mcpServers")
     has_conflict = isinstance(mcp_servers, dict) and server_name in mcp_servers
-    if has_conflict and mcp_servers[server_name] == expected_entry:
+    if has_conflict and _entries_equivalent(mcp_servers[server_name], expected_entry):
         return "unchanged"
 
     updated_data = dict(data)
@@ -1637,7 +1720,7 @@ def handle_toml(
     )
     has_target_section = any(sec.path[:2] == target_path for sec in parser.sections)
 
-    if has_entry and current_val == expected_entry and not unexpected_subtables:
+    if has_entry and _entries_equivalent(current_val, expected_entry) and not unexpected_subtables:
         return "unchanged"
 
     has_conflict = has_entry or has_target_section or unexpected_subtables
