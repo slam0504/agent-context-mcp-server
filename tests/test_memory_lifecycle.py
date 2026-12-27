@@ -194,6 +194,205 @@ def test_rag_conflict_detection_positive_and_negative() -> None:
     assert "m-aligned" not in by_id
 
 
+def test_unapproved_supersedes_ignored_and_approved_triggers_demote(tmp_path: Path) -> None:
+    eligible_entry = MemoryEntry(
+        entry_id="mem-old-rule",
+        title="Existing rule note",
+        body="Follow old-rule deterministic validation.",
+        subject="rule-subject",
+        doc_id="old-rule",
+        status="active",
+        verified_on="2026-12-20",
+        verification_count=3,
+        verified_passed=True,
+    )
+    old_ruling = RagRuling(
+        project="ai-agent-loop",
+        doc_id="old-rule",
+        title="Old rule",
+        document_type="ruling",
+        status="approved",
+        subject="rule-subject",
+    )
+
+    # 1. Direct supersedes path in domain: draft / rejected must NOT conflict or drop draft candidate
+    for unapproved_status, proposal_subject in (
+        ("draft", "rule-subject"),
+        ("DRAFT", "rule-subject"),
+        ("rejected", "rejected-proposal-subject"),
+    ):
+        unapproved_new = RagRuling(
+            project="ai-agent-loop",
+            doc_id="new-rule",
+            title="New proposal",
+            document_type="ruling",
+            status=unapproved_status,
+            subject=proposal_subject,
+            supersedes=("old-rule",),
+        )
+        old_with_unapproved_rev = RagRuling(
+            project="ai-agent-loop",
+            doc_id="old-rule",
+            title="Old rule",
+            document_type="ruling",
+            status="approved",
+            subject="rule-subject",
+            superseded_by=("new-rule",),
+        )
+        analysis = analyze_memory_lifecycle(
+            (eligible_entry,),
+            (old_with_unapproved_rev, unapproved_new),
+            as_of="2026-12-27",
+            rag_available=True,
+        )
+        assert analysis.conflicts == (), f"unexpected conflict for status={unapproved_status}"
+        assert analysis.stale_candidates == ()
+        assert [d.source_entry_ids[0] for d in analysis.draft_candidates] == ["mem-old-rule"]
+        assert analysis.draft_candidates[0].passed_w001_w008 is True
+
+    # Same input changed to status="approved" (case-insensitive) triggers demote and suppresses draft
+    for approved_status in ("approved", "Approved"):
+        approved_new = RagRuling(
+            project="ai-agent-loop",
+            doc_id="new-rule",
+            title="New approved rule",
+            document_type="ruling",
+            status=approved_status,
+            subject="rule-subject",
+            supersedes=("old-rule",),
+        )
+        analysis_approved = analyze_memory_lifecycle(
+            (eligible_entry,),
+            (old_ruling, approved_new),
+            as_of="2026-12-27",
+            rag_available=True,
+        )
+        assert len(analysis_approved.conflicts) == 1
+        assert analysis_approved.conflicts[0].conflict_type == "superseded_by_ruling"
+        assert analysis_approved.conflicts[0].recommended_action == "demote"
+        assert analysis_approved.draft_candidates == ()
+
+    # 2. SQLite adapter path: both doc_edges (supersedes / superseded_by) and docs.supersedes_json
+    def _build_sqlite_fixture(db_path: Path, new_status: str, *, include_edge: bool, edge_type: str = "supersedes") -> None:
+        if db_path.exists():
+            db_path.unlink()
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE docs (
+                    project TEXT NOT NULL,
+                    doc_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    document_type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    supersedes_json TEXT NOT NULL,
+                    fm_json TEXT NOT NULL
+                );
+                CREATE TABLE doc_edges (
+                    project_id TEXT NOT NULL,
+                    source_doc_id TEXT NOT NULL,
+                    target_doc_id TEXT NOT NULL,
+                    relation_type TEXT NOT NULL,
+                    source_line INTEGER
+                );
+                """
+            )
+            conn.execute(
+                "INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "ai-agent-loop",
+                    "old-rule",
+                    "Old rule",
+                    "ruling",
+                    "approved",
+                    "[]",
+                    json.dumps({"subject": "rule-subject"}),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "ai-agent-loop",
+                    "new-rule",
+                    "New rule",
+                    "ruling",
+                    new_status,
+                    json.dumps(["old-rule"]),
+                    json.dumps({"subject": "rule-subject"}),
+                ),
+            )
+            if include_edge:
+                if edge_type == "supersedes":
+                    conn.execute(
+                        "INSERT INTO doc_edges VALUES (?, ?, ?, ?, ?)",
+                        ("ai-agent-loop", "new-rule", "old-rule", "supersedes", 5),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO doc_edges VALUES (?, ?, ?, ?, ?)",
+                        ("ai-agent-loop", "old-rule", "new-rule", "superseded_by", 5),
+                    )
+            conn.commit()
+        finally:
+            conn.close()
+
+    mem_json = tmp_path / "entries.json"
+    mem_json.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "entry_id": "mem-old-rule",
+                        "title": "Existing rule note",
+                        "body": "Follow old-rule deterministic validation.",
+                        "subject": "rule-subject",
+                        "doc_id": "old-rule",
+                        "status": "active",
+                        "verified_on": "2026-12-20",
+                        "verification_count": 3,
+                        "verified_passed": True,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    mem_src = JsonMemorySource(mem_json)
+
+    for case_idx, (include_edge, edge_type) in enumerate(
+        ((True, "supersedes"), (True, "superseded_by"), (False, "supersedes"))
+    ):
+        db_draft = tmp_path / f"rag_draft_{case_idx}.sqlite"
+        _build_sqlite_fixture(db_draft, "draft", include_edge=include_edge, edge_type=edge_type)
+        rag_draft = SqliteRagRulingSource(db_draft)
+        ok_draft, rulings_draft = rag_draft.load_rulings()
+        assert ok_draft is True
+        by_doc_draft = {r.doc_id: r for r in rulings_draft}
+        assert by_doc_draft["old-rule"].superseded_by == ()
+        assert by_doc_draft["new-rule"].supersedes == ()
+
+        check_draft = run_lifecycle_check(mem_src, rag_draft, as_of="2026-12-27")
+        assert check_draft.conflicts == ()
+        assert [d.source_entry_ids[0] for d in check_draft.draft_candidates] == ["mem-old-rule"]
+        assert check_draft.draft_candidates[0].passed_w001_w008 is True
+
+        db_approved = tmp_path / f"rag_approved_{case_idx}.sqlite"
+        _build_sqlite_fixture(db_approved, "Approved", include_edge=include_edge, edge_type=edge_type)
+        rag_approved = SqliteRagRulingSource(db_approved)
+        ok_app, rulings_app = rag_approved.load_rulings()
+        assert ok_app is True
+        by_doc_app = {r.doc_id: r for r in rulings_app}
+        assert by_doc_app["old-rule"].superseded_by == ("new-rule",)
+        assert by_doc_app["new-rule"].supersedes == ("old-rule",)
+
+        check_approved = run_lifecycle_check(mem_src, rag_approved, as_of="2026-12-27")
+        assert len(check_approved.conflicts) >= 1
+        assert all(c.conflict_type == "superseded_by_ruling" for c in check_approved.conflicts)
+        assert all(c.recommended_action == "demote" for c in check_approved.conflicts)
+        assert check_approved.draft_candidates == ()
+
+
 def test_w001_w008_draft_validation_and_extraction() -> None:
     valid_md = "---\ndoc_id: draft-001\nstatus: draft\ntitle: Clean rule\n---\n\nBody text.\n"
     assert validate_draft_markdown(valid_md) == ()

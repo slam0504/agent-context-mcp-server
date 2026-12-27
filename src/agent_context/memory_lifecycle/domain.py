@@ -441,6 +441,12 @@ def detect_rag_conflicts(
     if not rulings:
         return ()
 
+    ruling_statuses: dict[tuple[str, str], str] = {
+        (ruling.project, ruling.doc_id): ruling.status.strip().lower()
+        for ruling in rulings
+        if ruling.doc_id
+    }
+
     conflicts: list[ConflictCandidate] = []
     for entry in entries:
         if _is_sensitive_entry(entry):
@@ -451,9 +457,9 @@ def detect_rag_conflicts(
         for ruling in rulings:
             ruling_status = ruling.status.strip().lower()
 
-            # 1. Explicit supersession: a ruling supersedes this entry's doc_id/entry_id,
-            #    or the entry's linked ruling was superseded by newer rulings.
-            if entry_refs & set(ruling.supersedes):
+            # 1. Explicit supersession: only approved rulings establish effective supersedes edges,
+            #    and reverse superseded_by entries must not originate from unapproved rulings.
+            if ruling_status == "approved" and (entry_refs & set(ruling.supersedes)):
                 conflicts.append(
                     ConflictCandidate(
                         entry_id=entry.entry_id,
@@ -467,7 +473,15 @@ def detect_rag_conflicts(
                 )
                 continue
 
-            if entry.doc_id and entry.doc_id == ruling.doc_id and ruling.superseded_by:
+            effective_superseded_by = tuple(
+                sb_id
+                for sb_id in ruling.superseded_by
+                if (
+                    ruling_statuses.get((ruling.project, sb_id)) is None
+                    or ruling_statuses.get((ruling.project, sb_id)) == "approved"
+                )
+            )
+            if entry.doc_id and entry.doc_id == ruling.doc_id and effective_superseded_by:
                 conflicts.append(
                     ConflictCandidate(
                         entry_id=entry.entry_id,
@@ -477,7 +491,7 @@ def detect_rag_conflicts(
                         recommended_action="demote",
                         reason=(
                             f"linked ruling '{ruling.doc_id}' superseded by "
-                            f"{', '.join(ruling.superseded_by)}"
+                            f"{', '.join(effective_superseded_by)}"
                         ),
                         confidence=0.98,
                     )

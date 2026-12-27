@@ -343,15 +343,37 @@ class SqliteRagRulingSource:
             if "docs" not in tables:
                 raise ParseInputError("rag.sqlite missing required 'docs' table")
 
+            rows = conn.execute(
+                "SELECT project, doc_id, title, document_type, status, supersedes_json, fm_json FROM docs"
+            ).fetchall()
+            doc_statuses: dict[tuple[str, str], str] = {
+                (str(project), str(doc_id)): str(status).strip().lower()
+                for project, doc_id, _title, _doc_type, status, _supersedes_json, _fm_json in rows
+            }
+
+            # Only approved documents establish effective supersedes / reverse superseded_by edges.
             superseded_by_map: dict[tuple[str, str], list[str]] = {}
+            for project, doc_id, _title, _doc_type, status, supersedes_json, _fm_json in rows:
+                proj_str = str(project)
+                doc_str = str(doc_id)
+                if str(status).strip().lower() != "approved":
+                    continue
+                for target_id in _parse_json_list(supersedes_json):
+                    superseded_by_map.setdefault((proj_str, target_id), []).append(doc_str)
+
             if "doc_edges" in tables:
                 for project_id, src_id, tgt_id, rel_type in conn.execute(
                     "SELECT project_id, source_doc_id, target_doc_id, relation_type FROM doc_edges"
                 ).fetchall():
+                    proj_str = str(project_id)
+                    src_str = str(src_id)
+                    tgt_str = str(tgt_id)
                     if rel_type == "supersedes":
-                        superseded_by_map.setdefault((project_id, tgt_id), []).append(src_id)
+                        if doc_statuses.get((proj_str, src_str)) == "approved":
+                            superseded_by_map.setdefault((proj_str, tgt_str), []).append(src_str)
                     elif rel_type == "superseded_by":
-                        superseded_by_map.setdefault((project_id, src_id), []).append(tgt_id)
+                        if doc_statuses.get((proj_str, tgt_str)) == "approved":
+                            superseded_by_map.setdefault((proj_str, src_str), []).append(tgt_str)
 
             chunk_summaries: dict[tuple[str, str], str] = {}
             if "chunk_meta" in tables:
@@ -363,22 +385,28 @@ class SqliteRagRulingSource:
                         chunk_summaries[key] = str(text)
 
             rulings: list[RagRuling] = []
-            rows = conn.execute(
-                "SELECT project, doc_id, title, document_type, status, supersedes_json, fm_json FROM docs"
-            ).fetchall()
             for project, doc_id, title, doc_type, status, supersedes_json, fm_json in rows:
-                supersedes_list = _parse_json_list(supersedes_json)
+                proj_str = str(project)
+                doc_str = str(doc_id)
+                norm_status = str(status).strip().lower()
+                supersedes_list = (
+                    _parse_json_list(supersedes_json) if norm_status == "approved" else []
+                )
                 fm_dict = _parse_json_dict(fm_json)
                 subject = str(fm_dict.get("subject") or "")
                 stance = str(fm_dict.get("stance") or "")
                 summary = str(fm_dict.get("summary") or chunk_summaries.get((project, doc_id), ""))
-                sup_by_fm = _to_str_tuple(fm_dict.get("superseded_by"))
-                sup_by_edges = tuple(superseded_by_map.get((project, doc_id), ()))
+                sup_by_fm = tuple(
+                    sb_id
+                    for sb_id in _to_str_tuple(fm_dict.get("superseded_by"))
+                    if doc_statuses.get((proj_str, sb_id)) == "approved"
+                )
+                sup_by_edges = tuple(superseded_by_map.get((proj_str, doc_str), ()))
                 sup_by = tuple(dict.fromkeys((*sup_by_fm, *sup_by_edges)))
                 rulings.append(
                     RagRuling(
-                        project=str(project),
-                        doc_id=str(doc_id),
+                        project=proj_str,
+                        doc_id=doc_str,
                         title=str(title),
                         document_type=str(doc_type),
                         status=str(status),
