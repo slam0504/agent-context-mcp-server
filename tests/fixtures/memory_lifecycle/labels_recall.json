@@ -1,0 +1,21 @@
+{
+  "metric": "stale_conflict_detection_recall",
+  "samples": [
+    {"memory_id": "mem-stale-verified-01", "expected_stale_or_conflict": true},
+    {"memory_id": "mem-stale-updated-fallback-02", "expected_stale_or_conflict": true},
+    {"memory_id": "mem-boundary-expired-91d-03", "expected_stale_or_conflict": true},
+    {"memory_id": "mem-boundary-fresh-90d-04", "expected_stale_or_conflict": false},
+    {"memory_id": "mem-explicit-stale-05", "expected_stale_or_conflict": true},
+    {"memory_id": "mem-missing-date-06", "expected_stale_or_conflict": true},
+    {"memory_id": "mem-conflict-superseded-07", "expected_stale_or_conflict": true},
+    {"memory_id": "mem-conflict-status-08", "expected_stale_or_conflict": true},
+    {"memory_id": "mem-conflict-stance-09", "expected_stale_or_conflict": true},
+    {"memory_id": "mem-conflict-polarity-10", "expected_stale_or_conflict": true},
+    {"memory_id": "mem-conflict-edge-superseded-11", "expected_stale_or_conflict": true},
+    {"memory_id": "mem-fresh-aligned-12", "expected_stale_or_conflict": false},
+    {"memory_id": "mem-fresh-aligned-13", "expected_stale_or_conflict": false},
+    {"memory_id": "mem-fresh-lowfreq-14", "expected_stale_or_conflict": false},
+    {"memory_id": "mem-fresh-unverified-15", "expected_stale_or_conflict": false},
+    {"memory_id": "mem-fresh-draft-candidate-16", "expected_stale_or_conflict": false}
+  ]
+}

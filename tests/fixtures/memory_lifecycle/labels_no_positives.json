@@ -1,0 +1,7 @@
+{
+  "metric": "stale_conflict_detection_recall",
+  "samples": [
+    {"memory_id": "mem-fresh-aligned-12", "expected_stale_or_conflict": false},
+    {"memory_id": "mem-fresh-aligned-13", "expected_stale_or_conflict": false}
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "metric": "draft_candidate_valid_rate",
+  "samples": [
+    {
+      "candidate_id": "cand-01",
+      "expected_valid": true,
+      "markdown": "---\ndoc_id: draft-cand-01\ntitle: \"Read-only SQLite URI\"\nstatus: draft\nsubject: \"sqlite-readonly-uri\"\n---\n\nAlways use mode=ro and query_only=ON.\n"
+    },
+    {
+      "candidate_id": "cand-02",
+      "expected_valid": true,
+      "markdown": "---\ndoc_id: draft-cand-02\ntitle: \"Empty sample fail-closed\"\nstatus: draft\nsubject: \"empty-sample-fail-closed\"\n---\n\nExit 1 when denominator is zero.\n"
+    },
+    {
+      "candidate_id": "cand-03",
+      "expected_valid": true,
+      "markdown": "---\ndoc_id: draft-cand-03\ntitle: \"Domain AST purity\"\nstatus: draft\nsubject: \"domain-ast-purity\"\n---\n\nKeep domain.py pure.\n"
+    },
+    {
+      "candidate_id": "cand-04",
+      "expected_valid": true,
+      "markdown": "---\ndoc_id: draft-cand-04\ntitle: \"Auto hint default off\"\nstatus: draft\nsubject: \"auto-hint-default-mode\"\n---\n\nKeep auto_hint mode off.\n"
+    },
+    {
+      "candidate_id": "cand-05",
+      "expected_valid": true,
+      "markdown": "---\ndoc_id: draft-cand-05\ntitle: \"L0 non-delegation\"\nstatus: draft\nsubject: \"l0-gate-delegation\"\n---\n\nNever delegate L0 deterministic gates.\n"
+    },
+    {
+      "candidate_id": "cand-06",
+      "expected_valid": true,
+      "markdown": "---\ndoc_id: draft-cand-06\ntitle: \"Circuit breaker trace\"\nstatus: draft\nsubject: \"circuit-breaker-trace\"\n---\n\nWrite trace to scratch only.\n"
+    },
+    {
+      "candidate_id": "cand-07",
+      "expected_valid": true,
+      "markdown": "---\ndoc_id: draft-cand-07\ntitle: \"Approval queue visibility\"\nstatus: draft\nsubject: \"approval-queue\"\n---\n\nSurface pending drafts deterministically.\n"
+    },
+    {
+      "candidate_id": "cand-08",
+      "expected_valid": true,
+      "markdown": "---\ndoc_id: draft-cand-08\ntitle: \"Multi-corpus manifest\"\nstatus: draft\nsubject: \"corpus-manifest\"\n---\n\nFail closed when manifest is missing.\n"
+    },
+    {
+      "candidate_id": "cand-09",
+      "expected_valid": true,
+      "markdown": "---\ndoc_id: draft-cand-09\ntitle: \"Shadow observation private dir\"\nstatus: draft\nsubject: \"shadow-private-dir\"\n---\n\nRequire strict private dir before writing.\n"
+    },
+    {
+      "candidate_id": "cand-10-bad-w003",
+      "expected_valid": false,
+      "markdown": "---\ndoc_id: draft-cand-10\ntitle: \"Unauthorized approval key\"\nstatus: draft\napproved_by: auto-bot\n---\n\nMust fail W003.\n"
+    }
+  ]
+}
