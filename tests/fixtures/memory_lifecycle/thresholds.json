@@ -1,0 +1,4 @@
+{
+  "stale_conflict_detection_recall": 0.90,
+  "draft_candidate_valid_rate": 0.90
+}

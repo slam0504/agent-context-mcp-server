@@ -25,17 +25,31 @@ from agent_context.memory_lifecycle.domain import (
     InvalidInputError,
     LifecycleAnalysis,
     LifecycleMetrics,
+    LifecycleThresholds,
     MemoryEntry,
     RagRuling,
     analyze_memory_lifecycle,
     compute_draft_candidate_valid_rate,
     compute_stale_conflict_detection_recall,
+    has_private_path_segment,
     validate_draft_markdown,
 )
 
 _HTTP_URL_RE = re.compile(r"https?://[^\s'\"()\[\]{}<>`]+")
 _FAIL_CLOSED_PATH_RE = re.compile(r"(?:file:/+|(?:^|(?<=[\s'\"`:=;,]))/+).*$")
+_FAIL_CLOSED_LINE_TOKEN_RE = re.compile(
+    r"(?:file:/+[^\s'\"`<>]+|(?:^|(?<=[\s'\"`:=;,]))/+[^\s'\"`<>]+)"
+)
 _RELATIVE_KEYS: frozenset[str] = frozenset({"entry_id", "doc_id", "rag_doc_id", "candidate_id"})
+_PRIVATE_CHECK_KEYS: tuple[str, ...] = (
+    "entry_id",
+    "memory_id",
+    "doc_id",
+    "path",
+    "source_path",
+    "file_path",
+    "rel_path",
+)
 
 
 class ResourceUnavailableError(Exception):
@@ -60,11 +74,13 @@ class RagRulingSource(Protocol):
         ...
 
 
-def mask_paths(text: str, *, known_paths: Sequence[str | Path] = ()) -> str:
-    """Fail-closed masking of absolute host paths and file: URIs in text."""
-    if not text:
-        return text
-    cleaned = " ".join(text.splitlines()).strip()
+def _mask_single_line(
+    text: str,
+    *,
+    known_paths: Sequence[str | Path] = (),
+    preserve_structure: bool = False,
+) -> str:
+    cleaned = text
     for kp in sorted({str(p) for p in known_paths if str(p)}, key=len, reverse=True):
         if kp in cleaned:
             cleaned = cleaned.replace(kp, "<path>")
@@ -77,10 +93,30 @@ def mask_paths(text: str, *, known_paths: Sequence[str | Path] = ()) -> str:
         return f"__AC_ML_URL_{idx}__"
 
     cleaned = _HTTP_URL_RE.sub(_stash_url, cleaned)
-    cleaned = _FAIL_CLOSED_PATH_RE.sub("<path>", cleaned)
+    path_rx = _FAIL_CLOSED_LINE_TOKEN_RE if preserve_structure else _FAIL_CLOSED_PATH_RE
+    cleaned = path_rx.sub("<path>", cleaned)
     for idx, url in enumerate(urls):
         cleaned = cleaned.replace(f"__AC_ML_URL_{idx}__", url)
     return cleaned
+
+
+def mask_paths(
+    text: str,
+    *,
+    known_paths: Sequence[str | Path] = (),
+    preserve_newlines: bool = False,
+) -> str:
+    """Fail-closed masking of absolute host paths and file: URIs in text."""
+    if not text:
+        return text
+    if preserve_newlines:
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        return "\n".join(
+            _mask_single_line(line, known_paths=known_paths, preserve_structure=True)
+            for line in normalized.split("\n")
+        )
+    cleaned = " ".join(text.splitlines()).strip()
+    return _mask_single_line(cleaned, known_paths=known_paths, preserve_structure=False)
 
 
 def sanitize_payload(value: Any, *, key: str | None = None, known_paths: Sequence[str | Path] = ()) -> Any:
@@ -88,7 +124,11 @@ def sanitize_payload(value: Any, *, key: str | None = None, known_paths: Sequenc
     if isinstance(value, str):
         if key in _RELATIVE_KEYS and not value.startswith(("/", "file:/")):
             return value
-        return mask_paths(value, known_paths=known_paths)
+        return mask_paths(
+            value,
+            known_paths=known_paths,
+            preserve_newlines=(key == "markdown"),
+        )
     if isinstance(value, Mapping):
         return {
             str(k): sanitize_payload(v, key=str(k), known_paths=known_paths)
@@ -150,6 +190,14 @@ def _entry_from_mapping(item: Mapping[str, Any], idx: int) -> MemoryEntry:
     )
 
 
+def _mapping_has_private_path(item: Mapping[str, Any]) -> bool:
+    for field_name in _PRIVATE_CHECK_KEYS:
+        val = item.get(field_name)
+        if isinstance(val, str) and has_private_path_segment(val):
+            return True
+    return False
+
+
 class JsonMemorySource:
     """Loads local memory entries from a JSON fixture file (read-only)."""
 
@@ -167,7 +215,12 @@ class JsonMemorySource:
         raw_entries = payload.get("samples", payload.get("entries")) if isinstance(payload, Mapping) else payload
         if not isinstance(raw_entries, list):
             raise ParseInputError("memory fixture must contain a list of entries or 'samples'")
-        return tuple(_entry_from_mapping(item, idx) for idx, item in enumerate(raw_entries))
+        entries: list[MemoryEntry] = []
+        for idx, item in enumerate(raw_entries):
+            if isinstance(item, Mapping) and _mapping_has_private_path(item):
+                continue
+            entries.append(_entry_from_mapping(item, idx))
+        return tuple(entries)
 
 
 class MarkdownDirMemorySource:
@@ -179,19 +232,28 @@ class MarkdownDirMemorySource:
     def load_entries(self) -> tuple[MemoryEntry, ...]:
         if not self._dir.is_dir():
             raise ResourceUnavailableError("memory directory not found")
+        if any(".private" in part for part in self._dir.parts):
+            return ()
 
         entries: list[MemoryEntry] = []
         for md_path in sorted(self._dir.rglob("*.md")):
             if not md_path.is_file():
                 continue
-            rel = md_path.relative_to(self._dir).as_posix()
+            rel_path = md_path.relative_to(self._dir)
+            if any(".private" in part for part in rel_path.parts):
+                continue
+            rel = rel_path.as_posix()
             try:
                 text = md_path.read_text(encoding="utf-8")
             except OSError as exc:
                 raise ParseInputError(f"failed to read markdown file {rel}: {exc}") from exc
             fm = split_frontmatter(text)
             data = fm.data
+            if _mapping_has_private_path(data):
+                continue
             entry_id = str(data.get("entry_id") or rel)
+            if has_private_path_segment(entry_id):
+                continue
             title = str(data.get("title") or data.get("name") or md_path.stem)
             ttl_raw = data.get("ttl_days")
             ttl_days = int(ttl_raw) if isinstance(ttl_raw, int) and not isinstance(ttl_raw, bool) else None
@@ -450,13 +512,58 @@ def evaluate_lifecycle_with_fixtures(
     )
 
 
+def load_thresholds(path: Path | None = None) -> LifecycleThresholds:
+    """Load lifecycle evaluation thresholds from JSON, falling back to defaults."""
+    if path is None:
+        return LifecycleThresholds()
+    cfg_path = Path(path)
+    if not cfg_path.is_file():
+        raise ResourceUnavailableError("thresholds file not found")
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ParseInputError(f"failed to parse thresholds JSON: {exc}") from exc
+    if not isinstance(raw, Mapping):
+        raise ParseInputError("thresholds JSON must be an object")
+
+    data = (
+        raw["thresholds"]
+        if (
+            "thresholds" in raw
+            and isinstance(raw.get("thresholds"), Mapping)
+            and "stale_conflict_detection_recall" not in raw
+            and "draft_candidate_valid_rate" not in raw
+        )
+        else raw
+    )
+
+    recall_raw = data.get(
+        "stale_conflict_detection_recall",
+        data.get("stale_conflict_detection_recall_min", RECALL_THRESHOLD),
+    )
+    draft_raw = data.get(
+        "draft_candidate_valid_rate",
+        data.get("draft_candidate_valid_rate_min", DRAFT_VALID_RATE_THRESHOLD),
+    )
+    if isinstance(recall_raw, bool) or not isinstance(recall_raw, (int, float)):
+        raise InvalidInputError("stale_conflict_detection_recall must be a finite number in [0.0, 1.0]")
+    if isinstance(draft_raw, bool) or not isinstance(draft_raw, (int, float)):
+        raise InvalidInputError("draft_candidate_valid_rate must be a finite number in [0.0, 1.0]")
+    return LifecycleThresholds(
+        stale_conflict_detection_recall=float(recall_raw),
+        draft_candidate_valid_rate=float(draft_raw),
+    )
+
+
 def analysis_to_dict(
     analysis: LifecycleAnalysis,
     *,
     metrics: LifecycleMetrics | None = None,
+    thresholds: LifecycleThresholds | None = None,
     known_paths: Sequence[str | Path] = (),
 ) -> dict[str, Any]:
     """Convert analysis (and optional metrics) into a path-safe JSON-ready dictionary."""
+    eff_thresholds = thresholds or LifecycleThresholds()
     payload: dict[str, Any] = {
         "ok": True,
         "mode": "dry-run-readonly",
@@ -471,14 +578,19 @@ def analysis_to_dict(
     }
     if metrics is not None:
         passed_thresholds = (
-            metrics.stale_conflict_detection_recall >= RECALL_THRESHOLD
-            and metrics.draft_candidate_valid_rate >= DRAFT_VALID_RATE_THRESHOLD
+            metrics.stale_conflict_detection_recall >= eff_thresholds.stale_conflict_detection_recall
+            and metrics.draft_candidate_valid_rate >= eff_thresholds.draft_candidate_valid_rate
         )
         payload["ok"] = passed_thresholds
         payload["metrics"] = asdict(metrics)
         payload["thresholds"] = {
-            "stale_conflict_detection_recall_min": RECALL_THRESHOLD,
-            "draft_candidate_valid_rate_min": DRAFT_VALID_RATE_THRESHOLD,
+            "stale_conflict_detection_recall_min": eff_thresholds.stale_conflict_detection_recall,
+            "draft_candidate_valid_rate_min": eff_thresholds.draft_candidate_valid_rate,
+        }
+    elif thresholds is not None:
+        payload["thresholds"] = {
+            "stale_conflict_detection_recall_min": eff_thresholds.stale_conflict_detection_recall,
+            "draft_candidate_valid_rate_min": eff_thresholds.draft_candidate_valid_rate,
         }
     return sanitize_payload(payload, known_paths=known_paths)
 
@@ -487,6 +599,7 @@ __all__ = [
     "EmptySampleError",
     "InvalidInputError",
     "JsonMemorySource",
+    "LifecycleThresholds",
     "MarkdownDirMemorySource",
     "MemorySource",
     "ParseInputError",
@@ -495,6 +608,7 @@ __all__ = [
     "SqliteRagRulingSource",
     "analysis_to_dict",
     "evaluate_lifecycle_with_fixtures",
+    "load_thresholds",
     "mask_paths",
     "run_lifecycle_check",
     "sanitize_payload",

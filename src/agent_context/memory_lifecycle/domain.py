@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
+import math
 import re
 from typing import Any
 
@@ -21,11 +22,22 @@ FORBIDDEN_APPROVAL_KEYS: frozenset[str] = frozenset(
     {"approved_by", "approved_at", "approval_ref"}
 )
 _LOCAL_USERS_PATH_PATTERN: str = "/" + r"Users/[^\s'\"`]+"
+CREDENTIAL_DENY_PATTERNS: tuple[str, ...] = (
+    r"(?i)\b[A-Za-z0-9_.-]*(?:api[-_]?key|secret(?:[-_]?key)?|access[-_]?token|auth[-_]?token|token|password|passwd)\b['\"]?\s*[:=]\s*['\"]?[^\s'\"`,;]+",
+    r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{4,}",
+    r"-----BEGIN [A-Z0-9 ]*KEY-----",
+    r"\bsk-[A-Za-z0-9_-]{8,}",
+    r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}",
+    r"\bAKIA[0-9A-Z]{16}\b",
+    r"\bxox[baprs]-[A-Za-z0-9-]{8,}",
+    r"\bAIza[0-9A-Za-z_-]{20,}",
+)
 DEFAULT_DENY_PATTERNS: tuple[str, ...] = (
     r"https?://",
     r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}",
     r"file:/+",
     _LOCAL_USERS_PATH_PATTERN,
+    *CREDENTIAL_DENY_PATTERNS,
 )
 
 _STALE_STATUSES: frozenset[str] = frozenset({"stale", "expired", "deprecated", "superseded"})
@@ -35,6 +47,17 @@ _INACTIVE_RULING_STATUSES: frozenset[str] = frozenset(
 _ACTIVE_RULING_STATUSES: frozenset[str] = frozenset({"approved", "active"})
 _SAFE_DOC_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _YAML_KEY_LINE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:(?:\s*(.*))?$")
+_YAML_SUBSET_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*):(?:\s+(.*))?$")
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})\s*$")
+_FORBIDDEN_KEY_ANYWHERE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:approved_by|approved_at|approval_ref)(?![A-Za-z0-9_])"
+)
+_BODY_STATUS_RE = re.compile(r"^\s*(?:-\s+)?status\s*:\s*(.*)$")
+_INLINE_STATUS_RE = re.compile(r"(?<![A-Za-z0-9_])status\s*:\s*([^,\}\]\n]+)")
+_CREDENTIAL_REGEXES: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pat) for pat in CREDENTIAL_DENY_PATTERNS
+)
 _TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+")
 
 _POSITIVE_POLARITY_TERMS: frozenset[str] = frozenset(
@@ -184,6 +207,28 @@ class DraftCandidate:
     markdown: str
     passed_w001_w008: bool
     violations: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class LifecycleThresholds:
+    """Configurable evaluation thresholds for M7 lifecycle metrics."""
+
+    stale_conflict_detection_recall: float = RECALL_THRESHOLD
+    draft_candidate_valid_rate: float = DRAFT_VALID_RATE_THRESHOLD
+
+    def __post_init__(self) -> None:
+        for field_name, val in (
+            ("stale_conflict_detection_recall", self.stale_conflict_detection_recall),
+            ("draft_candidate_valid_rate", self.draft_candidate_valid_rate),
+        ):
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+                or val < 0.0
+                or val > 1.0
+            ):
+                raise InvalidInputError(f"{field_name} must be a finite number in [0.0, 1.0]")
 
 
 @dataclass(frozen=True)
@@ -471,58 +516,265 @@ def detect_rag_conflicts(
     return tuple(conflicts)
 
 
-def validate_draft_markdown(
-    raw_text: str,
-    *,
-    existing_non_draft_doc_ids: Sequence[str] = (),
-    deny_patterns: Sequence[str] = DEFAULT_DENY_PATTERNS,
-) -> tuple[str, ...]:
-    """Validate draft Markdown text against W001-W008 guardrails without touching disk."""
+class _YamlSubsetError(Exception):
+    """Raised when a YAML-subset block fails strict structural validation."""
+
+    def __init__(self, message: str, line: int) -> None:
+        super().__init__(f"line {line}: {message}")
+        self.message = message
+        self.line = line
+
+
+def _yaml_scalar(tok: str, line: int) -> Any:
+    tok = tok.strip()
+    if tok == "":
+        raise _YamlSubsetError("empty scalar", line)
+    if tok.startswith('"'):
+        if not tok.endswith('"') or len(tok) < 2:
+            raise _YamlSubsetError("unterminated quoted string", line)
+        body = tok[1:-1]
+        out: list[str] = []
+        i = 0
+        while i < len(body):
+            ch = body[i]
+            if ch == "\\":
+                if i + 1 >= len(body) or body[i + 1] not in '"\\':
+                    raise _YamlSubsetError("bad escape", line)
+                out.append(body[i + 1])
+                i += 2
+            elif ch == '"':
+                raise _YamlSubsetError("unescaped quote", line)
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out)
+    if tok == "null":
+        return None
+    if tok == "true":
+        return True
+    if tok == "false":
+        return False
+    if re.fullmatch(r"-?(0|[1-9][0-9]*)", tok):
+        return int(tok)
+    if tok[0] in "[]{}&*!|>%@`'" or tok.endswith(":"):
+        raise _YamlSubsetError(f"unsupported scalar {tok!r}", line)
+    return tok
+
+
+def _yaml_flow_list(tok: str, line: int) -> list[Any]:
+    inner = tok[1:-1].strip()
+    if inner == "":
+        return []
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch == '"':
+            in_quotes = not in_quotes
+            buf.append(ch)
+            i += 1
+        elif ch == "\\" and in_quotes and i + 1 < len(inner):
+            buf.append(ch)
+            buf.append(inner[i + 1])
+            i += 2
+        elif ch == "," and not in_quotes:
+            parts.append("".join(buf))
+            buf = []
+            i += 1
+        else:
+            buf.append(ch)
+            i += 1
+    if in_quotes:
+        raise _YamlSubsetError("unterminated quoted string in flow list", line)
+    parts.append("".join(buf))
+    return [_yaml_scalar(p, line) for p in parts]
+
+
+def _parse_yaml_subset(text: str) -> dict[str, Any]:
+    """Pure-stdlib strict YAML-subset parser aligned with ragcore.yamlsubset."""
+    lines = text.split("\n")
+    items: list[tuple[int, str, int]] = []
+    for n, raw in enumerate(lines, 1):
+        if "\t" in raw[: len(raw) - len(raw.lstrip())]:
+            raise _YamlSubsetError("tab indentation", n)
+        s = raw.rstrip()
+        if s.strip() == "" or s.lstrip().startswith("#"):
+            continue
+        indent = len(s) - len(s.lstrip(" "))
+        if indent % 2:
+            raise _YamlSubsetError("indent must be multiple of 2", n)
+        items.append((indent, s.strip(), n))
+    pos = [0]
+
+    def parse_map(indent: int) -> dict[str, Any]:
+        d: dict[str, Any] = {}
+        while pos[0] < len(items):
+            ind, c, n = items[pos[0]]
+            if ind < indent:
+                break
+            if ind > indent:
+                raise _YamlSubsetError("unexpected indent", n)
+            m = _YAML_SUBSET_KEY_RE.match(c)
+            if not m:
+                raise _YamlSubsetError(f"expected key: value, got {c!r}", n)
+            key, val = m.group(1), m.group(2)
+            if key in d:
+                raise _YamlSubsetError(f"duplicate key {key}", n)
+            pos[0] += 1
+            if val is None or val == "":
+                if pos[0] < len(items) and items[pos[0]][0] > indent:
+                    nind, nc, _ = items[pos[0]]
+                    d[key] = parse_list(nind) if nc.startswith("- ") or nc == "-" else parse_map(nind)
+                else:
+                    raise _YamlSubsetError(f"key {key} has no value", n)
+            elif val.startswith("["):
+                if not val.endswith("]"):
+                    raise _YamlSubsetError("bad flow list", n)
+                d[key] = _yaml_flow_list(val, n)
+            else:
+                d[key] = _yaml_scalar(val, n)
+        return d
+
+    def parse_list(indent: int) -> list[Any]:
+        out: list[Any] = []
+        while pos[0] < len(items):
+            ind, c, n = items[pos[0]]
+            if ind < indent:
+                break
+            if ind > indent:
+                raise _YamlSubsetError("unexpected indent", n)
+            if c == "-":
+                raise _YamlSubsetError("empty list item", n)
+            if not c.startswith("- "):
+                raise _YamlSubsetError("expected list item", n)
+            body = c[2:]
+            m = _YAML_SUBSET_KEY_RE.match(body)
+            if m:
+                items[pos[0]] = (indent + 2, body, n)
+                out.append(parse_map(indent + 2))
+            else:
+                pos[0] += 1
+                out.append(_yaml_flow_list(body, n) if body.startswith("[") else _yaml_scalar(body, n))
+        return out
+
+    if not items:
+        return {}
+    if items[0][0] != 0:
+        raise _YamlSubsetError("top level must not be indented", items[0][2])
+    result = parse_map(0)
+    if pos[0] != len(items):
+        raise _YamlSubsetError("trailing content", items[pos[0]][2])
+    return result
+
+
+def _strip_optional_quotes(raw_val: str) -> str | None:
+    trimmed = raw_val.strip()
+    if not trimmed:
+        return None
+    if len(trimmed) >= 2 and trimmed.startswith('"') and trimmed.endswith('"'):
+        return trimmed[1:-1]
+    if any(ch in trimmed for ch in ("'", '"', "[", "]", "{", "}", " ")):
+        return None
+    return trimmed
+
+
+def _find_forbidden_keys_in_obj(obj: Any, found: set[str]) -> None:
+    if isinstance(obj, Mapping):
+        for key, val in obj.items():
+            if isinstance(key, str) and key in FORBIDDEN_APPROVAL_KEYS:
+                found.add(key)
+            _find_forbidden_keys_in_obj(val, found)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _find_forbidden_keys_in_obj(item, found)
+
+
+def _dedupe_block_syntax_check(lines: Sequence[str], dup_indents: Mapping[int, int]) -> bool:
+    filtered: list[str] = []
+    skipped_blocks: list[list[str]] = []
+    current_skip: list[str] | None = None
+    skip_below: int | None = None
+
+    for idx, raw_line in enumerate(lines):
+        stripped_right = raw_line.rstrip()
+        if stripped_right.strip() == "" or stripped_right.lstrip().startswith("#"):
+            if skip_below is None:
+                filtered.append(raw_line)
+            continue
+
+        leading = len(raw_line) - len(raw_line.lstrip(" "))
+        if skip_below is not None:
+            if leading > skip_below:
+                if current_skip is not None:
+                    current_skip.append(raw_line[skip_below:])
+                continue
+            if current_skip is not None:
+                skipped_blocks.append(current_skip)
+                current_skip = None
+            skip_below = None
+
+        if idx in dup_indents:
+            skip_below = dup_indents[idx]
+            current_skip = [raw_line[skip_below:]]
+            continue
+
+        filtered.append(raw_line)
+
+    if current_skip is not None:
+        skipped_blocks.append(current_skip)
+
+    try:
+        parsed = _parse_yaml_subset("\n".join(filtered))
+    except _YamlSubsetError:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+
+    for block in skipped_blocks:
+        if not block:
+            continue
+        first_clean = block[0].lstrip()
+        if first_clean.startswith("- "):
+            block_text = "\n".join(
+                [first_clean[2:]] + [ln[2:] if ln.startswith("  ") else ln for ln in block[1:]]
+            )
+        else:
+            block_text = "\n".join(block)
+        try:
+            sub_parsed = _parse_yaml_subset(block_text)
+        except _YamlSubsetError:
+            return False
+        if not isinstance(sub_parsed, dict):
+            return False
+    return True
+
+
+def _inspect_yaml_block(lines: Sequence[str]) -> tuple[list[str], str | None]:
+    """Validate a YAML-subset block for W001, W002, W003, and W008."""
     violations: list[str] = []
-    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
-
-    # W007: deny_patterns scan across entire content.
-    for pat in deny_patterns:
-        if re.search(pat, raw_text) or re.search(pat, normalized):
-            violations.append("W007")
-            break
-
-    lines = normalized.split("\n")
-    if not lines or lines[0] != "---":
-        violations.append("W001")
-        return tuple(dict.fromkeys(violations))
-
-    end_idx: int | None = None
-    for idx in range(1, len(lines)):
-        if lines[idx] == "---":
-            end_idx = idx
-            break
-    if end_idx is None:
-        violations.append("W001")
-        return tuple(dict.fromkeys(violations))
-
-    fm_lines = lines[1:end_idx]
-    if not any(line.strip() and not line.lstrip().startswith("#") for line in fm_lines):
+    if not any(line.strip() and not line.lstrip().startswith("#") for line in lines):
         violations.append("W001")
 
     scopes: list[tuple[int, set[str]]] = []
+    dup_indents: dict[int, int] = {}
     top_status_lines: list[str] = []
-    doc_id: str | None = None
+    raw_doc_id: str | None = None
 
-    for raw_line in fm_lines:
-        if raw_line.startswith("\t"):
-            violations.append("W001")
+    for idx, raw_line in enumerate(lines):
+        stripped_right = raw_line.rstrip()
+        if stripped_right.strip() == "" or stripped_right.lstrip().startswith("#"):
             continue
-        stripped = raw_line.rstrip()
-        if not stripped.strip() or stripped.lstrip().startswith("#"):
-            continue
+
         leading = len(raw_line) - len(raw_line.lstrip(" "))
-        content = stripped[leading:]
-        if content == "-" or content.startswith("- "):
+        content_stripped = stripped_right[leading:].lstrip("\t")
+
+        if content_stripped == "-" or content_stripped.startswith("- "):
             while scopes and scopes[-1][0] >= leading:
                 scopes.pop()
-            if content.startswith("- "):
-                m_item = _YAML_KEY_LINE_RE.match(content[2:])
+            if content_stripped.startswith("- "):
+                m_item = _YAML_KEY_LINE_RE.match(content_stripped[2:])
                 if m_item:
                     ikey = m_item.group(1)
                     scopes.append((leading + 2, {ikey}))
@@ -533,36 +785,190 @@ def validate_draft_markdown(
         while scopes and scopes[-1][0] > leading:
             scopes.pop()
 
-        m_key = _YAML_KEY_LINE_RE.match(content)
-        if not m_key:
-            # Indented scalar continuation lines are allowed under a parent key.
-            if leading == 0:
+        m_key = _YAML_KEY_LINE_RE.match(content_stripped)
+        if m_key:
+            key = m_key.group(1)
+            val_part = m_key.group(2) or ""
+            if not scopes or scopes[-1][0] < leading:
+                scopes.append((leading, {key}))
+            elif scopes[-1][0] == leading:
+                if key in scopes[-1][1]:
+                    dup_indents[idx] = leading
+                    violations.append("W008")
+                else:
+                    scopes[-1][1].add(key)
+            else:
+                scopes.append((leading, {key}))
+
+            if key in FORBIDDEN_APPROVAL_KEYS:
+                violations.append("W003")
+
+            if leading == 0 and not raw_line.startswith("\t") and key == "status":
+                top_status_lines.append(raw_line)
+            if (
+                leading == 0
+                and not raw_line.startswith("\t")
+                and key == "doc_id"
+                and raw_doc_id is None
+            ):
+                raw_doc_id = _strip_optional_quotes(val_part)
+
+    w002_emitted = False
+    if not top_status_lines or any(line != "status: draft" for line in top_status_lines):
+        w002_emitted = True
+        violations.append("W002")
+
+    raw_text = "\n".join(lines)
+    try:
+        parsed = _parse_yaml_subset(raw_text)
+    except _YamlSubsetError as exc:
+        if exc.message.startswith("duplicate key ") and dup_indents:
+            if not _dedupe_block_syntax_check(lines, dup_indents):
                 violations.append("W001")
+        else:
+            violations.append("W001")
+    else:
+        if not isinstance(parsed, dict):
+            violations.append("W001")
+        else:
+            obj_forbidden: set[str] = set()
+            _find_forbidden_keys_in_obj(parsed, obj_forbidden)
+            if obj_forbidden:
+                violations.append("W003")
+            if parsed.get("status") != "draft" and not w002_emitted:
+                violations.append("W002")
+            if isinstance(parsed.get("doc_id"), str) and parsed["doc_id"]:
+                raw_doc_id = parsed["doc_id"]
+
+    return violations, raw_doc_id
+
+
+def _parse_fence_open(line: str) -> tuple[str, int, str] | None:
+    match = _FENCE_OPEN_RE.match(line)
+    if not match:
+        return None
+    marker, info = match.group(1), match.group(2).strip()
+    fence_char = marker[0]
+    if fence_char == "`" and "`" in info:
+        return None
+    lang = info.split()[0] if info else ""
+    return fence_char, len(marker), lang
+
+
+def _is_fence_close(line: str, fence_char: str, fence_len: int) -> bool:
+    match = _FENCE_CLOSE_RE.match(line)
+    if not match:
+        return False
+    marker = match.group(1)
+    return marker[0] == fence_char and len(marker) >= fence_len
+
+
+def _normalize_status_scalar(raw_val: str) -> str:
+    val = raw_val.strip()
+    if " #" in val and not val.startswith('"'):
+        val = val.split(" #", 1)[0].strip()
+    if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+        val = val[1:-1].strip()
+    return val
+
+
+def _inspect_body_and_fenced_entries(
+    body_lines: Sequence[str],
+    *,
+    entry_langs: set[str],
+) -> list[str]:
+    violations: list[str] = []
+    idx = 0
+    total = len(body_lines)
+
+    while idx < total:
+        fence = _parse_fence_open(body_lines[idx])
+        if fence is None:
+            idx += 1
             continue
 
-        key = m_key.group(1)
-        val = (m_key.group(2) or "").strip()
-        if not scopes or scopes[-1][0] < leading:
-            scopes.append((leading, {key}))
-        elif scopes[-1][0] == leading:
-            if key in scopes[-1][1]:
-                violations.append("W008")
-            else:
-                scopes[-1][1].add(key)
+        fence_char, fence_len, lang = fence
+        start_idx = idx
+        idx += 1
+        closed = False
+        while idx < total:
+            if _is_fence_close(body_lines[idx], fence_char, fence_len):
+                closed = True
+                break
+            idx += 1
+
+        if lang in entry_langs:
+            if not closed:
+                violations.append("W001")
+                break
+            inner_lines = body_lines[start_idx + 1 : idx]
+            entry_violations, _ = _inspect_yaml_block(inner_lines)
+            violations.extend(entry_violations)
+        elif not closed:
+            break
+
+        idx += 1
+
+    # Scan all body prose and fenced blocks for non-draft `status:` declarations.
+    for line in body_lines:
+        m_status = _BODY_STATUS_RE.match(line)
+        if m_status:
+            if _normalize_status_scalar(m_status.group(1)) != "draft":
+                violations.append("W002")
+            continue
+        for m_inline in _INLINE_STATUS_RE.finditer(line):
+            if _normalize_status_scalar(m_inline.group(1)) != "draft":
+                violations.append("W002")
+
+    return violations
+
+
+def validate_draft_markdown(
+    raw_text: str,
+    *,
+    existing_non_draft_doc_ids: Sequence[str] = (),
+    deny_patterns: Sequence[str] = DEFAULT_DENY_PATTERNS,
+    fenced_entry_langs: Sequence[str] = ("decision",),
+) -> tuple[str, ...]:
+    """Validate draft Markdown text against W001-W008 guardrails aligned with ragcore.writeback."""
+    violations: list[str] = []
+    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+
+    # W007: deny_patterns scan across entire content.
+    for pat in deny_patterns:
+        if re.search(pat, raw_text) or re.search(pat, normalized):
+            violations.append("W007")
+            break
+
+    # W003: forbid approval keys anywhere (frontmatter, inline mappings, body, fenced-entry).
+    if _FORBIDDEN_KEY_ANYWHERE_RE.search(normalized):
+        violations.append("W003")
+
+    lines = normalized.split("\n")
+    entry_langs = {str(lang).strip() for lang in fenced_entry_langs if str(lang).strip()}
+    doc_id: str | None = None
+    body_lines: Sequence[str] = ()
+
+    if not lines or lines[0] != "---":
+        violations.append("W001")
+        body_lines = lines
+    else:
+        end_idx: int | None = None
+        for idx in range(1, len(lines)):
+            if lines[idx] == "---":
+                end_idx = idx
+                break
+        if end_idx is None:
+            violations.append("W001")
         else:
-            scopes.append((leading, {key}))
+            fm_lines = lines[1:end_idx]
+            body_lines = lines[end_idx + 1 :]
+            fm_violations, doc_id = _inspect_yaml_block(fm_lines)
+            violations.extend(fm_violations)
 
-        if key in FORBIDDEN_APPROVAL_KEYS:
-            violations.append("W003")
-
-        if leading == 0 and key == "status":
-            top_status_lines.append(raw_line)
-        if leading == 0 and key == "doc_id" and doc_id is None:
-            doc_id = val.strip("'\"")
-
-    # W002: exact top-level `status: draft`.
-    if not top_status_lines or any(line != "status: draft" for line in top_status_lines):
-        violations.append("W002")
+    violations.extend(
+        _inspect_body_and_fenced_entries(body_lines, entry_langs=entry_langs)
+    )
 
     # W005/W006: safe doc_id without traversal or absolute path.
     if doc_id is not None and doc_id != "":
@@ -572,6 +978,34 @@ def validate_draft_markdown(
             violations.append("W004")
 
     return tuple(dict.fromkeys(violations))
+
+
+def has_private_path_segment(raw: str | None) -> bool:
+    """Return True if any path segment contains '.private' (fail-closed isolation)."""
+    if not raw or not isinstance(raw, str):
+        return False
+    return any(".private" in part for part in re.split(r"[/\\]+", raw.strip()) if part)
+
+
+def contains_credential_pattern(text: str) -> bool:
+    """Return True if text matches any high-risk credential pattern."""
+    if not text:
+        return False
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return any(rx.search(text) or rx.search(normalized) for rx in _CREDENTIAL_REGEXES)
+
+
+def _entry_has_credential(entry: MemoryEntry) -> bool:
+    return any(
+        contains_credential_pattern(val)
+        for val in (
+            entry.entry_id,
+            entry.doc_id or "",
+            entry.title,
+            entry.subject,
+            entry.body,
+        )
+    )
 
 
 def _sanitize_draft_text(text: str) -> str:
@@ -592,21 +1026,43 @@ def _safe_doc_id(entry: MemoryEntry) -> str:
     return sanitized or "draft-memory-entry"
 
 
+def _format_yaml_double_quoted(text: str) -> str:
+    single_line = " ".join(text.splitlines()).strip()
+    escaped = single_line.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _format_yaml_scalar(text: str) -> str:
+    single_line = " ".join(text.splitlines()).strip()
+    if (
+        single_line
+        and single_line not in ("null", "true", "false")
+        and not re.fullmatch(r"-?(0|[1-9][0-9]*)", single_line)
+        and single_line[0] not in "[]{}&*!|>%@`'\""
+        and not single_line.endswith(":")
+        and '"' not in single_line
+        and "\\" not in single_line
+    ):
+        return single_line
+    return _format_yaml_double_quoted(single_line)
+
+
 def _render_draft_markdown(entry: MemoryEntry, doc_id: str) -> str:
     safe_title = _sanitize_draft_text(entry.title).replace('"', "'")
     safe_subject = _sanitize_draft_text(entry.subject or entry.title).replace('"', "'")
+    safe_entry_id = _sanitize_draft_text(entry.entry_id)
     safe_body = _sanitize_draft_text(entry.body)
     lines = [
         "---",
         f"doc_id: {doc_id}",
-        f'title: "{safe_title}"',
+        f"title: {_format_yaml_double_quoted(safe_title)}",
         "status: draft",
-        f'subject: "{safe_subject}"',
-        f"source_entry_id: {_sanitize_draft_text(entry.entry_id)}",
+        f"subject: {_format_yaml_double_quoted(safe_subject)}",
+        f"source_entry_id: {_format_yaml_scalar(safe_entry_id)}",
         f"verification_count: {entry.verification_count}",
     ]
     if entry.verified_on:
-        lines.append(f"verified_on: {entry.verified_on}")
+        lines.append(f"verified_on: {_format_yaml_scalar(str(entry.verified_on))}")
     lines.extend(["---", "", f"# {safe_title}", "", safe_body, ""])
     return "\n".join(lines)
 
@@ -632,6 +1088,10 @@ def extract_draft_candidates(
         if entry.status.strip().lower() != "active":
             continue
         if not entry.verified_passed or entry.verification_count < min_verification_count:
+            continue
+        if has_private_path_segment(entry.entry_id) or has_private_path_segment(entry.doc_id):
+            continue
+        if _entry_has_credential(entry):
             continue
 
         doc_id = _safe_doc_id(entry)
@@ -722,7 +1182,12 @@ def analyze_memory_lifecycle(
     deny_patterns: Sequence[str] = DEFAULT_DENY_PATTERNS,
 ) -> LifecycleAnalysis:
     """Run full read-only memory lifecycle analysis across TTL, RAG conflicts, and drafts."""
-    if not entries:
+    public_entries = tuple(
+        e
+        for e in entries
+        if not has_private_path_segment(e.entry_id) and not has_private_path_segment(e.doc_id)
+    )
+    if not public_entries:
         raise EmptySampleError("empty_sample: no local memory entries provided")
 
     as_of_date = parse_iso_date(as_of)
@@ -730,9 +1195,9 @@ def analyze_memory_lifecycle(
         raise InvalidInputError(f"invalid as_of date: {as_of!r}")
 
     stale_candidates = detect_stale_entries(
-        entries, as_of=as_of_date, default_ttl_days=default_ttl_days
+        public_entries, as_of=as_of_date, default_ttl_days=default_ttl_days
     )
-    conflicts = detect_rag_conflicts(entries, rulings) if rag_available else ()
+    conflicts = detect_rag_conflicts(public_entries, rulings) if rag_available else ()
 
     stale_ids = frozenset(item.entry_id for item in stale_candidates)
     conflict_ids = frozenset(item.entry_id for item in conflicts)
@@ -740,7 +1205,7 @@ def analyze_memory_lifecycle(
         r.doc_id for r in rulings if r.status.strip().lower() != "draft"
     )
     draft_candidates = extract_draft_candidates(
-        entries,
+        public_entries,
         stale_entry_ids=stale_ids,
         conflict_entry_ids=conflict_ids,
         existing_non_draft_doc_ids=non_draft_doc_ids,
@@ -751,7 +1216,7 @@ def analyze_memory_lifecycle(
     return LifecycleAnalysis(
         as_of_date=as_of_date.isoformat(),
         default_ttl_days=default_ttl_days,
-        total_entries=len(entries),
+        total_entries=len(public_entries),
         rag_available=rag_available,
         rag_rulings_count=len(rulings),
         stale_candidates=stale_candidates,

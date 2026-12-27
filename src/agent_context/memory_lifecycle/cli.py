@@ -4,6 +4,7 @@ Usage:
     python -m agent_context.memory_lifecycle.cli (--memory-dir DIR | --memory-fixture FILE)
         [--rag-db FILE] [--as-of YYYY-MM-DD] [--ttl-days 90]
         [--min-verifications 2] [--labels-fixture FILE] [--draft-fixture FILE]
+        [--thresholds FILE]
 
 Strictly read-only: never writes back to local memory or modifies SQLite.
 """
@@ -20,8 +21,6 @@ from typing import Any, NoReturn, TextIO
 from agent_context.memory_lifecycle.domain import (
     DEFAULT_MIN_VERIFICATIONS,
     DEFAULT_TTL_DAYS,
-    DRAFT_VALID_RATE_THRESHOLD,
-    RECALL_THRESHOLD,
     EmptySampleError,
     InvalidInputError,
     compute_draft_candidate_valid_rate,
@@ -36,6 +35,7 @@ from agent_context.memory_lifecycle.use_case import (
     ResourceUnavailableError,
     SqliteRagRulingSource,
     analysis_to_dict,
+    load_thresholds,
     mask_paths,
     run_lifecycle_check,
     sanitize_payload,
@@ -75,6 +75,7 @@ def _build_parser() -> _LifecycleArgumentParser:
     parser.add_argument("--min-verifications", type=int, default=DEFAULT_MIN_VERIFICATIONS)
     parser.add_argument("--labels-fixture", type=Path, default=None)
     parser.add_argument("--draft-fixture", type=Path, default=None)
+    parser.add_argument("--thresholds", type=Path, default=None)
     parser.add_argument("--dry-run", action="store_true", default=True)
     return parser
 
@@ -141,7 +142,8 @@ def run(
                     "python -m agent_context.memory_lifecycle.cli "
                     "(--memory-dir DIR | --memory-fixture FILE) "
                     "[--rag-db FILE] [--as-of YYYY-MM-DD] [--ttl-days 90] "
-                    "[--min-verifications 2] [--labels-fixture FILE] [--draft-fixture FILE]"
+                    "[--min-verifications 2] [--labels-fixture FILE] "
+                    "[--draft-fixture FILE] [--thresholds FILE]"
                 ),
             },
             stdout=stdout,
@@ -164,6 +166,7 @@ def run(
         parsed.rag_db,
         parsed.labels_fixture,
         parsed.draft_fixture,
+        parsed.thresholds,
     ):
         if opt_path is not None:
             known_paths.append(opt_path)
@@ -197,6 +200,7 @@ def run(
     rag_source = SqliteRagRulingSource(parsed.rag_db)
 
     try:
+        eff_thresholds = load_thresholds(parsed.thresholds)
         _, rulings = rag_source.load_rulings()
         analysis = run_lifecycle_check(
             memory_source,
@@ -233,7 +237,7 @@ def run(
             metrics_block["stale_conflict_detection_recall"] = recall
             metrics_block["stale_conflict_true_positives"] = tp
             metrics_block["stale_conflict_actual_positives"] = actual_pos
-            if recall < RECALL_THRESHOLD:
+            if recall < eff_thresholds.stale_conflict_detection_recall:
                 ok = False
 
         if parsed.draft_fixture is not None:
@@ -264,7 +268,7 @@ def run(
             metrics_block["draft_candidate_valid_rate"] = valid_rate
             metrics_block["draft_valid_count"] = valid_count
             metrics_block["draft_total_count"] = total_count
-            if valid_rate < DRAFT_VALID_RATE_THRESHOLD:
+            if valid_rate < eff_thresholds.draft_candidate_valid_rate:
                 ok = False
         elif parsed.labels_fixture is not None:
             cand_samples = [
@@ -278,15 +282,19 @@ def run(
             metrics_block["draft_candidate_valid_rate"] = valid_rate
             metrics_block["draft_valid_count"] = valid_count
             metrics_block["draft_total_count"] = total_count
-            if valid_rate < DRAFT_VALID_RATE_THRESHOLD:
+            if valid_rate < eff_thresholds.draft_candidate_valid_rate:
                 ok = False
 
-        payload = analysis_to_dict(analysis, known_paths=known_paths)
+        payload = analysis_to_dict(
+            analysis,
+            thresholds=eff_thresholds if (metrics_block or parsed.thresholds is not None) else None,
+            known_paths=known_paths,
+        )
         if metrics_block:
             payload["metrics"] = metrics_block
             payload["thresholds"] = {
-                "stale_conflict_detection_recall_min": RECALL_THRESHOLD,
-                "draft_candidate_valid_rate_min": DRAFT_VALID_RATE_THRESHOLD,
+                "stale_conflict_detection_recall_min": eff_thresholds.stale_conflict_detection_recall,
+                "draft_candidate_valid_rate_min": eff_thresholds.draft_candidate_valid_rate,
             }
             payload["ok"] = ok
 

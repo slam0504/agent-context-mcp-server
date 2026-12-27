@@ -223,6 +223,53 @@ def test_w001_w008_draft_validation_and_extraction() -> None:
     assert "W008" in validate_draft_markdown(
         "---\ndoc_id: d6\nstatus: draft\ntitle: A\ntitle: B\n---\n\nBody\n"
     )
+    # W001/W003: unterminated YAML quotes/lists, unclosed frontmatter, inline mapping
+    assert "W001" in validate_draft_markdown(
+        '---\ndoc_id: d7\nstatus: draft\ntitle: "unclosed\n---\n\nBody\n'
+    )
+    assert "W001" in validate_draft_markdown(
+        "---\ndoc_id: d8\nstatus: draft\ntags: [a, b\n---\n\nBody\n"
+    )
+    assert "W001" in validate_draft_markdown(
+        "---\ndoc_id: d9\nstatus: draft\n"
+    )
+    inline_map_violations = validate_draft_markdown(
+        "---\ndoc_id: d10\nstatus: draft\nmeta: {approved_by: x}\n---\n\nBody\n"
+    )
+    assert "W001" in inline_map_violations
+    assert "W003" in inline_map_violations
+    assert "W001" in validate_draft_markdown(
+        "---\ndoc_id: d11\nstatus: draft\nmeta: {owner: alice}\n---\n\nBody\n"
+    )
+
+    # W002/W003: embedded status != draft and approval keys in body / fenced-entry
+    fenced_decision_bad = (
+        "---\ndoc_id: d12\nstatus: draft\n---\n\n"
+        "```decision\ndoc_id: sub-01\nstatus: approved\napproved_at: 2026-12-27\n```\n"
+    )
+    fenced_violations = validate_draft_markdown(fenced_decision_bad)
+    assert "W002" in fenced_violations
+    assert "W003" in fenced_violations
+
+    fenced_yaml_bad = (
+        "---\ndoc_id: d13\nstatus: draft\n---\n\n"
+        "```yaml\nstatus: approved\napproval_ref: PR-42\n```\n"
+    )
+    fenced_yaml_violations = validate_draft_markdown(fenced_yaml_bad)
+    assert "W002" in fenced_yaml_violations
+    assert "W003" in fenced_yaml_violations
+
+    body_bad = (
+        "---\ndoc_id: d14\nstatus: draft\n---\n\n"
+        "status: approved\napproved_by: auto-bot\n"
+    )
+    body_violations = validate_draft_markdown(body_bad)
+    assert "W002" in body_violations
+    assert "W003" in body_violations
+
+    assert "W001" in validate_draft_markdown(
+        "---\ndoc_id: d15\nstatus: draft\n---\n\n```decision\ndoc_id: sub-02\nstatus: draft\n"
+    )
 
     # Extraction packages only active, non-stale, non-conflicting, high-frequency verified entries
     entries = (
@@ -313,6 +360,43 @@ def test_fixture_end_to_end_metrics_and_strict_readonly_sha256() -> None:
     assert body["metrics"]["stale_conflict_detection_recall"] >= 0.90
     assert body["metrics"]["draft_candidate_valid_rate"] >= 0.90
 
+    # Verify CLI-serialized draft candidates preserve newlines/YAML and pass W001-W008 re-validation
+    non_draft_doc_ids = tuple(r.doc_id for r in rulings if r.status.strip().lower() != "draft")
+    cli_drafts = body["draft_candidates"]
+    assert len(cli_drafts) == 4
+    assert [d["source_entry_ids"][0] for d in cli_drafts] == [
+        "mem-conflict-polarity-10",
+        "mem-fresh-aligned-12",
+        "mem-fresh-aligned-13",
+        "mem-fresh-draft-candidate-16",
+    ]
+    for cand in cli_drafts:
+        md_text = cand["markdown"]
+        assert "\n" in md_text
+        assert md_text.startswith("---\n")
+        assert "\n---\n" in md_text
+        assert cand["passed_w001_w008"] is True
+        assert validate_draft_markdown(md_text, existing_non_draft_doc_ids=non_draft_doc_ids) == ()
+
+    # Also verify CLI --labels-fixture without --draft-fixture evaluates CLI-generated drafts at 1.0
+    proc_gen = _run_cli(
+        [
+            "--memory-fixture",
+            str(FIXTURE_DIR / "memory_entries.json"),
+            "--rag-db",
+            str(FIXTURE_DIR / "rag.sqlite"),
+            "--as-of",
+            "2026-12-27",
+            "--labels-fixture",
+            str(FIXTURE_DIR / "labels_recall.json"),
+        ]
+    )
+    assert proc_gen.returncode == 0, proc_gen.stdout + proc_gen.stderr
+    gen_body = json.loads(proc_gen.stdout)
+    assert gen_body["metrics"]["draft_candidate_valid_rate"] == pytest.approx(1.0)
+    assert gen_body["metrics"]["draft_valid_count"] == 4
+    assert gen_body["metrics"]["draft_total_count"] == 4
+
     after_hashes = _snapshot_sha256(FIXTURE_DIR)
     assert after_hashes == before_hashes, "Read-only run mutated fixture files or rag.sqlite!"
 
@@ -346,7 +430,202 @@ def test_markdown_dir_memory_source_readonly_and_graceful_rag_degradation(tmp_pa
         "md-conflict-03",
         "md-fresh-02",
     ]
+    for cand in body["draft_candidates"]:
+        assert "\n" in cand["markdown"]
+        assert cand["markdown"].startswith("---\n")
+        assert validate_draft_markdown(cand["markdown"]) == ()
     assert _snapshot_sha256(md_dir) == before_hashes
+
+
+def test_thresholds_fixture_and_cli_override(tmp_path: Path) -> None:
+    thresholds_fixture = FIXTURE_DIR / "thresholds.json"
+    assert thresholds_fixture.is_file()
+
+    proc_ok = _run_cli(
+        [
+            "--memory-fixture",
+            str(FIXTURE_DIR / "memory_entries.json"),
+            "--rag-db",
+            str(FIXTURE_DIR / "rag.sqlite"),
+            "--as-of",
+            "2026-12-27",
+            "--labels-fixture",
+            str(FIXTURE_DIR / "labels_recall.json"),
+            "--draft-fixture",
+            str(FIXTURE_DIR / "draft_candidates.json"),
+            "--thresholds",
+            str(thresholds_fixture),
+        ]
+    )
+    assert proc_ok.returncode == 0, proc_ok.stdout
+    ok_body = json.loads(proc_ok.stdout)
+    assert ok_body["ok"] is True
+    assert ok_body["thresholds"] == {
+        "stale_conflict_detection_recall_min": 0.90,
+        "draft_candidate_valid_rate_min": 0.90,
+    }
+
+    tight_recall = tmp_path / "tight_recall.json"
+    tight_recall.write_text(
+        json.dumps({"stale_conflict_detection_recall": 0.95, "draft_candidate_valid_rate": 0.90}),
+        encoding="utf-8",
+    )
+    proc_fail_recall = _run_cli(
+        [
+            "--memory-fixture",
+            str(FIXTURE_DIR / "memory_entries.json"),
+            "--rag-db",
+            str(FIXTURE_DIR / "rag.sqlite"),
+            "--as-of",
+            "2026-12-27",
+            "--labels-fixture",
+            str(FIXTURE_DIR / "labels_recall.json"),
+            "--thresholds",
+            str(tight_recall),
+        ]
+    )
+    assert proc_fail_recall.returncode == 1
+    fail_recall_body = json.loads(proc_fail_recall.stdout)
+    assert fail_recall_body["ok"] is False
+    assert fail_recall_body["thresholds"]["stale_conflict_detection_recall_min"] == 0.95
+    assert fail_recall_body["metrics"]["stale_conflict_detection_recall"] == pytest.approx(0.90)
+
+    tight_draft = tmp_path / "tight_draft.json"
+    tight_draft.write_text(
+        json.dumps({"stale_conflict_detection_recall": 0.90, "draft_candidate_valid_rate": 0.95}),
+        encoding="utf-8",
+    )
+    proc_fail_draft = _run_cli(
+        [
+            "--memory-fixture",
+            str(FIXTURE_DIR / "memory_entries.json"),
+            "--rag-db",
+            str(FIXTURE_DIR / "rag.sqlite"),
+            "--as-of",
+            "2026-12-27",
+            "--labels-fixture",
+            str(FIXTURE_DIR / "labels_recall.json"),
+            "--draft-fixture",
+            str(FIXTURE_DIR / "draft_candidates.json"),
+            "--thresholds",
+            str(tight_draft),
+        ]
+    )
+    assert proc_fail_draft.returncode == 1
+    fail_draft_body = json.loads(proc_fail_draft.stdout)
+    assert fail_draft_body["ok"] is False
+    assert fail_draft_body["thresholds"]["draft_candidate_valid_rate_min"] == 0.95
+
+    proc_missing_thresh = _run_cli(
+        [
+            "--memory-fixture",
+            str(FIXTURE_DIR / "memory_entries.json"),
+            "--as-of",
+            "2026-12-27",
+            "--thresholds",
+            str(tmp_path / "missing-thresholds.json"),
+        ]
+    )
+    assert proc_missing_thresh.returncode == 2
+    assert json.loads(proc_missing_thresh.stdout)["error"]["code"] == "RESOURCE_UNAVAILABLE"
+
+
+def test_private_dir_and_synthetic_credentials_fail_closed(tmp_path: Path) -> None:
+    synth_api_key = "api_key=synth-demo-0001-never-leak"
+    synth_bearer = "Authorization: Bearer synth_bearer_tok_9999"
+    synth_pem = "-----BEGIN PRIVATE KEY-----"
+
+    # 1. .private/ exclusion in directory scan alongside public notes
+    mem_dir = tmp_path / "mem_with_private"
+    private_dir = mem_dir / ".private"
+    private_dir.mkdir(parents=True)
+    (private_dir / "credential-note.md").write_text(
+        f"---\nentry_id: priv-01\ntitle: Private note\nstatus: active\nverified_on: 2026-12-20\n"
+        f"verification_count: 5\nverified_passed: true\n---\n\n{synth_api_key}\n",
+        encoding="utf-8",
+    )
+    (mem_dir / "public-note.md").write_text(
+        "---\nentry_id: pub-01\ntitle: Public rule\nstatus: active\nverified_on: 2026-12-20\n"
+        "verification_count: 3\nverified_passed: true\n---\n\nAlways keep mode=ro.\n",
+        encoding="utf-8",
+    )
+    proc_mixed = _run_cli(["--memory-dir", str(mem_dir), "--as-of", "2026-12-27"])
+    assert proc_mixed.returncode == 0, proc_mixed.stdout
+    assert "synth-demo-0001-never-leak" not in proc_mixed.stdout
+    assert "priv-01" not in proc_mixed.stdout
+    mixed_body = json.loads(proc_mixed.stdout)
+    assert mixed_body["total_entries"] == 1
+    assert [d["source_entry_ids"][0] for d in mixed_body["draft_candidates"]] == ["pub-01"]
+
+    # 2. Directory containing ONLY .private/ fails closed (exit 1, EMPTY_SAMPLE)
+    only_private_root = tmp_path / "only_private_root"
+    (only_private_root / ".private").mkdir(parents=True)
+    (only_private_root / ".private" / "secret.md").write_text(
+        f"---\nentry_id: priv-only\ntitle: Secret\nstatus: active\nverified_on: 2026-12-20\n"
+        f"verification_count: 5\nverified_passed: true\n---\n\n{synth_api_key}\n",
+        encoding="utf-8",
+    )
+    proc_only_priv = _run_cli(["--memory-dir", str(only_private_root), "--as-of", "2026-12-27"])
+    assert proc_only_priv.returncode == 1
+    assert json.loads(proc_only_priv.stdout)["error"]["code"] == "EMPTY_SAMPLE"
+    assert "synth-demo-0001-never-leak" not in proc_only_priv.stdout
+
+    # 3. Synthetic credential patterns in public memory entries never produce draft candidates
+    cred_entries = (
+        MemoryEntry(
+            entry_id="cred-api-key",
+            title="API key note",
+            body=f"Use {synth_api_key} in local test.",
+            verified_on="2026-12-20",
+            verification_count=4,
+            verified_passed=True,
+        ),
+        MemoryEntry(
+            entry_id="cred-bearer",
+            title="Bearer note",
+            body=synth_bearer,
+            verified_on="2026-12-20",
+            verification_count=4,
+            verified_passed=True,
+        ),
+        MemoryEntry(
+            entry_id="cred-pem",
+            title="PEM note",
+            body=synth_pem,
+            verified_on="2026-12-20",
+            verification_count=4,
+            verified_passed=True,
+        ),
+        MemoryEntry(
+            entry_id=".private/nested",
+            title="Private id entry",
+            body="Clean body",
+            verified_on="2026-12-20",
+            verification_count=4,
+            verified_passed=True,
+        ),
+    )
+    assert extract_draft_candidates(cred_entries) == ()
+    assert "W007" in validate_draft_markdown(
+        f"---\ndoc_id: d-cred\nstatus: draft\n---\n\n{synth_api_key}\n"
+    )
+    assert "W007" in validate_draft_markdown(
+        f"---\ndoc_id: d-pem\nstatus: draft\n---\n\n{synth_pem}\n"
+    )
+
+    # 4. CLI on public file with synthetic api_key refuses draft generation without leaking plaintext
+    cred_dir = tmp_path / "cred_public_dir"
+    cred_dir.mkdir()
+    (cred_dir / "leak-attempt.md").write_text(
+        f"---\nentry_id: pub-cred-01\ntitle: Key note\nstatus: active\nverified_on: 2026-12-20\n"
+        f"verification_count: 5\nverified_passed: true\n---\n\n{synth_api_key}\n",
+        encoding="utf-8",
+    )
+    proc_cred = _run_cli(["--memory-dir", str(cred_dir), "--as-of", "2026-12-27"])
+    assert proc_cred.returncode == 0, proc_cred.stdout
+    assert "synth-demo-0001-never-leak" not in proc_cred.stdout
+    cred_body = json.loads(proc_cred.stdout)
+    assert cred_body["draft_candidates"] == []
 
 
 def test_sqlite_connection_enforces_mode_ro_and_pragma_query_only(

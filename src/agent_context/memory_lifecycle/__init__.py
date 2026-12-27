@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from agent_context.memory_lifecycle.domain import (
+    CREDENTIAL_DENY_PATTERNS,
     DEFAULT_DENY_PATTERNS,
     DEFAULT_MIN_VERIFICATIONS,
     DEFAULT_TTL_DAYS,
@@ -14,6 +15,7 @@ from agent_context.memory_lifecycle.domain import (
     InvalidInputError,
     LifecycleAnalysis,
     LifecycleMetrics,
+    LifecycleThresholds,
     MemoryEntry,
     MemoryLifecycleError,
     RagRuling,
@@ -21,9 +23,11 @@ from agent_context.memory_lifecycle.domain import (
     analyze_memory_lifecycle,
     compute_draft_candidate_valid_rate,
     compute_stale_conflict_detection_recall,
+    contains_credential_pattern,
     detect_rag_conflicts,
     detect_stale_entries,
     extract_draft_candidates,
+    has_private_path_segment,
     parse_iso_date,
     validate_draft_markdown,
 )
@@ -37,12 +41,14 @@ from agent_context.memory_lifecycle.use_case import (
     SqliteRagRulingSource,
     analysis_to_dict,
     evaluate_lifecycle_with_fixtures,
+    load_thresholds,
     mask_paths,
     run_lifecycle_check,
     sanitize_payload,
 )
 
 __all__ = [
+    "CREDENTIAL_DENY_PATTERNS",
     "ConflictCandidate",
     "DEFAULT_DENY_PATTERNS",
     "DEFAULT_MIN_VERIFICATIONS",
@@ -55,6 +61,7 @@ __all__ = [
     "JsonMemorySource",
     "LifecycleAnalysis",
     "LifecycleMetrics",
+    "LifecycleThresholds",
     "MarkdownDirMemorySource",
     "MemoryEntry",
     "MemoryLifecycleError",
@@ -70,10 +77,13 @@ __all__ = [
     "analyze_memory_lifecycle",
     "compute_draft_candidate_valid_rate",
     "compute_stale_conflict_detection_recall",
+    "contains_credential_pattern",
     "detect_rag_conflicts",
     "detect_stale_entries",
     "evaluate_lifecycle_with_fixtures",
     "extract_draft_candidates",
+    "has_private_path_segment",
+    "load_thresholds",
     "mask_paths",
     "parse_iso_date",
     "run_lifecycle_check",
