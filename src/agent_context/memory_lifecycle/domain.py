@@ -255,6 +255,7 @@ class LifecycleAnalysis:
     stale_candidates: tuple[StaleCandidate, ...]
     conflicts: tuple[ConflictCandidate, ...]
     draft_candidates: tuple[DraftCandidate, ...]
+    excluded_sensitive_count: int = 0
 
 
 def parse_iso_date(raw: str | date | datetime | None) -> date | None:
@@ -353,6 +354,8 @@ def detect_stale_entries(
 
     candidates: list[StaleCandidate] = []
     for entry in entries:
+        if _is_sensitive_entry(entry):
+            continue
         effective_ttl = (
             entry.ttl_days
             if entry.ttl_days is not None and not isinstance(entry.ttl_days, bool) and entry.ttl_days >= 1
@@ -440,6 +443,8 @@ def detect_rag_conflicts(
 
     conflicts: list[ConflictCandidate] = []
     for entry in entries:
+        if _is_sensitive_entry(entry):
+            continue
         entry_refs = {ref for ref in (entry.doc_id, entry.entry_id) if ref}
         entry_status = entry.status.strip().lower()
 
@@ -981,10 +986,14 @@ def validate_draft_markdown(
 
 
 def has_private_path_segment(raw: str | None) -> bool:
-    """Return True if any path segment contains '.private' (fail-closed isolation)."""
+    """Return True if any path segment is '.private' (case-insensitive, fail-closed)."""
     if not raw or not isinstance(raw, str):
         return False
-    return any(".private" in part for part in re.split(r"[/\\]+", raw.strip()) if part)
+    return any(
+        part.lower() == ".private"
+        for part in re.split(r"[/\\]+", raw.strip())
+        if part
+    )
 
 
 def contains_credential_pattern(text: str) -> bool:
@@ -996,15 +1005,27 @@ def contains_credential_pattern(text: str) -> bool:
 
 
 def _entry_has_credential(entry: MemoryEntry) -> bool:
-    return any(
-        contains_credential_pattern(val)
-        for val in (
-            entry.entry_id,
-            entry.doc_id or "",
-            entry.title,
-            entry.subject,
-            entry.body,
-        )
+    text_values = (
+        entry.entry_id,
+        entry.doc_id or "",
+        entry.title,
+        entry.body,
+        entry.subject,
+        entry.status,
+        entry.stance,
+        entry.verified_on or "",
+        entry.updated_at or "",
+        *entry.supersedes,
+        *entry.tags,
+    )
+    return any(contains_credential_pattern(val) for val in text_values if val)
+
+
+def _is_sensitive_entry(entry: MemoryEntry) -> bool:
+    return (
+        has_private_path_segment(entry.entry_id)
+        or has_private_path_segment(entry.doc_id)
+        or _entry_has_credential(entry)
     )
 
 
@@ -1182,11 +1203,14 @@ def analyze_memory_lifecycle(
     deny_patterns: Sequence[str] = DEFAULT_DENY_PATTERNS,
 ) -> LifecycleAnalysis:
     """Run full read-only memory lifecycle analysis across TTL, RAG conflicts, and drafts."""
-    public_entries = tuple(
-        e
-        for e in entries
-        if not has_private_path_segment(e.entry_id) and not has_private_path_segment(e.doc_id)
-    )
+    public_entries_list: list[MemoryEntry] = []
+    excluded_sensitive_count = 0
+    for entry in entries:
+        if _is_sensitive_entry(entry):
+            excluded_sensitive_count += 1
+            continue
+        public_entries_list.append(entry)
+    public_entries = tuple(public_entries_list)
     if not public_entries:
         raise EmptySampleError("empty_sample: no local memory entries provided")
 
@@ -1222,4 +1246,5 @@ def analyze_memory_lifecycle(
         stale_candidates=stale_candidates,
         conflicts=conflicts,
         draft_candidates=draft_candidates,
+        excluded_sensitive_count=excluded_sensitive_count,
     )

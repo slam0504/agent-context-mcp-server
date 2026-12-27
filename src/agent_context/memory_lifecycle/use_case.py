@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from datetime import date
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -36,6 +37,7 @@ from agent_context.memory_lifecycle.domain import (
 )
 
 _HTTP_URL_RE = re.compile(r"https?://[^\s'\"()\[\]{}<>`]+")
+_WINDOWS_ABS_PATH_RE = re.compile(r"^[A-Za-z]:[/\\].+")
 _FAIL_CLOSED_PATH_RE = re.compile(r"(?:file:/+|(?:^|(?<=[\s'\"`:=;,]))/+).*$")
 _FAIL_CLOSED_LINE_TOKEN_RE = re.compile(
     r"(?:file:/+[^\s'\"`<>]+|(?:^|(?<=[\s'\"`:=;,]))/+[^\s'\"`<>]+)"
@@ -74,6 +76,30 @@ class RagRulingSource(Protocol):
         ...
 
 
+def _is_absolute_mask_path(raw: str) -> bool:
+    """Return True only for absolute host paths or file: URIs (never relative paths)."""
+    s = raw.strip()
+    if not s:
+        return False
+    if s.startswith("/"):
+        return len(s) > 1
+    if s.startswith("file:/"):
+        return True
+    return bool(_WINDOWS_ABS_PATH_RE.match(s))
+
+
+def is_private_filesystem_path(path: str | Path) -> bool:
+    """Return True if raw path or os.path.realpath(path) has a '.private' segment (case-insensitive)."""
+    raw_str = os.fspath(path)
+    if has_private_path_segment(raw_str):
+        return True
+    try:
+        real_str = os.path.realpath(raw_str)
+    except OSError:
+        return True
+    return has_private_path_segment(real_str)
+
+
 def _mask_single_line(
     text: str,
     *,
@@ -81,7 +107,10 @@ def _mask_single_line(
     preserve_structure: bool = False,
 ) -> str:
     cleaned = text
-    for kp in sorted({str(p) for p in known_paths if str(p)}, key=len, reverse=True):
+    abs_known_paths = {
+        str(p) for p in known_paths if _is_absolute_mask_path(str(p))
+    }
+    for kp in sorted(abs_known_paths, key=len, reverse=True):
         if kp in cleaned:
             cleaned = cleaned.replace(kp, "<path>")
 
@@ -205,6 +234,8 @@ class JsonMemorySource:
         self._path = Path(path)
 
     def load_entries(self) -> tuple[MemoryEntry, ...]:
+        if is_private_filesystem_path(self._path):
+            return ()
         if not self._path.is_file():
             raise ResourceUnavailableError("memory fixture file not found")
         try:
@@ -230,17 +261,19 @@ class MarkdownDirMemorySource:
         self._dir = Path(directory)
 
     def load_entries(self) -> tuple[MemoryEntry, ...]:
+        if is_private_filesystem_path(self._dir):
+            return ()
         if not self._dir.is_dir():
             raise ResourceUnavailableError("memory directory not found")
-        if any(".private" in part for part in self._dir.parts):
-            return ()
 
         entries: list[MemoryEntry] = []
         for md_path in sorted(self._dir.rglob("*.md")):
+            if is_private_filesystem_path(md_path):
+                continue
             if not md_path.is_file():
                 continue
             rel_path = md_path.relative_to(self._dir)
-            if any(".private" in part for part in rel_path.parts):
+            if has_private_path_segment(rel_path.as_posix()):
                 continue
             rel = rel_path.as_posix()
             try:
@@ -289,10 +322,12 @@ class SqliteRagRulingSource:
         self._path = Path(rag_db_path) if rag_db_path is not None else None
 
     def load_rulings(self) -> tuple[bool, tuple[RagRuling, ...]]:
-        if self._path is None or not self._path.is_file():
+        if self._path is None or is_private_filesystem_path(self._path):
+            return False, ()
+        if not self._path.is_file():
             return False, ()
 
-        resolved = self._path.resolve()
+        resolved = Path(os.path.realpath(os.fspath(self._path)))
         uri = f"file:{resolved}?mode=ro"
         conn: sqlite3.Connection | None = None
         try:
@@ -422,6 +457,8 @@ def evaluate_lifecycle_with_fixtures(
 
     recall_samples: list[dict[str, Any]] = []
     if labels_path is not None:
+        if is_private_filesystem_path(labels_path):
+            raise ResourceUnavailableError("labels fixture path in .private is forbidden")
         if not labels_path.is_file():
             raise ResourceUnavailableError("labels fixture file not found")
         try:
@@ -456,6 +493,8 @@ def evaluate_lifecycle_with_fixtures(
     draft_samples: list[dict[str, Any]] = []
     non_draft_doc_ids = tuple(r.doc_id for r in rulings if r.status.strip().lower() != "draft")
     if draft_fixture_path is not None:
+        if is_private_filesystem_path(draft_fixture_path):
+            raise ResourceUnavailableError("draft fixture path in .private is forbidden")
         if not draft_fixture_path.is_file():
             raise ResourceUnavailableError("draft fixture file not found")
         try:
@@ -517,6 +556,8 @@ def load_thresholds(path: Path | None = None) -> LifecycleThresholds:
     if path is None:
         return LifecycleThresholds()
     cfg_path = Path(path)
+    if is_private_filesystem_path(cfg_path):
+        raise ResourceUnavailableError("thresholds path in .private is forbidden")
     if not cfg_path.is_file():
         raise ResourceUnavailableError("thresholds file not found")
     try:
@@ -561,6 +602,8 @@ def analysis_to_dict(
     metrics: LifecycleMetrics | None = None,
     thresholds: LifecycleThresholds | None = None,
     known_paths: Sequence[str | Path] = (),
+    existing_non_draft_doc_ids: Sequence[str] = (),
+    deny_patterns: Sequence[str] = DEFAULT_DENY_PATTERNS,
 ) -> dict[str, Any]:
     """Convert analysis (and optional metrics) into a path-safe JSON-ready dictionary."""
     eff_thresholds = thresholds or LifecycleThresholds()
@@ -570,6 +613,7 @@ def analysis_to_dict(
         "as_of_date": analysis.as_of_date,
         "default_ttl_days": analysis.default_ttl_days,
         "total_entries": analysis.total_entries,
+        "excluded_sensitive_count": analysis.excluded_sensitive_count,
         "rag_available": analysis.rag_available,
         "rag_rulings_count": analysis.rag_rulings_count,
         "stale_candidates": [asdict(item) for item in analysis.stale_candidates],
@@ -592,7 +636,17 @@ def analysis_to_dict(
             "stale_conflict_detection_recall_min": eff_thresholds.stale_conflict_detection_recall,
             "draft_candidate_valid_rate_min": eff_thresholds.draft_candidate_valid_rate,
         }
-    return sanitize_payload(payload, known_paths=known_paths)
+    sanitized: dict[str, Any] = sanitize_payload(payload, known_paths=known_paths)
+    for cand in sanitized.get("draft_candidates", ()):
+        if isinstance(cand, dict) and isinstance(cand.get("markdown"), str):
+            violations = validate_draft_markdown(
+                cand["markdown"],
+                existing_non_draft_doc_ids=existing_non_draft_doc_ids,
+                deny_patterns=deny_patterns,
+            )
+            cand["violations"] = list(violations)
+            cand["passed_w001_w008"] = len(violations) == 0
+    return sanitized
 
 
 __all__ = [
@@ -608,6 +662,7 @@ __all__ = [
     "SqliteRagRulingSource",
     "analysis_to_dict",
     "evaluate_lifecycle_with_fixtures",
+    "is_private_filesystem_path",
     "load_thresholds",
     "mask_paths",
     "run_lifecycle_check",

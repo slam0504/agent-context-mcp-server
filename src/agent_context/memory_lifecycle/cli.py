@@ -35,6 +35,7 @@ from agent_context.memory_lifecycle.use_case import (
     ResourceUnavailableError,
     SqliteRagRulingSource,
     analysis_to_dict,
+    is_private_filesystem_path,
     load_thresholds,
     mask_paths,
     run_lifecycle_check,
@@ -105,6 +106,8 @@ def _error_payload(code: str, message: str, *, known_paths: Sequence[str | Path]
 
 
 def _load_json_samples(path: Path, label: str) -> list[dict[str, Any]]:
+    if is_private_filesystem_path(path):
+        raise ResourceUnavailableError(f"{label} path in .private is forbidden")
     if not path.is_file():
         raise ResourceUnavailableError(f"{label} file not found")
     try:
@@ -169,8 +172,11 @@ def run(
         parsed.thresholds,
     ):
         if opt_path is not None:
-            known_paths.append(opt_path)
-            known_paths.append(opt_path.resolve())
+            if opt_path.is_absolute():
+                known_paths.append(opt_path)
+            resolved_opt = opt_path.resolve()
+            if resolved_opt.is_absolute():
+                known_paths.append(resolved_opt)
 
     as_of_str = parsed.as_of if parsed.as_of is not None else date.today().isoformat()
     if parse_iso_date(as_of_str) is None:
@@ -212,6 +218,15 @@ def run(
 
         metrics_block: dict[str, Any] = {}
         ok = True
+        non_draft_doc_ids = tuple(
+            r.doc_id for r in rulings if r.status.strip().lower() != "draft"
+        )
+        payload = analysis_to_dict(
+            analysis,
+            thresholds=eff_thresholds if parsed.thresholds is not None else None,
+            known_paths=known_paths,
+            existing_non_draft_doc_ids=non_draft_doc_ids,
+        )
 
         if parsed.labels_fixture is not None:
             label_rows = _load_json_samples(parsed.labels_fixture, "labels_fixture")
@@ -242,9 +257,6 @@ def run(
 
         if parsed.draft_fixture is not None:
             draft_rows = _load_json_samples(parsed.draft_fixture, "draft_fixture")
-            non_draft_doc_ids = tuple(
-                r.doc_id for r in rulings if r.status.strip().lower() != "draft"
-            )
             draft_samples: list[dict[str, Any]] = []
             for idx, row in enumerate(draft_rows):
                 cand_id = str(row.get("candidate_id") or "").strip()
@@ -273,10 +285,10 @@ def run(
         elif parsed.labels_fixture is not None:
             cand_samples = [
                 {
-                    "candidate_id": cand.candidate_id,
-                    "passed_w001_w008": cand.passed_w001_w008,
+                    "candidate_id": cand["candidate_id"],
+                    "passed_w001_w008": cand["passed_w001_w008"],
                 }
-                for cand in analysis.draft_candidates
+                for cand in payload["draft_candidates"]
             ]
             valid_rate, valid_count, total_count = compute_draft_candidate_valid_rate(cand_samples)
             metrics_block["draft_candidate_valid_rate"] = valid_rate
@@ -285,11 +297,6 @@ def run(
             if valid_rate < eff_thresholds.draft_candidate_valid_rate:
                 ok = False
 
-        payload = analysis_to_dict(
-            analysis,
-            thresholds=eff_thresholds if (metrics_block or parsed.thresholds is not None) else None,
-            known_paths=known_paths,
-        )
         if metrics_block:
             payload["metrics"] = metrics_block
             payload["thresholds"] = {

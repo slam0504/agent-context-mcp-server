@@ -38,9 +38,11 @@ from agent_context.memory_lifecycle import (
     detect_stale_entries,
     evaluate_lifecycle_with_fixtures,
     extract_draft_candidates,
+    mask_paths,
     run_lifecycle_check,
     validate_draft_markdown,
 )
+from agent_context.memory_lifecycle.domain import analyze_memory_lifecycle
 from agent_context.workflow_adapter import contract
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -613,7 +615,7 @@ def test_private_dir_and_synthetic_credentials_fail_closed(tmp_path: Path) -> No
         f"---\ndoc_id: d-pem\nstatus: draft\n---\n\n{synth_pem}\n"
     )
 
-    # 4. CLI on public file with synthetic api_key refuses draft generation without leaking plaintext
+    # 4. CLI on public dir with ONLY synthetic api_key fails closed (exit 1, EMPTY_SAMPLE, zero leak)
     cred_dir = tmp_path / "cred_public_dir"
     cred_dir.mkdir()
     (cred_dir / "leak-attempt.md").write_text(
@@ -622,10 +624,213 @@ def test_private_dir_and_synthetic_credentials_fail_closed(tmp_path: Path) -> No
         encoding="utf-8",
     )
     proc_cred = _run_cli(["--memory-dir", str(cred_dir), "--as-of", "2026-12-27"])
-    assert proc_cred.returncode == 0, proc_cred.stdout
+    assert proc_cred.returncode == 1, proc_cred.stdout
     assert "synth-demo-0001-never-leak" not in proc_cred.stdout
-    cred_body = json.loads(proc_cred.stdout)
-    assert cred_body["draft_candidates"] == []
+    assert "pub-cred-01" not in proc_cred.stdout
+    assert json.loads(proc_cred.stdout)["error"]["code"] == "EMPTY_SAMPLE"
+
+    # 5. Mixed dir (clean entry + expired credential entry) excludes credential at entry & counts anonymously
+    (cred_dir / "clean-public.md").write_text(
+        "---\nentry_id: pub-clean-01\ntitle: Clean rule\nstatus: active\nverified_on: 2026-12-20\n"
+        "verification_count: 3\nverified_passed: true\n---\n\nAlways keep mode=ro.\n",
+        encoding="utf-8",
+    )
+    proc_mixed_cred = _run_cli(["--memory-dir", str(cred_dir), "--as-of", "2026-12-27"])
+    assert proc_mixed_cred.returncode == 0, proc_mixed_cred.stdout
+    assert "synth-demo-0001-never-leak" not in proc_mixed_cred.stdout
+    assert "pub-cred-01" not in proc_mixed_cred.stdout
+    mixed_cred_body = json.loads(proc_mixed_cred.stdout)
+    assert mixed_cred_body["total_entries"] == 1
+    assert mixed_cred_body["excluded_sensitive_count"] == 1
+    assert [d["source_entry_ids"][0] for d in mixed_cred_body["draft_candidates"]] == ["pub-clean-01"]
+
+
+def test_relative_rag_db_path_draft_does_not_corrupt_draft_markdown() -> None:
+    assert mask_paths("status: draft", known_paths=["draft", Path("draft")]) == "status: draft"
+
+    proc = _run_cli(
+        [
+            "--memory-fixture",
+            str(FIXTURE_DIR / "memory_entries.json"),
+            "--as-of",
+            "2026-12-27",
+            "--rag-db",
+            "draft",
+        ]
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _LOCAL_USERS_PREFIX not in proc.stdout
+    assert str(Path.home()) not in proc.stdout
+
+    body = json.loads(proc.stdout)
+    assert body["ok"] is True
+    assert len(body["draft_candidates"]) > 0
+    for cand in body["draft_candidates"]:
+        md = cand["markdown"]
+        assert "status: draft" in md
+        assert "status: <path>" not in md
+        assert cand["passed_w001_w008"] is True
+        assert cand["violations"] == []
+        assert validate_draft_markdown(md) == ()
+
+
+def test_credential_in_expired_entry_id_excluded_before_analysis(tmp_path: Path) -> None:
+    synth_id = "api_key=SYNTHETIC_AUDIT_ONLY_1234"
+    expired_cred = MemoryEntry(
+        entry_id=synth_id,
+        title="Expired cred entry",
+        body="Old note",
+        verified_on="2025-01-01",
+    )
+    clean_fresh = MemoryEntry(
+        entry_id="clean-fresh-01",
+        title="Clean note",
+        body="Safe text",
+        verified_on="2026-12-20",
+        verification_count=3,
+        verified_passed=True,
+    )
+
+    # Direct domain functions exclude sensitive entries
+    assert detect_stale_entries((expired_cred,), as_of="2026-12-27") == ()
+    with pytest.raises(EmptySampleError):
+        analyze_memory_lifecycle((expired_cred,), as_of="2026-12-27")
+
+    analysis = analyze_memory_lifecycle((expired_cred, clean_fresh), as_of="2026-12-27")
+    assert analysis.total_entries == 1
+    assert analysis.excluded_sensitive_count == 1
+    assert analysis.stale_candidates == ()
+    assert analysis.conflicts == ()
+
+    # CLI end-to-end check with JSON fixture
+    fixture_path = tmp_path / "cred_id_entries.json"
+    fixture_path.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "entry_id": synth_id,
+                        "title": "Expired cred entry",
+                        "body": "Old note",
+                        "verified_on": "2025-01-01",
+                    },
+                    {
+                        "entry_id": "clean-fresh-01",
+                        "title": "Clean note",
+                        "body": "Safe text",
+                        "verified_on": "2026-12-20",
+                        "verification_count": 3,
+                        "verified_passed": True,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    proc = _run_cli(["--memory-fixture", str(fixture_path), "--as-of", "2026-12-27"])
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "SYNTHETIC_AUDIT_ONLY_1234" not in proc.stdout
+    body = json.loads(proc.stdout)
+    assert body["total_entries"] == 1
+    assert body["excluded_sensitive_count"] == 1
+    assert body["stale_candidates"] == []
+    assert body["conflicts"] == []
+    assert [d["source_entry_ids"][0] for d in body["draft_candidates"]] == ["clean-fresh-01"]
+
+
+def test_private_json_source_and_symlink_to_private_refused_before_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret_marker = "SYNTHETIC_PRIVATE_BODY_NEVER_READ_9876"
+
+    # 1. .private/entries.json and .PRIVATE/entries.json refused without opening
+    priv_json_paths: list[Path] = []
+    for idx, dirname in enumerate((".private", ".PRIVATE")):
+        priv_dir = tmp_path / f"case_{idx}" / dirname
+        priv_dir.mkdir(parents=True)
+        priv_json = priv_dir / "entries.json"
+        priv_json_paths.append(priv_json)
+        priv_json.write_text(
+            json.dumps(
+                {
+                    "entries": [
+                        {
+                            "entry_id": "plain-id",
+                            "title": "Plain title",
+                            "body": secret_marker,
+                            "verified_on": "2026-12-20",
+                            "verification_count": 4,
+                            "verified_passed": True,
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc = _run_cli(["--memory-fixture", str(priv_json), "--as-of", "2026-12-27"])
+        assert proc.returncode == 1, proc.stdout
+        assert secret_marker not in proc.stdout
+        assert "plain-id" not in proc.stdout
+        assert json.loads(proc.stdout)["error"]["code"] == "EMPTY_SAMPLE"
+
+    # 2. Real symlink alias.md -> .private/note.md refused without opening
+    sym_root = tmp_path / "sym_mem_dir"
+    sym_priv = sym_root / ".private"
+    sym_priv.mkdir(parents=True)
+    priv_note = sym_priv / "note.md"
+    priv_note.write_text(
+        f"---\nentry_id: hidden-note\ntitle: Hidden\nstatus: active\nverified_on: 2026-12-20\n"
+        f"verification_count: 5\nverified_passed: true\n---\n\n{secret_marker}\n",
+        encoding="utf-8",
+    )
+    alias_md = sym_root / "alias.md"
+    os.symlink(priv_note, alias_md)
+
+    # Verify read_text is NEVER invoked on alias_md or priv_note
+    opened_paths: list[Path] = []
+    real_read_text = Path.read_text
+
+    def _spy_read_text(self: Path, *args, **kwargs) -> str:
+        opened_paths.append(self)
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _spy_read_text)
+    assert MarkdownDirMemorySource(sym_root).load_entries() == ()
+    for priv_json in priv_json_paths:
+        assert JsonMemorySource(priv_json).load_entries() == ()
+    assert opened_paths == [], f"Private file or symlink was opened: {opened_paths}"
+    monkeypatch.undo()
+
+    # CLI on symlink-only dir -> exit 1, EMPTY_SAMPLE, zero leak
+    proc_sym_only = _run_cli(["--memory-dir", str(sym_root), "--as-of", "2026-12-27"])
+    assert proc_sym_only.returncode == 1, proc_sym_only.stdout
+    assert secret_marker not in proc_sym_only.stdout
+    assert "hidden-note" not in proc_sym_only.stdout
+    assert json.loads(proc_sym_only.stdout)["error"]["code"] == "EMPTY_SAMPLE"
+
+    # CLI on mixed dir (public note + symlink alias.md -> .private/note.md) -> exit 0, zero leak
+    (sym_root / "public.md").write_text(
+        "---\nentry_id: pub-safe-01\ntitle: Public safe\nstatus: active\nverified_on: 2026-12-20\n"
+        "verification_count: 3\nverified_passed: true\n---\n\nSafe content.\n",
+        encoding="utf-8",
+    )
+    proc_sym_mixed = _run_cli(["--memory-dir", str(sym_root), "--as-of", "2026-12-27"])
+    assert proc_sym_mixed.returncode == 0, proc_sym_mixed.stdout
+    assert secret_marker not in proc_sym_mixed.stdout
+    assert "hidden-note" not in proc_sym_mixed.stdout
+    mixed_body = json.loads(proc_sym_mixed.stdout)
+    assert mixed_body["total_entries"] == 1
+    assert [d["source_entry_ids"][0] for d in mixed_body["draft_candidates"]] == ["pub-safe-01"]
+
+    # 3. --rag-db pointing to .private/rag.sqlite (or symlink to it) is refused without opening SQLite
+    priv_db_dir = tmp_path / "db_priv" / ".private"
+    priv_db_dir.mkdir(parents=True)
+    priv_db = priv_db_dir / "rag.sqlite"
+    shutil.copy2(FIXTURE_DIR / "rag.sqlite", priv_db)
+    sym_db = tmp_path / "db_priv" / "public_rag.sqlite"
+    os.symlink(priv_db, sym_db)
+    assert SqliteRagRulingSource(priv_db).load_rulings() == (False, ())
+    assert SqliteRagRulingSource(sym_db).load_rulings() == (False, ())
 
 
 def test_sqlite_connection_enforces_mode_ro_and_pragma_query_only(
