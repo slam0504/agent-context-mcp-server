@@ -1,0 +1,55 @@
+{
+  "metric": "draft_candidate_valid_rate",
+  "samples": [
+    {
+      "candidate_id": "cand-01",
+      "expected_valid": true,
+      "markdown": "---\ndoc_id: draft-low-01\nstatus: draft\n---\n\nValid.\n"
+    },
+    {
+      "candidate_id": "cand-02",
+      "expected_valid": true,
+      "markdown": "---\ndoc_id: draft-low-02\nstatus: draft\n---\n\nValid.\n"
+    },
+    {
+      "candidate_id": "cand-03",
+      "expected_valid": true,
+      "markdown": "---\ndoc_id: draft-low-03\nstatus: draft\n---\n\nValid.\n"
+    },
+    {
+      "candidate_id": "cand-04",
+      "expected_valid": true,
+      "markdown": "---\ndoc_id: draft-low-04\nstatus: draft\n---\n\nValid.\n"
+    },
+    {
+      "candidate_id": "cand-05",
+      "expected_valid": true,
+      "markdown": "---\ndoc_id: draft-low-05\nstatus: draft\n---\n\nValid.\n"
+    },
+    {
+      "candidate_id": "cand-06",
+      "expected_valid": true,
+      "markdown": "---\ndoc_id: draft-low-06\nstatus: draft\n---\n\nValid.\n"
+    },
+    {
+      "candidate_id": "cand-07",
+      "expected_valid": true,
+      "markdown": "---\ndoc_id: draft-low-07\nstatus: draft\n---\n\nValid.\n"
+    },
+    {
+      "candidate_id": "cand-08",
+      "expected_valid": true,
+      "markdown": "---\ndoc_id: draft-low-08\nstatus: draft\n---\n\nValid.\n"
+    },
+    {
+      "candidate_id": "cand-09-bad-w002",
+      "expected_valid": false,
+      "markdown": "---\ndoc_id: draft-low-09\nstatus: approved\n---\n\nInvalid status.\n"
+    },
+    {
+      "candidate_id": "cand-10-bad-w007",
+      "expected_valid": false,
+      "markdown": "---\ndoc_id: draft-low-10\nstatus: draft\n---\n\nContains https://example.com URL.\n"
+    }
+  ]
+}

@@ -1,0 +1,175 @@
+{
+  "as_of_date": "2026-12-27",
+  "default_ttl_days": 90,
+  "samples": [
+    {
+      "entry_id": "mem-stale-verified-01",
+      "title": "Old deployment checklist",
+      "subject": "deploy-checklist",
+      "body": "Run legacy deploy script manually after tagging.",
+      "status": "active",
+      "verified_on": "2026-06-01",
+      "updated_at": "2026-06-01",
+      "verification_count": 1,
+      "verified_passed": true
+    },
+    {
+      "entry_id": "mem-stale-updated-fallback-02",
+      "title": "Cache warmup note",
+      "subject": "cache-warmup",
+      "body": "Warm up cache via fallback cron before traffic spike.",
+      "status": "active",
+      "verified_on": null,
+      "updated_at": "2026-09-01",
+      "verification_count": 1,
+      "verified_passed": true
+    },
+    {
+      "entry_id": "mem-boundary-expired-91d-03",
+      "title": "Boundary 91-day entry",
+      "subject": "ttl-boundary-91",
+      "body": "Verified 91 days before 2026-12-27.",
+      "status": "active",
+      "verified_on": "2026-09-27",
+      "verification_count": 1,
+      "verified_passed": true
+    },
+    {
+      "entry_id": "mem-boundary-fresh-90d-04",
+      "title": "Boundary 90-day entry",
+      "subject": "ttl-boundary-90",
+      "body": "Verified exactly 90 days before 2026-12-27.",
+      "status": "active",
+      "verified_on": "2026-09-28",
+      "verification_count": 1,
+      "verified_passed": true
+    },
+    {
+      "entry_id": "mem-explicit-stale-05",
+      "title": "Deprecated retry workaround",
+      "subject": "retry-workaround",
+      "body": "Use old exponential backoff override.",
+      "status": "stale",
+      "verified_on": "2026-12-20",
+      "verification_count": 1,
+      "verified_passed": false
+    },
+    {
+      "entry_id": "mem-missing-date-06",
+      "title": "Undated scratch note",
+      "subject": "undated-note",
+      "body": "Unverified note without timestamps.",
+      "status": "active",
+      "verified_on": null,
+      "updated_at": null,
+      "verification_count": 0,
+      "verified_passed": false
+    },
+    {
+      "entry_id": "mem-conflict-superseded-07",
+      "title": "Legacy single-corpus rebuild note",
+      "subject": "corpus-rebuild-policy",
+      "doc_id": "rul-001",
+      "body": "Rebuild overwrites non-target corpora by default.",
+      "status": "active",
+      "verified_on": "2026-12-15",
+      "verification_count": 2,
+      "verified_passed": true
+    },
+    {
+      "entry_id": "mem-conflict-status-08",
+      "title": "Direct writeback note",
+      "subject": "rag-writeback-approval",
+      "doc_id": "rul-003",
+      "body": "Drafts can be promoted directly without queue.",
+      "status": "active",
+      "verified_on": "2026-12-18",
+      "verification_count": 2,
+      "verified_passed": true
+    },
+    {
+      "entry_id": "mem-conflict-stance-09",
+      "title": "L0 gate delegation note",
+      "subject": "l0-gate-delegation",
+      "body": "Allow delegating L0 deterministic gates to MCTS search.",
+      "status": "active",
+      "stance": "allow",
+      "verified_on": "2026-12-19",
+      "verification_count": 2,
+      "verified_passed": true
+    },
+    {
+      "entry_id": "mem-conflict-polarity-10",
+      "title": "Auto hint shipping default",
+      "subject": "auto-hint-default-mode",
+      "body": "Enable auto_hint mode on by default in production configs.",
+      "status": "active",
+      "verified_on": "2026-12-20",
+      "verification_count": 2,
+      "verified_passed": true
+    },
+    {
+      "entry_id": "mem-conflict-edge-superseded-11",
+      "title": "Older threshold sync rule",
+      "subject": "threshold-sync",
+      "doc_id": "rul-006",
+      "body": "Keep independent threshold constants per script.",
+      "status": "active",
+      "verified_on": "2026-12-21",
+      "verification_count": 1,
+      "verified_passed": true
+    },
+    {
+      "entry_id": "mem-fresh-aligned-12",
+      "title": "Read-only SQLite URI rule",
+      "subject": "sqlite-readonly-uri",
+      "body": "Always open SQLite with mode=ro and PRAGMA query_only=ON during read-only checks.",
+      "status": "active",
+      "stance": "require",
+      "verified_on": "2026-12-22",
+      "verification_count": 4,
+      "verified_passed": true
+    },
+    {
+      "entry_id": "mem-fresh-aligned-13",
+      "title": "Empty sample fail-closed rule",
+      "subject": "empty-sample-fail-closed",
+      "body": "Reject empty sample sets with exit code 1 rather than reporting 100 percent.",
+      "status": "active",
+      "stance": "forbid",
+      "verified_on": "2026-12-23",
+      "verification_count": 3,
+      "verified_passed": true
+    },
+    {
+      "entry_id": "mem-fresh-lowfreq-14",
+      "title": "Single-run observation",
+      "subject": "single-run-note",
+      "body": "Observed once during local check; needs more runs before drafting.",
+      "status": "active",
+      "verified_on": "2026-12-24",
+      "verification_count": 1,
+      "verified_passed": true
+    },
+    {
+      "entry_id": "mem-fresh-unverified-15",
+      "title": "Unverified hypothesis",
+      "subject": "unverified-hypothesis",
+      "body": "Needs automated test verification.",
+      "status": "active",
+      "verified_on": "2026-12-25",
+      "verification_count": 3,
+      "verified_passed": false
+    },
+    {
+      "entry_id": "mem-fresh-draft-candidate-16",
+      "title": "AST zero IO check for domain layer",
+      "subject": "domain-ast-purity",
+      "body": "Validate domain.py imports with ast.parse to guarantee zero OS or SQLite coupling.",
+      "status": "active",
+      "verified_on": "2026-12-26",
+      "verification_count": 5,
+      "verified_passed": true
+    }
+  ]
+}
