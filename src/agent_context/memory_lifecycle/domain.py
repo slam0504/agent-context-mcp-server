@@ -452,6 +452,7 @@ def detect_rag_conflicts(
         if _is_sensitive_entry(entry):
             continue
         entry_refs = {ref for ref in (entry.doc_id, entry.entry_id) if ref}
+        linked_ids = {entry.doc_id} if entry.doc_id else set()
         entry_status = entry.status.strip().lower()
 
         for ruling in rulings:
@@ -501,8 +502,12 @@ def detect_rag_conflicts(
             if not _subjects_match(entry, ruling):
                 continue
 
-            # 2. Status mismatch: local memory is active while RAG ruling is superseded/deprecated.
+            # 2. Status mismatch: local memory is active while RAG ruling is inactive.
+            #    A rejected proposal only invalidates memories explicitly linked to its doc_id,
+            #    not sibling active memories on the same subject linked to an approved ruling.
             if entry_status == "active" and ruling_status in _INACTIVE_RULING_STATUSES:
+                if ruling_status == "rejected" and ruling.doc_id not in linked_ids:
+                    continue
                 conflicts.append(
                     ConflictCandidate(
                         entry_id=entry.entry_id,

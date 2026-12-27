@@ -219,6 +219,8 @@ def test_unapproved_supersedes_ignored_and_approved_triggers_demote(tmp_path: Pa
     for unapproved_status, proposal_subject in (
         ("draft", "rule-subject"),
         ("DRAFT", "rule-subject"),
+        ("rejected", "rule-subject"),
+        ("Rejected", "rule-subject"),
         ("rejected", "rejected-proposal-subject"),
     ):
         unapproved_new = RagRuling(
@@ -391,6 +393,82 @@ def test_unapproved_supersedes_ignored_and_approved_triggers_demote(tmp_path: Pa
         assert all(c.conflict_type == "superseded_by_ruling" for c in check_approved.conflicts)
         assert all(c.recommended_action == "demote" for c in check_approved.conflicts)
         assert check_approved.draft_candidates == ()
+
+
+def test_rejected_proposal_same_subject_ignored_while_linked_rejected_demotes() -> None:
+    linked_old_entry = MemoryEntry(
+        entry_id="mem-old-rule",
+        title="Existing approved rule note",
+        body="Follow old-rule deterministic validation.",
+        subject="rule-subject",
+        doc_id="old-rule",
+        status="active",
+        verified_on="2026-12-20",
+        verification_count=3,
+        verified_passed=True,
+    )
+    old_approved = RagRuling(
+        project="ai-agent-loop",
+        doc_id="old-rule",
+        title="Old rule",
+        document_type="ruling",
+        status="approved",
+        subject="rule-subject",
+    )
+    same_subject_rejected = RagRuling(
+        project="ai-agent-loop",
+        doc_id="new-rule",
+        title="Rejected proposal on same subject",
+        document_type="ruling",
+        status="rejected",
+        subject="rule-subject",
+    )
+
+    analysis_same_subject = analyze_memory_lifecycle(
+        (linked_old_entry,),
+        (old_approved, same_subject_rejected),
+        as_of="2026-12-27",
+        rag_available=True,
+    )
+    assert analysis_same_subject.conflicts == ()
+    assert analysis_same_subject.stale_candidates == ()
+    assert [d.source_entry_ids[0] for d in analysis_same_subject.draft_candidates] == [
+        "mem-old-rule"
+    ]
+    assert analysis_same_subject.draft_candidates[0].passed_w001_w008 is True
+
+    linked_rejected_entry = MemoryEntry(
+        entry_id="mem-rejected-rule",
+        title="Note citing rejected ruling",
+        body="Follow rejected-rule approach.",
+        subject="rule-subject",
+        doc_id="rejected-rule",
+        status="active",
+        verified_on="2026-12-20",
+        verification_count=3,
+        verified_passed=True,
+    )
+    rejected_ruling = RagRuling(
+        project="ai-agent-loop",
+        doc_id="rejected-rule",
+        title="Rejected ruling",
+        document_type="ruling",
+        status="rejected",
+        subject="rule-subject",
+    )
+
+    analysis_linked_rejected = analyze_memory_lifecycle(
+        (linked_rejected_entry,),
+        (rejected_ruling,),
+        as_of="2026-12-27",
+        rag_available=True,
+    )
+    assert len(analysis_linked_rejected.conflicts) == 1
+    assert analysis_linked_rejected.conflicts[0].entry_id == "mem-rejected-rule"
+    assert analysis_linked_rejected.conflicts[0].rag_doc_id == "rejected-rule"
+    assert analysis_linked_rejected.conflicts[0].conflict_type == "status_conflict"
+    assert analysis_linked_rejected.conflicts[0].recommended_action == "demote"
+    assert analysis_linked_rejected.draft_candidates == ()
 
 
 def test_w001_w008_draft_validation_and_extraction() -> None:
