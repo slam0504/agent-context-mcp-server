@@ -503,10 +503,11 @@ def detect_rag_conflicts(
                 continue
 
             # 2. Status mismatch: local memory is active while RAG ruling is inactive.
-            #    A rejected proposal only invalidates memories explicitly linked to its doc_id,
-            #    not sibling active memories on the same subject linked to an approved ruling.
+            #    Rejected proposals only invalidate explicitly linked memories, and when a memory
+            #    is explicitly linked (entry.doc_id), historical inactive rulings on the same subject
+            #    must not demote it unless the memory links directly to that inactive ruling.
             if entry_status == "active" and ruling_status in _INACTIVE_RULING_STATUSES:
-                if ruling_status == "rejected" and ruling.doc_id not in linked_ids:
+                if (ruling_status == "rejected" or linked_ids) and ruling.doc_id not in linked_ids:
                     continue
                 conflicts.append(
                     ConflictCandidate(

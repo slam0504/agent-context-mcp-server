@@ -471,6 +471,73 @@ def test_rejected_proposal_same_subject_ignored_while_linked_rejected_demotes() 
     assert analysis_linked_rejected.draft_candidates == ()
 
 
+def test_linked_approved_ruling_not_demoted_by_historical_inactive_rulings() -> None:
+    rag_src = SqliteRagRulingSource(FIXTURE_DIR / "rag.sqlite")
+    available, rulings = rag_src.load_rulings()
+    assert available is True
+
+    by_doc = {r.doc_id: r for r in rulings}
+    assert by_doc["rul-001"].status == "superseded"
+    assert by_doc["rul-002"].status == "approved"
+    assert "rul-001" in by_doc["rul-002"].supersedes
+
+    linked_new_entry = MemoryEntry(
+        entry_id="mem-linked-approved-rul-002",
+        title="Multi-corpus safe rebuild",
+        body="Preserve all existing corpora using SQLite manifest.",
+        subject="corpus-rebuild-policy",
+        doc_id="rul-002",
+        status="active",
+        verified_on="2026-12-20",
+        verification_count=3,
+        verified_passed=True,
+    )
+
+    analysis = analyze_memory_lifecycle(
+        (linked_new_entry,),
+        rulings,
+        as_of="2026-12-27",
+        rag_available=True,
+    )
+    assert analysis.conflicts == ()
+    assert analysis.stale_candidates == ()
+    assert [d.source_entry_ids[0] for d in analysis.draft_candidates] == [
+        "mem-linked-approved-rul-002"
+    ]
+    assert analysis.draft_candidates[0].passed_w001_w008 is True
+
+    # Deprecated / archived historical rulings on the same subject must also not demote rul-002
+    extra_inactive = (
+        *rulings,
+        RagRuling(
+            project="ai-agent-loop",
+            doc_id="rul-000-deprecated",
+            title="Legacy deprecated rebuild",
+            document_type="ruling",
+            status="deprecated",
+            subject="corpus-rebuild-policy",
+        ),
+        RagRuling(
+            project="ai-agent-loop",
+            doc_id="rul-000-archived",
+            title="Legacy archived rebuild",
+            document_type="ruling",
+            status="archived",
+            subject="corpus-rebuild-policy",
+        ),
+    )
+    analysis_extra = analyze_memory_lifecycle(
+        (linked_new_entry,),
+        extra_inactive,
+        as_of="2026-12-27",
+        rag_available=True,
+    )
+    assert analysis_extra.conflicts == ()
+    assert [d.source_entry_ids[0] for d in analysis_extra.draft_candidates] == [
+        "mem-linked-approved-rul-002"
+    ]
+
+
 def test_w001_w008_draft_validation_and_extraction() -> None:
     valid_md = "---\ndoc_id: draft-001\nstatus: draft\ntitle: Clean rule\n---\n\nBody text.\n"
     assert validate_draft_markdown(valid_md) == ()
