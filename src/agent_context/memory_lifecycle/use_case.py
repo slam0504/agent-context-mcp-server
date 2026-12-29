@@ -454,12 +454,18 @@ def run_lifecycle_check(
     as_of: str | date,
     default_ttl_days: int = DEFAULT_TTL_DAYS,
     min_verification_count: int = DEFAULT_MIN_VERIFICATIONS,
+    preloaded_rulings: tuple[bool, Sequence[RagRuling]] | None = None,
 ) -> LifecycleAnalysis:
-    """Execute read-only memory lifecycle analysis using injected sources."""
+    """Execute read-only memory lifecycle analysis using injected sources or preloaded rulings."""
     entries = memory_source.load_entries()
-    rag_available, rulings = (
-        rag_source.load_rulings() if rag_source is not None else (False, ())
-    )
+    if preloaded_rulings is not None:
+        raw_available, raw_rulings = preloaded_rulings
+        rag_available = bool(raw_available)
+        rulings = tuple(raw_rulings)
+    elif rag_source is not None:
+        rag_available, rulings = rag_source.load_rulings()
+    else:
+        rag_available, rulings = False, ()
     return analyze_memory_lifecycle(
         entries,
         rulings,
@@ -642,7 +648,7 @@ def analysis_to_dict(
         "default_ttl_days": analysis.default_ttl_days,
         "total_entries": analysis.total_entries,
         "excluded_sensitive_count": analysis.excluded_sensitive_count,
-        "rag_available": analysis.rag_available,
+        "rag_available": bool(analysis.rag_available),
         "rag_rulings_count": analysis.rag_rulings_count,
         "stale_candidates": [asdict(item) for item in analysis.stale_candidates],
         "conflicts": [asdict(item) for item in analysis.conflicts],
