@@ -207,13 +207,14 @@ def run(
 
     try:
         eff_thresholds = load_thresholds(parsed.thresholds)
-        _, rulings = rag_source.load_rulings()
+        rag_available, rulings = rag_source.load_rulings()
         analysis = run_lifecycle_check(
             memory_source,
             rag_source,
             as_of=as_of_str,
             default_ttl_days=parsed.ttl_days,
             min_verification_count=parsed.min_verifications,
+            preloaded_rulings=(rag_available, rulings),
         )
 
         metrics_block: dict[str, Any] = {}

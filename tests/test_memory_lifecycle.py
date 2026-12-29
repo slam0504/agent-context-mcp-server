@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -32,6 +33,7 @@ from agent_context.memory_lifecycle import (
     MemoryEntry,
     RagRuling,
     SqliteRagRulingSource,
+    analysis_to_dict,
     compute_draft_candidate_valid_rate,
     compute_stale_conflict_detection_recall,
     detect_rag_conflicts,
@@ -42,6 +44,7 @@ from agent_context.memory_lifecycle import (
     run_lifecycle_check,
     validate_draft_markdown,
 )
+from agent_context.memory_lifecycle import cli as lifecycle_cli
 from agent_context.memory_lifecycle.domain import analyze_memory_lifecycle
 from agent_context.workflow_adapter import contract
 
@@ -1291,3 +1294,188 @@ def test_workflow_contract_and_auto_hint_off_remain_intact() -> None:
     settings = _parse_auto_hint(raw.get("auto_hint"), example_cfg.name)
     assert settings.mode == "off"
     assert settings.log_prompt_text is False
+
+
+# (g) M8: Single read-only RAG DB load per CLI run() & backward-compatible use_case API
+def test_cli_run_loads_rag_db_once_and_preserves_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _CountingRagSource:
+        def __init__(self, rag_db_path: Path | None) -> None:
+            self._inner = SqliteRagRulingSource(rag_db_path)
+            self.load_calls = 0
+
+        def load_rulings(self) -> tuple[bool, tuple[RagRuling, ...]]:
+            self.load_calls += 1
+            return self._inner.load_rulings()
+
+    created_sources: list[_CountingRagSource] = []
+
+    def _make_counting_source(rag_db_path: Path | None) -> _CountingRagSource:
+        src = _CountingRagSource(rag_db_path)
+        created_sources.append(src)
+        return src
+
+    monkeypatch.setattr(lifecycle_cli, "SqliteRagRulingSource", _make_counting_source)
+
+    # 1. rag_available=True: single load, identical conflicts/draft_candidates/non_draft_doc_ids
+    mem_src = JsonMemorySource(FIXTURE_DIR / "memory_entries.json")
+    direct_rag = SqliteRagRulingSource(FIXTURE_DIR / "rag.sqlite")
+    direct_available, direct_rulings = direct_rag.load_rulings()
+    assert direct_available is True
+    direct_non_draft_ids = tuple(
+        r.doc_id for r in direct_rulings if r.status.strip().lower() != "draft"
+    )
+    assert len(direct_non_draft_ids) > 0
+    expected_analysis = run_lifecycle_check(
+        mem_src,
+        direct_rag,
+        as_of="2026-12-27",
+        default_ttl_days=90,
+        min_verification_count=2,
+    )
+    expected_payload = analysis_to_dict(
+        expected_analysis,
+        existing_non_draft_doc_ids=direct_non_draft_ids,
+    )
+
+    out_true = io.StringIO()
+    rc_true = lifecycle_cli.run(
+        [
+            "--memory-fixture",
+            str(FIXTURE_DIR / "memory_entries.json"),
+            "--rag-db",
+            str(FIXTURE_DIR / "rag.sqlite"),
+            "--as-of",
+            "2026-12-27",
+        ],
+        stdout=out_true,
+    )
+    assert rc_true == 0
+    assert len(created_sources) == 1
+    assert created_sources[0].load_calls == 1
+
+    body_true = json.loads(out_true.getvalue())
+    assert body_true["rag_available"] is True
+    assert type(body_true["rag_available"]) is bool
+    assert len(body_true["conflicts"]) > 0
+    assert len(body_true["draft_candidates"]) == 4
+    assert body_true == expected_payload
+
+    # 2. non_draft_doc_ids from the single load still catches W004 collision in --draft-fixture
+    colliding_doc_id = direct_non_draft_ids[0]
+    draft_fixture = tmp_path / "colliding_draft.json"
+    draft_fixture.write_text(
+        json.dumps(
+            {
+                "samples": [
+                    {
+                        "candidate_id": "cand-w004",
+                        "markdown": f"---\ndoc_id: {colliding_doc_id}\nstatus: draft\n---\n\nBody.\n",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    created_sources.clear()
+    out_w004 = io.StringIO()
+    rc_w004 = lifecycle_cli.run(
+        [
+            "--memory-fixture",
+            str(FIXTURE_DIR / "memory_entries.json"),
+            "--rag-db",
+            str(FIXTURE_DIR / "rag.sqlite"),
+            "--as-of",
+            "2026-12-27",
+            "--draft-fixture",
+            str(draft_fixture),
+        ],
+        stdout=out_w004,
+    )
+    assert rc_w004 == 1
+    assert len(created_sources) == 1
+    assert created_sources[0].load_calls == 1
+    body_w004 = json.loads(out_w004.getvalue())
+    assert body_w004["rag_available"] is True
+    assert body_w004["metrics"]["draft_valid_count"] == 0
+    assert body_w004["metrics"]["draft_total_count"] == 1
+
+    # 3. rag_available=False: single load, identical degraded output
+    missing_rag = tmp_path / "missing-rag.sqlite"
+    expected_degraded = analysis_to_dict(
+        run_lifecycle_check(
+            MarkdownDirMemorySource(FIXTURE_DIR / "local_memory_dir"),
+            SqliteRagRulingSource(missing_rag),
+            as_of="2026-12-27",
+        )
+    )
+    created_sources.clear()
+    out_false = io.StringIO()
+    rc_false = lifecycle_cli.run(
+        [
+            "--memory-dir",
+            str(FIXTURE_DIR / "local_memory_dir"),
+            "--rag-db",
+            str(missing_rag),
+            "--as-of",
+            "2026-12-27",
+        ],
+        stdout=out_false,
+    )
+    assert rc_false == 0
+    assert len(created_sources) == 1
+    assert created_sources[0].load_calls == 1
+    body_false = json.loads(out_false.getvalue())
+    assert body_false["rag_available"] is False
+    assert type(body_false["rag_available"]) is bool
+    assert body_false["conflicts"] == []
+    assert [d["source_entry_ids"][0] for d in body_false["draft_candidates"]] == [
+        "md-conflict-03",
+        "md-fresh-02",
+    ]
+    assert body_false == expected_degraded
+
+
+def test_run_lifecycle_check_backward_compatible_and_preloaded_rulings() -> None:
+    class _CountingRagWrapper:
+        def __init__(self, inner: SqliteRagRulingSource) -> None:
+            self._inner = inner
+            self.load_calls = 0
+
+        def load_rulings(self) -> tuple[bool, tuple[RagRuling, ...]]:
+            self.load_calls += 1
+            return self._inner.load_rulings()
+
+    mem_src = JsonMemorySource(FIXTURE_DIR / "memory_entries.json")
+    real_rag = SqliteRagRulingSource(FIXTURE_DIR / "rag.sqlite")
+    counting_rag = _CountingRagWrapper(real_rag)
+
+    # Original signature still works directly and loads once
+    baseline = run_lifecycle_check(
+        mem_src,
+        counting_rag,
+        as_of="2026-12-27",
+        default_ttl_days=90,
+        min_verification_count=2,
+    )
+    assert counting_rag.load_calls == 1
+    assert baseline.rag_available is True
+
+    # Calling with rag_source=None still degrades cleanly
+    no_rag = run_lifecycle_check(mem_src, as_of="2026-12-27")
+    assert no_rag.rag_available is False
+    assert no_rag.conflicts == ()
+
+    # Passing preloaded_rulings avoids calling rag_source.load_rulings() again
+    preloaded = real_rag.load_rulings()
+    reused = run_lifecycle_check(
+        mem_src,
+        counting_rag,
+        as_of="2026-12-27",
+        default_ttl_days=90,
+        min_verification_count=2,
+        preloaded_rulings=preloaded,
+    )
+    assert counting_rag.load_calls == 1
+    assert reused == baseline
