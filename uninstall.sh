@@ -938,13 +938,12 @@ main() {
     local -a target_mcp_formats=()
     local -a target_mcp_states=()
     local -a target_hooks_support=()
+    local -a target_hooks_paths=()
+    local -a target_hooks_states=()
     local -a overlap_pairs=()
     local agents_csv=""
-    local has_claude_hooks=0
-    local claude_settings_path="${effective_home}/.claude/settings.json"
-    local claude_hooks_state="skipped"
 
-    local idx=0 agent cfg_path fmt hooks_sup
+    local idx=0 agent cfg_path fmt hooks_sup hook_path
     while [ "$idx" -lt "${#_AC_UN_AGENTS[@]}" ]; do
         agent="${_AC_UN_AGENTS[$idx]}"
         rc=0
@@ -960,10 +959,23 @@ main() {
         target_mcp_formats[$idx]="$fmt"
         target_mcp_states[$idx]="absent"
         target_hooks_support[$idx]="$hooks_sup"
+        target_hooks_paths[$idx]=""
+        target_hooks_states[$idx]="skipped"
         overlap_pairs+=("mcp:${agent}" "$cfg_path")
 
-        if [ "$hooks_sup" = "yes" ] && [ "$agent" = "claude" ]; then
-            has_claude_hooks=1
+        if [ "$hooks_sup" = "yes" ]; then
+            case "$agent" in
+                claude)
+                    hook_path="${effective_home}/.claude/settings.json"
+                    target_hooks_paths[$idx]="$hook_path"
+                    overlap_pairs+=("hooks:claude" "$hook_path")
+                    ;;
+                pi)
+                    hook_path="${effective_home}/.pi/agent/extensions/agent-context-sync.ts"
+                    target_hooks_paths[$idx]="$hook_path"
+                    overlap_pairs+=("hooks:pi" "$hook_path")
+                    ;;
+            esac
         fi
         if [ -z "$agents_csv" ]; then
             agents_csv="$agent"
@@ -973,9 +985,6 @@ main() {
         idx=$((idx + 1))
     done
 
-    if [ "$has_claude_hooks" -eq 1 ]; then
-        overlap_pairs+=("hooks:claude" "$claude_settings_path")
-    fi
     if [ "$opt_purge_config" -eq 1 ]; then
         overlap_pairs+=("local_config" "$local_config")
     fi
@@ -1049,25 +1058,45 @@ main() {
         idx=$((idx + 1))
     done
 
-    # Preflight 3: Claude hooks validation & state inspection
-    if [ "$has_claude_hooks" -eq 1 ]; then
-        rc=0
-        claude_hooks_state=$(PYTHONDONTWRITEBYTECODE=1 "$helper_py" -B -I "${repo_root}/lib/ac_hooks_remove.py" \
-            --settings "$claude_settings_path" \
-            --ac-python "$expected_ac_python" \
-            --ac-root "$repo_root" \
-            --config-dir "$config_dir" \
-            --local-config "$local_config" \
-            --check) || rc=$?
-        if [ "$rc" -ne 0 ]; then
-            exit "$rc"
+    # Preflight 3: Per-agent hooks validation & state inspection
+    local hook_state real_hook_target
+    idx=0
+    while [ "$idx" -lt "${#_AC_UN_AGENTS[@]}" ]; do
+        agent="${_AC_UN_AGENTS[$idx]}"
+        hooks_sup="${target_hooks_support[$idx]}"
+        hook_path="${target_hooks_paths[$idx]}"
+        if [ "$hooks_sup" = "yes" ] && [ -n "$hook_path" ]; then
+            rc=0
+            case "$agent" in
+                claude)
+                    hook_state=$(PYTHONDONTWRITEBYTECODE=1 "$helper_py" -B -I "${repo_root}/lib/ac_hooks_remove.py" \
+                        --settings "$hook_path" \
+                        --ac-python "$expected_ac_python" \
+                        --ac-root "$repo_root" \
+                        --config-dir "$config_dir" \
+                        --local-config "$local_config" \
+                        --check) || rc=$?
+                    ;;
+                pi)
+                    hook_state=$(PYTHONDONTWRITEBYTECODE=1 "$helper_py" -B -I "${repo_root}/scripts/apply_pi_hooks.py" \
+                        --extension-path "$hook_path" \
+                        --check) || rc=$?
+                    ;;
+                *)
+                    hook_state="skipped"
+                    ;;
+            esac
+            if [ "$rc" -ne 0 ]; then
+                exit "$rc"
+            fi
+            target_hooks_states[$idx]="$hook_state"
+            if [ "$hook_state" = "would-remove" ] && [ "$will_write" -eq 1 ]; then
+                real_hook_target=$(_ac_uninstall_realpath "$helper_py" "$hook_path") || exit 3
+                _ac_uninstall_check_writable_parent "$real_hook_target" || exit $?
+            fi
         fi
-        if [ "$claude_hooks_state" = "would-remove" ] && [ "$will_write" -eq 1 ]; then
-            local real_settings
-            real_settings=$(_ac_uninstall_realpath "$helper_py" "$claude_settings_path") || exit 3
-            _ac_uninstall_check_writable_parent "$real_settings" || exit $?
-        fi
-    fi
+        idx=$((idx + 1))
+    done
 
     # Preflight 4: Local config inspection
     local local_config_state="absent"
@@ -1127,12 +1156,13 @@ main() {
         while [ "$idx" -lt "${#_AC_UN_AGENTS[@]}" ]; do
             agent="${_AC_UN_AGENTS[$idx]}"
             hooks_sup="${target_hooks_support[$idx]}"
-            if [ "$hooks_sup" = "yes" ] && [ "$agent" = "claude" ]; then
-                case "$claude_hooks_state" in
+            hook_path="${target_hooks_paths[$idx]}"
+            if [ "$hooks_sup" = "yes" ] && [ -n "$hook_path" ]; then
+                case "${target_hooks_states[$idx]}" in
                     would-remove) display_state="would remove" ;;
-                    *) display_state="$claude_hooks_state" ;;
+                    *) display_state="${target_hooks_states[$idx]}" ;;
                 esac
-                printf '  hooks (%s): %s (%s)\n' "$agent" "$display_state" "$claude_settings_path"
+                printf '  hooks (%s): %s (%s)\n' "$agent" "$display_state" "$hook_path"
             elif [ "$hooks_sup" = "yes" ]; then
                 printf '  hooks (%s): skipped (no hook runner configured)\n' "$agent"
             else
@@ -1185,12 +1215,19 @@ main() {
         idx=$((idx + 1))
     done
 
-    if [ "$has_claude_hooks" -eq 1 ] && [ "$claude_hooks_state" = "would-remove" ]; then
-        _ac_uninstall_rb_push_target_pair "$_AC_RB_DIR" "$helper_py" "$claude_settings_path" "dot" || {
-            printf 'Error: failed to snapshot Claude settings for rollback: %s\n' "$claude_settings_path" >&2
-            exit 1
-        }
-    fi
+    idx=0
+    while [ "$idx" -lt "${#_AC_UN_AGENTS[@]}" ]; do
+        agent="${_AC_UN_AGENTS[$idx]}"
+        hooks_sup="${target_hooks_support[$idx]}"
+        hook_path="${target_hooks_paths[$idx]}"
+        if [ "$hooks_sup" = "yes" ] && [ -n "$hook_path" ] && [ "${target_hooks_states[$idx]}" = "would-remove" ]; then
+            _ac_uninstall_rb_push_target_pair "$_AC_RB_DIR" "$helper_py" "$hook_path" "dot" || {
+                printf 'Error: failed to snapshot hooks target for rollback (%s): %s\n' "$agent" "$hook_path" >&2
+                exit 1
+            }
+        fi
+        idx=$((idx + 1))
+    done
 
     if [ "$opt_purge_config" -eq 1 ] && [ "$local_config_state" = "would-remove" ]; then
         _ac_uninstall_rb_push_file "$_AC_RB_DIR" "$local_config" "none" || {
@@ -1236,28 +1273,45 @@ main() {
     while [ "$idx" -lt "${#_AC_UN_AGENTS[@]}" ]; do
         agent="${_AC_UN_AGENTS[$idx]}"
         hooks_sup="${target_hooks_support[$idx]}"
-        if [ "$hooks_sup" = "yes" ] && [ "$agent" = "claude" ]; then
-            if [ "$claude_hooks_state" = "would-remove" ]; then
-                local -a hooks_cmd=(
-                    --settings "$claude_settings_path"
-                    --ac-python "$expected_ac_python"
-                    --ac-root "$repo_root"
-                    --config-dir "$config_dir"
-                    --local-config "$local_config"
-                    --apply
-                )
-                if [ "$opt_backup" -eq 1 ]; then
-                    hooks_cmd+=(--backup)
-                fi
+        hook_path="${target_hooks_paths[$idx]}"
+        hook_state="${target_hooks_states[$idx]}"
+        if [ "$hooks_sup" = "yes" ] && [ -n "$hook_path" ]; then
+            if [ "$hook_state" = "would-remove" ]; then
+                local -a hooks_cmd=()
                 rc=0
-                out_state=$(PYTHONDONTWRITEBYTECODE=1 "$helper_py" -B -I "${repo_root}/lib/ac_hooks_remove.py" "${hooks_cmd[@]}") || rc=$?
+                case "$agent" in
+                    claude)
+                        hooks_cmd=(
+                            --settings "$hook_path"
+                            --ac-python "$expected_ac_python"
+                            --ac-root "$repo_root"
+                            --config-dir "$config_dir"
+                            --local-config "$local_config"
+                            --apply
+                        )
+                        if [ "$opt_backup" -eq 1 ]; then
+                            hooks_cmd+=(--backup)
+                        fi
+                        out_state=$(PYTHONDONTWRITEBYTECODE=1 "$helper_py" -B -I "${repo_root}/lib/ac_hooks_remove.py" "${hooks_cmd[@]}") || rc=$?
+                        ;;
+                    pi)
+                        hooks_cmd=(
+                            --extension-path "$hook_path"
+                            --remove
+                        )
+                        if [ "$opt_backup" -eq 1 ]; then
+                            hooks_cmd+=(--backup)
+                        fi
+                        out_state=$(PYTHONDONTWRITEBYTECODE=1 "$helper_py" -B -I "${repo_root}/scripts/apply_pi_hooks.py" "${hooks_cmd[@]}") || rc=$?
+                        ;;
+                esac
                 if [ "$rc" -ne 0 ]; then
-                    _ac_uninstall_rollback_all "$_AC_RB_DIR" "$_AC_RB_COUNT" "$helper_py" "$rc" "hooks:claude" || true
+                    _ac_uninstall_rollback_all "$_AC_RB_DIR" "$_AC_RB_COUNT" "$helper_py" "$rc" "hooks:${agent}" || true
                     exit "$rc"
                 fi
-                printf '[OK] hooks (%s): %s (%s)\n' "$agent" "$out_state" "$claude_settings_path"
+                printf '[OK] hooks (%s): %s (%s)\n' "$agent" "$out_state" "$hook_path"
             else
-                printf '[OK] hooks (%s): %s (%s)\n' "$agent" "$claude_hooks_state" "$claude_settings_path"
+                printf '[OK] hooks (%s): %s (%s)\n' "$agent" "$hook_state" "$hook_path"
             fi
         elif [ "$hooks_sup" = "yes" ]; then
             printf '[SKIP] hooks (%s): no hook runner configured\n' "$agent"

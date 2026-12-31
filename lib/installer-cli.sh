@@ -556,7 +556,33 @@ ac_cli_detect_from_mcp() {
     local py_bin
     py_bin=$(ac_python_bin 2>/dev/null) || return 0
 
-    PYTHONDONTWRITEBYTECODE=1 "$py_bin" -B -I - "$home_dir" <<'PY'
+    local clean_home
+    clean_home=$(ac_strip_trailing_slash "$home_dir")
+
+    local -a candidate_args=()
+    local agent_list_out nl=$'\n' rest id fmt cfg_path
+    agent_list_out=$(ac_agent_list 2>/dev/null || true)
+    rest="$agent_list_out"
+    while [ -n "$rest" ]; do
+        case "$rest" in
+            *"$nl"*)
+                id="${rest%%"$nl"*}"
+                rest="${rest#*"$nl"}"
+                ;;
+            *)
+                id="$rest"
+                rest=""
+                ;;
+        esac
+        [ -n "$id" ] || continue
+        fmt=$(ac_agent_mcp_config_format "$id" 2>/dev/null || true)
+        cfg_path=$(ac_mcp_config_path "$id" "$clean_home" 2>/dev/null || true)
+        if [ -n "$fmt" ] && [ -n "$cfg_path" ]; then
+            candidate_args[${#candidate_args[@]}]="${fmt}:${cfg_path}"
+        fi
+    done
+
+    PYTHONDONTWRITEBYTECODE=1 "$py_bin" -B -I - "$clean_home" "${candidate_args[@]+"${candidate_args[@]}"}" <<'PY'
 import json
 import os
 import re
@@ -570,11 +596,19 @@ except ImportError:
 home = sys.argv[1].rstrip("/") or "/"
 sys_py_re = re.compile(r"^/(?:usr/)?bin/python[^/]*$", re.ASCII)
 
-candidates = [
-    ("json", os.path.join(home, ".claude.json")),
-    ("toml", os.path.join(home, ".codex", "config.toml")),
-    ("json", os.path.join(home, ".gemini", "antigravity", "mcp_config.json")),
-]
+candidates = []
+seen_paths = set()
+for spec in sys.argv[2:]:
+    if ":" not in spec:
+        continue
+    fmt, path = spec.split(":", 1)
+    if fmt in ("json", "toml") and path and path not in seen_paths:
+        candidates.append((fmt, path))
+        seen_paths.add(path)
+
+legacy_agy = os.path.join(home, ".gemini", "antigravity", "mcp_config.json")
+if legacy_agy not in seen_paths:
+    candidates.append(("json", legacy_agy))
 
 found = {}
 

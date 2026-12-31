@@ -486,7 +486,7 @@ _ac_install_preflight_hooks() {
     local helper_py="${9:-}"
 
     local rest="$agents_csv"
-    local agent hooks_sup has_supported=0
+    local agent hooks_sup hook_path has_supported=0
     while [ -n "$rest" ]; do
         case "$rest" in
             *,*)
@@ -502,8 +502,9 @@ _ac_install_preflight_hooks() {
         hooks_sup=$(ac_agent_hooks_support "$agent") || return 3
         if [ "$hooks_sup" = "yes" ]; then
             has_supported=1
-            if [ "$agent" = "claude" ]; then
-                _ac_install_preflight_file_path "${home_dir}/.claude/settings.json" "$check_writable" "$helper_py" || return 3
+            hook_path=$(ac_hooks_target_path "$agent" "$home_dir" 2>/dev/null || true)
+            if [ -n "$hook_path" ]; then
+                _ac_install_preflight_file_path "$hook_path" "$check_writable" "$helper_py" || return 3
             fi
         fi
     done
@@ -525,10 +526,12 @@ _ac_install_preflight_hooks() {
     return 0
 }
 
-_ac_install_has_claude_hooks() {
+_ac_install_has_agent_hooks() {
     local agents_csv="${1:-}"
     local selected_hooks="${2:-no}"
+    local target_agent="${3:-}"
     [ "$selected_hooks" = "yes" ] || return 1
+    [ -n "$target_agent" ] || return 1
 
     local rest="$agents_csv" agent hooks_sup
     while [ -n "$rest" ]; do
@@ -543,14 +546,86 @@ _ac_install_has_claude_hooks() {
                 ;;
         esac
         [ -n "$agent" ] || continue
-        if [ "$agent" = "claude" ]; then
+        if [ "$agent" = "$target_agent" ]; then
             hooks_sup=$(ac_agent_hooks_support "$agent") || return 1
-            if [ "$hooks_sup" = "yes" ]; then
+            if [ "$hooks_sup" = "yes" ] && ac_hooks_has_runner "$agent"; then
                 return 0
             fi
         fi
     done
     return 1
+}
+
+_ac_install_status_hooks() {
+    local repo_root="${1:-}"
+    local home_dir="${2:-}"
+    local status_python="${3:-}"
+    local config_dir="${4:-}"
+    local local_config="${5:-}"
+    local agents_csv="${6:-}"
+
+    local target_agents=""
+    if [ -n "$agents_csv" ]; then
+        target_agents=$(ac_normalize_agents_csv "$agents_csv") || return $?
+    else
+        local id
+        while IFS= read -r id; do
+            [ -n "$id" ] || continue
+            if [ -z "$target_agents" ]; then
+                target_agents="$id"
+            else
+                target_agents="${target_agents},${id}"
+            fi
+        done < <(ac_agent_list)
+        [ -n "$target_agents" ] || return 0
+        target_agents=$(ac_normalize_agents_csv "$target_agents") || return $?
+    fi
+
+    local helper_py=""
+    local overall_rc=0
+    local rest="$target_agents" agent hooks_sup hook_path hook_state hook_rc
+    while [ -n "$rest" ]; do
+        case "$rest" in
+            *,*)
+                agent="${rest%%,*}"
+                rest="${rest#*,}"
+                ;;
+            *)
+                agent="$rest"
+                rest=""
+                ;;
+        esac
+        [ -n "$agent" ] || continue
+        hooks_sup=$(ac_agent_hooks_support "$agent" 2>/dev/null || true)
+        [ "$hooks_sup" = "yes" ] || continue
+        if [ "$agent" = "pi" ]; then
+            if [ -z "$helper_py" ]; then
+                helper_py=$(PYTHONDONTWRITEBYTECODE=1 ac_python_bin 2>/dev/null || true)
+                if [ -z "$helper_py" ] && [ -x "$status_python" ]; then
+                    helper_py="$status_python"
+                fi
+                [ -n "$helper_py" ] || return 1
+            fi
+            hook_path=$(ac_hooks_target_path "pi" "$home_dir") || continue
+            hook_rc=0
+            hook_state=$(PYTHONDONTWRITEBYTECODE=1 "$helper_py" -B -I "${repo_root}/scripts/apply_pi_hooks.py" \
+                --status \
+                --extension-path "$hook_path" \
+                --ac-python "$status_python" \
+                --ac-root "$repo_root" \
+                --config-dir "$config_dir" \
+                --local-config "$local_config" 2>/dev/null) || hook_rc=$?
+            if [ -z "$hook_state" ]; then
+                hook_state="invalid"
+                hook_rc=3
+            fi
+            printf '  %s: hooks=%s (%s)\n' "$agent" "$hook_state" "$hook_path"
+            if [ "$hook_rc" -ne 0 ] && [ "$overall_rc" -eq 0 ]; then
+                overall_rc="$hook_rc"
+            fi
+        fi
+    done
+    return "$overall_rc"
 }
 
 _ac_install_preflight_path_overlaps() {
@@ -580,8 +655,28 @@ _ac_install_preflight_path_overlaps() {
         target_pairs+=("mcp:${agent}" "$cfg_path")
     done
 
-    if _ac_install_has_claude_hooks "$agents_csv" "$selected_hooks"; then
-        target_pairs+=("hooks:claude" "${home_dir}/.claude/settings.json")
+    local hook_path
+    if [ "$selected_hooks" = "yes" ]; then
+        rest="$agents_csv"
+        while [ -n "$rest" ]; do
+            case "$rest" in
+                *,*)
+                    agent="${rest%%,*}"
+                    rest="${rest#*,}"
+                    ;;
+                *)
+                    agent="$rest"
+                    rest=""
+                    ;;
+            esac
+            [ -n "$agent" ] || continue
+            if _ac_install_has_agent_hooks "$agents_csv" "$selected_hooks" "$agent"; then
+                hook_path=$(ac_hooks_target_path "$agent" "$home_dir" 2>/dev/null || true)
+                if [ -n "$hook_path" ]; then
+                    target_pairs+=("hooks:${agent}" "$hook_path")
+                fi
+            fi
+        done
     fi
 
     target_pairs+=("db" "$db_path")
@@ -674,8 +769,28 @@ _ac_install_preflight_required_sources() {
         cfg_path=$(ac_mcp_config_path "$agent" "$home_dir") || return $?
         file_pairs+=("mcp:${agent}" "$cfg_path")
     done
-    if _ac_install_has_claude_hooks "$agents_csv" "$selected_hooks"; then
-        file_pairs+=("hooks:claude" "${home_dir}/.claude/settings.json")
+    local hook_path
+    if [ "$selected_hooks" = "yes" ]; then
+        rest="$agents_csv"
+        while [ -n "$rest" ]; do
+            case "$rest" in
+                *,*)
+                    agent="${rest%%,*}"
+                    rest="${rest#*,}"
+                    ;;
+                *)
+                    agent="$rest"
+                    rest=""
+                    ;;
+            esac
+            [ -n "$agent" ] || continue
+            if _ac_install_has_agent_hooks "$agents_csv" "$selected_hooks" "$agent"; then
+                hook_path=$(ac_hooks_target_path "$agent" "$home_dir" 2>/dev/null || true)
+                if [ -n "$hook_path" ]; then
+                    file_pairs+=("hooks:${agent}" "$hook_path")
+                fi
+            fi
+        done
     fi
 
     local -a dir_pairs=("state_dir" "$state_dir")
@@ -1906,13 +2021,33 @@ _ac_install_prepare_rollback() {
         fi
     done
 
-    # 4. Claude hooks settings.json (when hooks enabled & claude selected)
-    if _ac_install_has_claude_hooks "$agents_csv" "$selected_hooks"; then
-        if ! _ac_install_rb_push_target_pair "$rollback_dir" "$helper_py" "${home_dir}/.claude/settings.json" "dash"; then
-            rm -rf -- "$rollback_dir" 2>/dev/null || true
-            _AC_RB_DIR=""
-            return 1
-        fi
+    # 4. Per-agent hooks files (when hooks enabled & agent supports hooks with a configured runner)
+    if [ "$selected_hooks" = "yes" ]; then
+        local hook_path
+        rest="$agents_csv"
+        while [ -n "$rest" ]; do
+            case "$rest" in
+                *,*)
+                    agent="${rest%%,*}"
+                    rest="${rest#*,}"
+                    ;;
+                *)
+                    agent="$rest"
+                    rest=""
+                    ;;
+            esac
+            [ -n "$agent" ] || continue
+            if _ac_install_has_agent_hooks "$agents_csv" "$selected_hooks" "$agent"; then
+                hook_path=$(ac_hooks_target_path "$agent" "$home_dir" 2>/dev/null || true)
+                if [ -n "$hook_path" ]; then
+                    if ! _ac_install_rb_push_target_pair "$rollback_dir" "$helper_py" "$hook_path" "dash"; then
+                        rm -rf -- "$rollback_dir" 2>/dev/null || true
+                        _AC_RB_DIR=""
+                        return 1
+                    fi
+                fi
+            fi
+        done
     fi
     return 0
 }
@@ -2293,6 +2428,17 @@ main() {
             "$status_config_dir" \
             "$status_local_config" \
             "$AC_OPT_AGENTS" || rc=$?
+        local hooks_status_rc=0
+        _ac_install_status_hooks \
+            "$status_root" \
+            "$effective_home" \
+            "$status_python" \
+            "$status_config_dir" \
+            "$status_local_config" \
+            "$AC_OPT_AGENTS" || hooks_status_rc=$?
+        if [ "$rc" -eq 0 ] && [ "$hooks_status_rc" -ne 0 ]; then
+            rc="$hooks_status_rc"
+        fi
         exit "$rc"
     fi
 

@@ -27,6 +27,7 @@ def test_ACINS_S01_1_builtin_adapters_and_bash32_compat(tmp_path: Path) -> None:
         REPO_ROOT / "agents.d" / "agy.sh",
         REPO_ROOT / "agents.d" / "claude.sh",
         REPO_ROOT / "agents.d" / "codex.sh",
+        REPO_ROOT / "agents.d" / "pi.sh",
     ]
     all_shell_files = [lib_path, *adapter_paths]
 
@@ -41,7 +42,7 @@ def test_ACINS_S01_1_builtin_adapters_and_bash32_compat(tmp_path: Path) -> None:
     # AC-ASSERT: ACINS_S01_1 sourcing installer-lib.sh and adapters has no stdout/stderr side effects
     side_effect_check = run_bash(
         f'set -euo pipefail; source "{lib_path}"; '
-        'for id in agy claude codex; do source "$(ac_agents_dir)/${id}.sh"; done',
+        'for id in agy claude codex pi; do source "$(ac_agents_dir)/${id}.sh"; done',
         env={"HOME": str(home)},
     )
     assert side_effect_check.returncode == 0, side_effect_check.stderr
@@ -53,7 +54,7 @@ def test_ACINS_S01_1_builtin_adapters_and_bash32_compat(tmp_path: Path) -> None:
 set -euo pipefail
 source "{lib_path}"
 echo "LIST:$(ac_agent_list | tr '\\n' ',')"
-for id in agy claude codex; do
+for id in agy claude codex pi; do
     ac_load_agent "$id"
     printf 'AGENT:%s|%s|%s|%s|%s|%s|%s\\n' \\
         "$id" \\
@@ -68,11 +69,12 @@ done
     proc = run_bash(inspect_script, env={"HOME": str(home)})
     assert proc.returncode == 0, f"stderr={proc.stderr!r}"
     lines = proc.stdout.splitlines()
-    assert lines[0] == "LIST:agy,claude,codex,"
+    assert lines[0] == "LIST:agy,claude,codex,pi,"
     assert lines[1:] == [
         "AGENT:agy|Antigravity (AGY)|agy|.gemini/config/mcp_config.json|json|no|",
         "AGENT:claude|Claude Code|claude|.claude.json|json|yes|claude_auto_memory",
         "AGENT:codex|Codex|codex|.codex/config.toml|toml|no|codex_rollout_summaries codex_raw_memories",
+        "AGENT:pi|Pi|pi|.pi/agent/mcp.json|json|yes|",
     ]
 
 
