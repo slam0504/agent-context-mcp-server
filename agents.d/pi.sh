@@ -18,7 +18,7 @@ agent_pi_mcp_config_format() {
 }
 
 agent_pi_hooks_support() {
-    printf '%s\n' "no"
+    printf '%s\n' "yes"
 }
 
 agent_pi_source_kinds() {

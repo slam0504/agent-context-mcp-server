@@ -110,7 +110,7 @@ printf 'CFG:%s\\n' "$(ac_mcp_config_path pi {shlex.quote(str(home))})"
         "BIN:pi",
         "REL:.pi/agent/mcp.json",
         "FMT:json",
-        "HOOKS:no",
+        "HOOKS:yes",
         "SOURCES:",
         "NORM:pi,agy",
         f"CFG:{home}/.pi/agent/mcp.json",
@@ -186,7 +186,9 @@ def test_pi_mcp_register_is_idempotent(tmp_path: Path) -> None:
 
     pi_cfg = home / ".pi" / "agent" / "mcp.json"
     assert pi_cfg.is_file()
-    assert not (home / ".pi" / "agent" / "extensions").exists()
+    pi_ext = home / ".pi" / "agent" / "extensions" / "agent-context-sync.ts"
+    assert pi_ext.is_file()
+    assert pi_ext.read_text(encoding="utf-8").startswith("// managed-by: agent-context\n")
 
     pi_data = json.loads(pi_cfg.read_text(encoding="utf-8"))
     expected_paths = {

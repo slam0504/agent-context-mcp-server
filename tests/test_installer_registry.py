@@ -74,7 +74,7 @@ done
         "AGENT:agy|Antigravity (AGY)|agy|.gemini/config/mcp_config.json|json|no|",
         "AGENT:claude|Claude Code|claude|.claude.json|json|yes|claude_auto_memory",
         "AGENT:codex|Codex|codex|.codex/config.toml|toml|no|codex_rollout_summaries codex_raw_memories",
-        "AGENT:pi|Pi|pi|.pi/agent/mcp.json|json|no|",
+        "AGENT:pi|Pi|pi|.pi/agent/mcp.json|json|yes|",
     ]
 
 

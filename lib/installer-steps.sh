@@ -176,6 +176,91 @@ ac_step_rebuild_index() {
         --local-config "$local_config"
 }
 
+ac_hooks_target_path() {
+    local agent="${1:-}"
+    local home_dir
+    home_dir=$(ac_strip_trailing_slash "${2:-}")
+    [ -n "$agent" ] && [ -n "$home_dir" ] || return 1
+    case "$agent" in
+        claude)
+            printf '%s/.claude/settings.json\n' "$home_dir"
+            return 0
+            ;;
+        pi)
+            printf '%s/.pi/agent/extensions/agent-context-sync.ts\n' "$home_dir"
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+ac_hooks_has_runner() {
+    local agent="${1:-}"
+    case "$agent" in
+        claude|pi) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+_ac_step_apply_hooks_for_agent() {
+    local agent="${1:-}"
+    local home_dir="${2:-}"
+    local ac_python="${3:-}"
+    local repo_root="${4:-}"
+    local config_dir="${5:-}"
+    local local_config="${6:-}"
+    local dry_run="${7:-0}"
+    local backup="${8:-0}"
+    local helper_py="${9:-}"
+
+    local target_path script_path
+    case "$agent" in
+        claude)
+            target_path=$(ac_hooks_target_path "claude" "$home_dir") || return 1
+            script_path="${repo_root}/scripts/apply_claude_hooks.py"
+            local -a cmd=(
+                "$helper_py" -B "$script_path"
+                --settings "$target_path"
+                --ac-python "$ac_python"
+                --ac-root "$repo_root"
+                --config-dir "$config_dir"
+                --local-config "$local_config"
+            )
+            if [ "$dry_run" = "1" ]; then
+                cmd+=(--dry-run)
+            fi
+            if [ "$backup" = "1" ]; then
+                cmd+=(--backup)
+            fi
+            "${cmd[@]}" || return $?
+            ;;
+        pi)
+            target_path=$(ac_hooks_target_path "pi" "$home_dir") || return 1
+            script_path="${repo_root}/scripts/apply_pi_hooks.py"
+            local -a cmd=(
+                "$helper_py" -B -I "$script_path"
+                --extension-path "$target_path"
+                --ac-python "$ac_python"
+                --ac-root "$repo_root"
+                --config-dir "$config_dir"
+                --local-config "$local_config"
+            )
+            if [ "$dry_run" = "1" ]; then
+                cmd+=(--dry-run)
+            fi
+            if [ "$backup" = "1" ]; then
+                cmd+=(--backup)
+            fi
+            "${cmd[@]}" || return $?
+            ;;
+        *)
+            printf '[SKIP] hooks for %s (no hook runner configured)\n' "$agent"
+            ;;
+    esac
+}
+
 ac_step_apply_hooks() {
     local agents_csv home_dir ac_python repo_root config_dir local_config enable_hooks dry_run backup
     agents_csv="${1:-}"
@@ -213,7 +298,7 @@ ac_step_apply_hooks() {
     IFS=',' read -r -a agents <<< "$agents_csv"
     IFS="$old_ifs"
 
-    local raw agent hooks_sup helper_py="" settings_path script_path
+    local raw agent hooks_sup helper_py=""
     for raw in "${agents[@]+"${agents[@]}"}"; do
         agent=$(ac_trim_ws "$raw")
         [ -n "$agent" ] || continue
@@ -224,7 +309,7 @@ ac_step_apply_hooks() {
             continue
         fi
 
-        if [ "$agent" = "claude" ]; then
+        if ac_hooks_has_runner "$agent"; then
             if [ -z "$helper_py" ]; then
                 helper_py=$(PYTHONDONTWRITEBYTECODE=1 ac_python_bin 2>/dev/null || true)
                 if [ -z "$helper_py" ] && [ -x "$ac_python" ]; then
@@ -235,23 +320,16 @@ ac_step_apply_hooks() {
                 fi
             fi
 
-            settings_path="${home_dir}/.claude/settings.json"
-            script_path="${repo_root}/scripts/apply_claude_hooks.py"
-            local -a cmd=(
-                "$helper_py" -B "$script_path"
-                --settings "$settings_path"
-                --ac-python "$ac_python"
-                --ac-root "$repo_root"
-                --config-dir "$config_dir"
-                --local-config "$local_config"
-            )
-            if [ "$dry_run" = "1" ]; then
-                cmd+=(--dry-run)
-            fi
-            if [ "$backup" = "1" ]; then
-                cmd+=(--backup)
-            fi
-            "${cmd[@]}" || return $?
+            _ac_step_apply_hooks_for_agent \
+                "$agent" \
+                "$home_dir" \
+                "$ac_python" \
+                "$repo_root" \
+                "$config_dir" \
+                "$local_config" \
+                "$dry_run" \
+                "$backup" \
+                "$helper_py" || return $?
         else
             printf '[SKIP] hooks for %s (no hook runner configured)\n' "$agent"
         fi
